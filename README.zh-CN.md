@@ -2,57 +2,87 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-> **`v0.1.0-alpha` · 开发者早期预览版（Experimental Developer Preview）**
+> **`v0.1.0-alpha` · 开源 Agent 基础设施早期预览版（Open-Source Agent Infrastructure Preview）**
 >
-> **让编程 Agent（Claude Code / Cursor / Codex）看见排障所需的最小证据，把私有数据交付范围留给开发者决定。**
+> **面向 AI Agent 的开源零信任浏览器运行时与访问控制平面（Browser Runtime & Access Control Plane）。**
+>
+> 让任何外部 AI Agent（Claude Code、Cursor、Codex、LangGraph 或基于 MCP / SDK 的自研智能体工作流）安全接入人类已登录的私有 Web 系统——无需裸开危险的 Chrome CDP 调试端口，绝不泄露 Cookie、密钥或未授权的整页 DOM。
 
-![Intra 两阶段单次脱敏快照架构演示](docs/hero-demo.svg)
+![Intra 架构图：面向 AI Agent 的零信任浏览器控制面与运行时](docs/hero-demo.svg)
 
 ---
 
-## 为什么做 Intra？
+## 为什么需要这层基础设施（The Infrastructure Gap）？
 
-平时用 Claude Code 或 Cursor 排查线上/内网故障时，想把内部监控台或自研后台里的报错喂给 Agent，现有方式总让人心里发毛：
+企业与个人 80% 的高价值上下文都锁在需要登录态的私有网页里（内网运营后台、飞书/Notion 私有文档、云控制台、B 端 SaaS）。但今天让外部 AI Agent 触达浏览器，面临着明显的基础设施断层：
 
-| 常见做法 | 实际发生了什么 | 核心痛点 |
+| 现有路线 | 工作方式 | 基础设施层面的结构性缺陷 |
 |---|---|---|
-| **裸开 Chrome CDP / 整页抓取类 MCP** | 把所有打开的标签页、整页 DOM 或全文直接暴露给 Agent | 爆炸半径极大：页面里的 `Authorization: Bearer ...`、`Cookie`、客户邮箱手机号乃至旁边打开的后台只差一次 Prompt Injection 就会被吸进云端上下文 |
-| **无头浏览器（Headless Playwright）** | 新起一个空白隔离浏览器 | 直接卡在公司 SSO / 动态口令（2FA）登录墙外 |
-| **纯手工复制粘贴** | 手动复制堆栈 → 肉眼删 Token 和客户信息 → 补版本号 → 贴回终端 | 高频排障时繁琐易漏（删少了泄密，删多了还得回后台重翻），且结论无法回跳核对来源 |
-| **Intra（两阶段单次脱敏快照）** | 在独立会话登录一次 → **本地提取并完整展开已脱敏字段预览** → 点 **「仅允许本次」** | Agent **只拿到你亲眼核对过的那几个脱敏字段 + 本地证据编号 `E1`**；读取 1 次后内存快照立即自毁，磁盘 SQLite **零原始正文落盘** |
+| **裸开 Chrome CDP / 整页抓取类 MCP** | 让外部 Agent 直连日常主力浏览器或直接倾倒整页 DOM | **爆炸半径失控**：页面里的 `Authorization` 头、`Cookie`、客户隐私、侧边栏其他机密文档链接乃至相邻标签页，只差一次 Prompt Injection 就会被整锅吸进云端上下文 |
+| **云端无头浏览器（Cloud Headless Infra）** | 在公有云拉起空白的远程 Chromium 容器 | **脱离真实身份会话**：直接被企业内网网络边界、SSO 单点登录与手机/硬件 2FA 挡在门外 |
+| **封闭消费级 AI 浏览器** | 把自家聊天框捆绑进日常浏览器替代 Chrome | **生态封闭**：外部专业 Agent 与研发自动化流水线无法通过标准协议调用受控、可核验的结构化事实 |
+| **Intra（本地零信任控制面与运行时）** | **隔离会话容器 + 零信任脱敏闸门 + 可验证证据运行时** | 外部 Agent 通过 `@intra/mcp` 或 `@intra/sdk` 统一接入，**仅能获取经策略清洗、人类所见即所发确认、且绑定原文证据锚点（`E1`）的受控数据**，本地磁盘零原始正文残留 |
 
 ---
 
-## 核心交互：发出任何一个字节前，你都能完整看清
+## 三大核心基础设施原语
 
-Intra 平时可常驻 macOS 菜单栏，收到已配对客户端（如 Claude Code）的排障读取请求时自动弹出**默认全展开审批卡**：
+Intra 在代码架构上将**无头可测试的运行时核心（Runtime & Permissions）**与**隔离的 Electron（`WebContentsView`）宿主容器**严格解耦：
+
+### 1. 隔离登录态会话容器与人机无缝接力（Session Container & HITL）
+* **独立持久化认证分区**：在 Intra 独立沙箱会话中保留企业 SSO/2FA 登录态，与个人日常 Chrome 物理隔离。
+* **默认隐藏未授权表面（`T14`）**：外部 Agent 无法枚举当前打开了哪些标签页标题或 URL，禁止任意 JS 执行（`eval`），禁止外部随意驱动页面跳转。
+* **登录墙实时暂停与人工接管**：遇到会话过期或二次验证时自动冻结采集，由人类接管完成登录；登录后强制重新核验上下文身份，绝不静默沿用旧授权。
+
+### 2. 零信任能力闸门与两阶段单次快照锁（Capability Gate & Two-Phase Commit）
+* **统一资源与状态指纹模型（`resourceUri + stateFingerprint`）**：权限绑定 `(客户端配对凭据, 租户/工作区, 项目, 记录主键, 文档版本, DOM 哈希)`。哪怕 URL 不变，只要 SPA 抽屉切换了记录或切换了租户，旧状态立即作废（`T15`）。
+* **二次值级敏感清洗引擎（`PayloadSanitizer`）**：在进入预览前自动剥离 `Authorization` / `Bearer` 令牌、`Cookie`、`X-API-Key`、JWT、URL 敏感参数、邮箱、手机号、隐藏注入节点与侧栏跨文档目录树。
+* **所见即所发、单次消费即焚与零正文落盘（`T16`, `T19`, `T20`）**：待交付载荷在内存锁定并与预览逐字节一致，客户端读取 1 次立即从内存清零；本地 SQLite 审计表仅记录脱敏元数据，二进制磁盘零正文残留。
+* **Open Core 策略扩展插槽**：内置 `PolicyEngine` 与 `AuditExporter` 标准接口，支持未来无分叉挂载组织级 Policy-as-Code 与企业 SIEM 合规审计。
+
+### 3. 可验证 DOM 证据锚点与确定性运行时（Verifiable Evidence & Deterministic Runtime）
+* **跨复杂 DOM 证据回跳定位（`E1`）**：穿透同源 `<iframe>`、Shadow DOM 与 ARIA 数据表（如飞书/Notion Database），支持一键回跳原网页滚动高亮核验结论依据。
+* **多源并行 DAG 与零幻觉规则引擎（`@intra/runtime` + `@intra/sdk`）**：将大模型非结构化提取与本地确定性规则计算分离，修改约束条件重算时 **新增模型调用为 0**。
+
+---
+
+## 仓库模块化架构
 
 ```text
-Claude Code 请求读取一条报错记录
-已配对客户端 · 本次任务 · 只读一次                 [接管登录]
-
-来源      内部监控 / billing-api / 记录 ISSUE-48291
-任务      排查 checkout/confirm 500 TypeError 调用路径
-
-将交给 Claude Code 的全部内容                  [调整字段]
-  错误类型    TypeError
-  异常信息    Cannot read properties of undefined (reading 'grantId')
-  发布版本    billing-api@2.14.3
-  接口与状态  POST /api/v3/checkout/confirm | status_code: 500
-  堆栈摘要    packages/permissions/src/gateway.ts in PermissionGateway.verify (84:21)
-  证据编号    E1
-
-已排除    用户邮箱、手机号、请求头(Authorization/X-API-Key)、Cookie、原始请求体与未保存草稿
-
-[拒绝]                                         [✓ 仅允许本次]
+Intra/
+├── packages/
+│   ├── permissions/      # 零信任能力网关 (resourceUri + stateFingerprint)、防注入检测与 PolicyEngine/AuditExporter 插槽
+│   ├── browser-engine/   # 脱敏 DOM/iframe/ARIA 采集器、声明式模板提取器、任意网页鼠标划选兜底与原文高亮定位
+│   ├── runtime/          # 两阶段纯内存快照协调器、多页并行 DAG 调度、确定性规则引擎与 SQLite 状态存储
+│   ├── mcp-server/       # 零外部依赖的标准 stdio MCP 服务 (@intra/mcp) + 交互式配对 CLI
+│   ├── sdk/              # 基于本机受限 Unix Domain Socket 的编程接入 SDK (@intra/sdk)
+│   └── models/           # 可选 BYOK 模型适配层（支持 OpenAI 兼容接口 / 本地 Ollama / 离线确定性引擎）
+├── apps/
+│   └── browser/          # macOS 桌面与菜单栏控制面（隔离 WebContentsView、密钥链 safeStorage 配对与全展开审批视图）
+├── benchmarks/           # T01–T20 核心契约与安全攻防回归测试集 + 真实网页脱敏 DOM 靶场
+└── examples/
+    ├── triage-drill/     # 双客户端 (Claude Code + Cursor) 零信任配对、脱敏预览与单次销毁演练
+    └── local-agent-client/ # @intra/sdk 多页确定性核验与零 Token 重算演练
 ```
-
-* **既支持结构化报错页模板，也支持任意网页鼠标划选**：未适配预设模板的自研后台/Grafana/云控制台默认阻断整页盲抓；你只需**在网页里用鼠标划选报错片段**，Intra 就会自动剥离选区中混入的 Token/Cookie/邮箱/手机号，生成完整预览供单次批准交付。
-* **Intra 内无需配置任何大模型 API Key**：全程本地确定性提取与清洗，推理工作留给你自己的 Claude Code 或 Cursor。
 
 ---
 
-## 3 分钟快速上手（macOS）
+## 基于 Intra 可以承载的典型 Agent 场景
+
+1. **私有文档与企业知识库受控读取**（*飞书云文档 / Notion / 内部 Wiki*）  
+   向外部 Agent 交付当前技术方案或 ARIA 接口表，同时在宿主层硬隔离左侧目录树，防止顺藤摸瓜读取其他机密文档。
+2. **企业 B 端运营与管理后台核验**（*内部 Admin / 工单系统 / CRM*）  
+   跨表格、抽屉（Drawer）与同源 `<iframe>` 提取业务状态，同页切换工单立即使旧快照失效。
+3. **云控制台与内部监控排障上下文交付**（*云部署日志 / 内部 APM*）  
+   为编程 Agent 提供报错堆栈与环境指标，自动剔除请求头凭证、环境变量密钥框与危险写操作按钮。
+4. **多源严肃比选与确定性重算**（*通过 `@intra/sdk` 编程调用*）  
+   并行采集多页事实、绑定原文引文，并用本地确定性规则完成零幻觉核算（`pnpm demo:client`）。
+
+> **通用适配机制**：高频内部系统可通过声明式 `ErrorExtractorProfile` 实现结构化白名单提取；对于任意未预设模板的私有网页，只需**用鼠标划选目标区域**，即可走完全相同的自动脱敏、所见即所发预览与单次消费即焚管道（严禁整页盲抓）。
+
+---
+
+## 3 分钟快速启动（macOS）
 
 环境要求：**macOS**、**Node.js `>= 22.5`**（使用内置 `node:sqlite`）、**`pnpm >= 10`**。
 
@@ -62,62 +92,54 @@ git clone https://github.com/Jasper-Jiang01/Intra.git
 cd Intra
 pnpm install
 
-# 2. 启动 Intra 桌面与菜单栏控制端
+# 2. 启动 Intra 本地控制面（桌面窗口 + macOS 顶部菜单栏常驻）
 pnpm dev
 ```
 
-打开第二个终端，向 Intra 发起交互式客户端配对（在 Intra 弹出的卡片中点击 **「确认配对」** 即可自动写入 MCP 配置）：
+### 通过 MCP 接入外部 Agent（Claude Code / Cursor）
+
+在第二个终端发起交互式客户端配对（在 Intra 弹窗点击 **「确认配对」** 将签发系统钥匙串加密凭据，Intra 内部无需配置任何大模型 API Key）：
 
 ```bash
-# 配对并写入 Claude Code (~/.claude.json)
+# 配对并自动配置 Claude Code (~/.claude.json)
 pnpm mcp:pair
 
-# 或配对并写入 Cursor (~/.cursor/mcp.json)
+# 或配对并自动配置 Cursor (~/.cursor/mcp.json)
 node --experimental-strip-types packages/mcp-server/src/cli.ts pair --target cursor
 ```
 
-### 免登录 1 分钟内置靶场体验
-1. 点击 Intra 右上角 **`MCP 管控`** → 点击 **`1. 打开模拟内部报错后台`**（打开内置脱敏样本 `ISSUE-48291`，页面内埋有假 `Bearer` Token、`Cookie`、`sk_test_` 密钥、未提交草稿框与隐藏 Prompt Injection 陷阱）。
-2. 在 Claude Code / Cursor 中提问（或直接点面板里的 **`2. 模拟 Claude Code 请求读取单条报错`**）：
-   > “调用 Intra 读取我当前选定的报错记录，结合本地代码定位最可能触发该异常的调用路径。”
-3. 在 Intra 右侧核对已脱敏字段（可点 **`调整字段`** 取消勾选任意字段），点击 **`仅允许本次`** 完成单次交付。
-
-你也可以直接在终端运行双客户端（`Claude Code` + `Cursor`）全链路无头排障演练：
+### 直接在终端运行无头基础设施演练与安全门禁
 
 ```bash
+# 1. 运行双客户端 (Claude Code + Cursor) 配对隔离、脱敏快照与读完即焚演练
 pnpm demo:triage
+
+# 2. 运行 @intra/sdk 多页确定性提取与零模型调用重算演练
+pnpm demo:client
+
+# 3. 运行 T01–T20 全套契约与对抗安全门禁（8 个测试集 / 34 项单测）
+pnpm test && pnpm verify:security
 ```
 
 ---
 
-## 安全红线与自动化门禁（`T01–T20`）
+## 架构演进路线（迈向通用 Agent 受控执行平面）
 
-每次构建均运行 8 个测试集共 34 项契约与安全攻防测试（`pnpm test && pnpm verify:security`）：
+* **第一阶段（当前 · `v0.1`）**：只读零信任浏览器容器与受控证据控制面（`@intra/mcp` & `@intra/sdk`）。
+* **第二阶段（`v0.2`）**：基于无障碍树（AXTree）的受控网页草稿填充（Agent 仅填草稿并高亮目标，终局提交必须由人类点击）。
+* **第三阶段（`v0.3+`）**：1Password 式跨应用凭据代持连接器（密钥锁在 Intra 容器内不外露，受控代理外部 Agent 访问只读数据库、企业 IM 与内网 API）。
 
-* **`T13` 显式客户端配对与防冒领**：拒绝本地进程自报 `principal.id`；配对凭据经 macOS 系统钥匙串（`safeStorage`）加密保存，严防跨客户端凭 `requestId` 冒领结果。
-* **`T14` 隐藏未授权标签页**：仅暴露 5 个只读单次 MCP 工具（`intra_request_read`、`intra_get_status`、`intra_get_result`、`intra_cancel_request`、`intra_locate_evidence`），外部 Agent 无法枚举打开了哪些标签页，也无法驱动浏览器打开外部链接。
-* **`T15` SPA 同页切记录/切租户即时失效**：即使 URL 不变，在页面抽屉切换记录（如 `E-1842` → `E-1843`）或切换租户时，旧预览与旧证据锚点立即作废。
-* **`T16` 所见即所发与二次值级清洗**：MCP 实际拿到的 JSON 与审批窗预览逐字段 100% 一致；自动剥离 `Authorization`、`Cookie`、`X-API-Key`、JWT、URL 敏感参数、邮箱、手机号与支付/密码原始请求体。
-* **`T17–T19` 提示注入隔离、取消竞态与读完即焚**：网页内暗藏诱导指令无法扩权；快照一经 `intra_get_result` 读取一次即从内存彻底销毁，二次调用立即拒绝。
-* **`T20` 磁盘零正文残留**：直接扫描 SQLite 数据库与 WAL 二进制文件，验证零报错正文、零堆栈文本、零密钥落盘。
+### 明确的 Non-Goals
+Intra 是 **AI Agent 的底层安全控制基础设施**，不是日常主力浏览器的替代品：不做书签云同步、密码填充管家、Chrome 扩展商店，也不向 Agent 开放裸 CDP 或任意 `eval` 执行。
 
 ---
 
-## 明确的 Non-Goals（Intra 坚决不做）
+## 文档与治理
 
-为保持最小攻击面与清晰定位，Intra **不是日常主力浏览器的替代品**：
-* 不做书签/历史云同步、密码自动填充管家或 Chrome 扩展商店；
-* 不开放裸 CDP 调试端口、任意 `executeJavaScript` 工具或无人值守的后台自动表单提交。
-
----
-
-## 文档导航
-
-* [3 分钟盲测接入指南](docs/v01-quickstart-3min.md)
-* [已知限制与安全责任边界](docs/v01-known-limitations.md)
-* [系统分层架构](docs/architecture.md)
-* [核心技术契约与 MCP 协议](docs/contracts.md)
-* [安全策略与漏洞私密上报](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
+* [系统分层与模块边界](docs/architecture.md)
+* [核心技术契约与 MCP/SDK 协议](docs/contracts.md)
+* [3 分钟 MCP 接入指南](docs/v01-quickstart-3min.md) · [已知限制与安全边界](docs/v01-known-limitations.md)
+* [安全策略与私密漏洞上报](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 许可证
 

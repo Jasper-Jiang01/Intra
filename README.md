@@ -2,125 +2,148 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-> **`v0.1.0-alpha` · Experimental Developer Preview**
+> **`v0.1.0-alpha` · Open-Source Agent Infrastructure Preview**
 >
-> **Give coding agents the exact debugging evidence they need—without exposing raw Chrome CDP, cookies, or full pages.**
+> **The zero-trust browser runtime and access control plane for AI agents.**
 >
-> 让编程 Agent（Claude Code / Cursor / Codex）看见排障所需的最小证据，把私有数据交付范围留给开发者决定。
+> Connect any external AI agent (Claude Code, Cursor, Codex, LangGraph, or custom MCP / SDK workflows) to authenticated private web sessions—without exposing raw Chrome CDP, cookies, or untrusted full-page DOMs.
 
-![Intra Two-Phase Single-Use Sanitized Snapshot](docs/hero-demo.svg)
+![Intra Architecture: Zero-Trust Browser Control Plane & Runtime](docs/hero-demo.svg)
 
 ---
 
-## Why Intra?
+## The Infrastructure Gap
 
-When debugging an issue on an internal dashboard or private APM console, connecting your coding agent to your authenticated browser today forces an uncomfortable trade-off:
+80% of high-value enterprise context lives behind authenticated web sessions (internal admin portals, private wikis, cloud consoles, B2B SaaS). Yet giving AI agents access to the browser today forces a broken architectural trade-off:
 
-| Approach | What Happens | The Catch |
+| Architecture | How It Works | Why It Breaks in Practice |
 |---|---|---|
-| **Raw Chrome CDP / Full-Page Browser MCP** | Exposes open tabs, DOM, or whole-page text to the agent | Blast radius is huge: `Authorization` headers, `Cookie` tokens, customer emails, and other open tabs are one prompt-injection away |
-| **Headless Playwright** | Spins up an isolated blank browser | Stuck at company SSO / 2FA login walls |
-| **Manual Copy & Paste** | Copy stack trace, manually delete tokens/emails, paste into terminal | Tedious, error-prone (easy to leak a token or delete too much context), and leaves no verifiable source anchor |
-| **Intra (Two-Phase Single-Use Snapshot)** | Log in once inside Intra's isolated session → **preview exact scrubbed fields** → click **Allow Once** | Agent receives **only** the approved sanitized snapshot + local evidence ref `E1`. Snapshot burns immediately after 1 read; zero raw body persisted to disk |
+| **Raw Chrome CDP / Full-Page Browser MCPs** | Attaches agents directly to your daily browser or dumps full-page DOMs | **Unbounded blast radius**: `Authorization` headers, `Cookie` tokens, customer PII, lateral sidebar links, and neighboring tabs sit one prompt-injection away from exfiltration |
+| **Cloud Headless Browsers** | Spins up remote ephemeral Chromium containers | **Cut off from real identity**: Blocked at corporate SSO, hardware 2FA/WebAuthn, and intranet VPN boundaries |
+| **Closed Consumer AI Browsers** | Bundles proprietary chat sidebars into a daily Chrome replacement | **Closed ecosystem**: External agents and developer pipelines cannot programmatically consume governed, verifiable facts |
+| **Intra (Local Agent Control Plane)** | **Isolated session container + zero-trust scrubbing gate + deterministic runtime** | Agents connect via `@intra/mcp` or `@intra/sdk`, receive **only** policy-scrubbed, human-verifiable snapshots bound to DOM evidence anchors (`E1`), with zero raw page text persisted to disk |
 
 ---
 
-## How It Works (What You See Before Any Byte Leaves)
+## Core Infrastructure Primitives
 
-Intra stays resident in the macOS menu bar and pops open an **expanded full-content approval card** whenever a paired MCP client requests diagnostic context:
+Intra is strictly decoupled into headless-testable runtime packages and an isolated Electron (`WebContentsView`) host:
+
+### 1. Isolated Session Container & Human-in-the-Loop Takeover
+- **Dedicated Auth Partition**: Hold persistent SSO/2FA logins inside Intra without risking your personal daily Chrome profile.
+- **Hidden Unapproved Surface (`T14`)**: External agents cannot enumerate open tab titles/URLs, execute arbitrary JavaScript (`eval`), or trigger unrestricted navigation.
+- **Seamless Human Takeover**: When a session hits an SSO expiration or 2FA wall, capture pauses immediately and hands control to the human—requiring fresh identity verification afterward rather than silently carrying over old grants.
+
+### 2. Zero-Trust Capability Gate & Two-Phase Snapshot Commit
+- **State-Fingerprinted Capabilities (`resourceUri + stateFingerprint`)**: Permissions bind to `(clientCredential, accountOrTenant, project, recordId, documentVersion, domHash)`. Even if a URL stays identical, switching records in an SPA drawer or switching tenants immediately invalidates stale states (`T15`).
+- **Second-Pass Value Sanitizer (`PayloadSanitizer`)**: Strips `Authorization` / `Bearer` tokens, `Cookie` & `X-API-Key` headers, JWTs, sensitive URL query params, emails, phone numbers, hidden DOM prompt-injection traps, and lateral navigation trees before preview.
+- **What-You-See-Is-What-You-Send & Single-Use Burn (`T16`, `T19`, `T20`)**: Payloads are previewed byte-for-byte, locked in memory for a single consumption, and immediately wiped; local SQLite audit tables store zero raw page bodies.
+- **Open Core Policy Hooks**: Built-in `PolicyEngine` and `AuditExporter` extension interfaces for future Policy-as-Code and enterprise SIEM integration.
+
+### 3. Verifiable Evidence Locators & Deterministic Runtime
+- **DOM Evidence Anchors (`E1`)**: Every delivered snapshot or extracted fact maps back to an exact locator in the live DOM (supporting same-origin `<iframe>`, Shadow DOM, and ARIA grids) for one-click source jump-back and visual highlighting.
+- **Deterministic Multi-Page DAG (`@intra/runtime` + `@intra/sdk`)**: Separate untrusted web fact extraction from local deterministic rule evaluation—re-evaluating updated constraints requires **0 additional LLM calls**.
+
+---
+
+## Monorepo Architecture
 
 ```text
-Claude Code 请求读取一条报错记录
-已配对客户端 · 本次任务 · 只读一次                 [接管登录]
-
-来源      内部监控 / billing-api / 记录 ISSUE-48291
-任务      排查 checkout/confirm 500 TypeError 调用路径
-
-将交给 Claude Code 的全部内容                  [调整字段]
-  错误类型    TypeError
-  异常信息    Cannot read properties of undefined (reading 'grantId')
-  发布版本    billing-api@2.14.3
-  接口与状态  POST /api/v3/checkout/confirm | status_code: 500
-  堆栈摘要    packages/permissions/src/gateway.ts in PermissionGateway.verify (84:21)
-  证据编号    E1
-
-已排除    用户邮箱、手机号、请求头(Authorization/X-API-Key)、Cookie、原始请求体与未保存草稿
-
-[拒绝]                                         [✓ 仅允许本次]
+Intra/
+├── packages/
+│   ├── permissions/      # Capability gateway (resourceUri + stateFingerprint), PolicyEngine & AuditExporter hooks
+│   ├── browser-engine/   # Sanitized DOM/iframe/ARIA capture, declarative extractors, mouse-selection fallback & quote highlighter
+│   ├── runtime/          # Ephemeral Two-Phase Snapshot Broker, multi-page DAG scheduler, deterministic rules & SQLite store
+│   ├── mcp-server/       # Zero-dependency stdio MCP server (@intra/mcp) + interactive client pairing CLI
+│   ├── sdk/              # Programmatic TypeScript client (@intra/sdk) over restricted local Unix domain socket
+│   └── models/           # Optional BYOK model adapter (OpenAI-compatible / Ollama / deterministic offline fixtures)
+├── apps/
+│   └── browser/          # macOS Electron control plane (isolated WebContentsView, menu-bar Tray, full-payload approval UI)
+├── benchmarks/           # T01–T20 contract & adversarial security test suites + sanitized real-world DOM fixtures
+└── examples/
+    ├── triage-drill/     # Dual-client (Claude Code + Cursor) MCP zero-trust snapshot & evidence verification drill
+    └── local-agent-client/ # Multi-page deterministic research & zero-LLM recalculation SDK example
 ```
-
-- **Works on Preset Dashboards & Any Custom Page**: Automatically extracts structured fields on supported error consoles, or **highlight any snippet with your mouse** on any internal webpage to extract, auto-scrub secrets, preview, and deliver once—never blind whole-page scraping.
-- **Zero-LLM Required Inside Intra**: No extra API key configuration needed; your external Claude Code or Cursor does the reasoning.
 
 ---
 
-## 3-Minute Quick Start (macOS)
+## What You Can Run on Intra
+
+1. **Private Knowledge & Internal Doc Verification** *(Notion / Feishu / Internal Wikis)*  
+   Deliver scoped technical specs or API tables from ARIA grid documents to your agent while blocking lateral directory-tree leakage.
+2. **Enterprise B2B & Operations Portals** *(Internal Admin / Retool / CRM)*  
+   Inspect scoped order/ticket records across nested drawers and same-origin `<iframe>` panels with instant SPA record-switch invalidation.
+3. **Production Console & Internal APM Triage** *(Cloud Logs / Internal Monitoring)*  
+   Extract stack frames, release tags, and breadcrumbs for coding agents while automatically scrubbing `Authorization`, `Cookie`, and webhook secrets.
+4. **Structured Multi-Page Evaluation (`@intra/sdk`)**  
+   Run parallel multi-source extraction with quote verification and deterministic constraint recalculation (`pnpm demo:client`).
+
+> **Universal Coverage**: Use declarative `ErrorExtractorProfile` templates for structured systems, or **highlight any region with your mouse** on any custom webpage to run the exact same local scrubbing, full-payload preview, and single-use delivery pipeline.
+
+---
+
+## Quick Start (3 Minutes on macOS)
 
 Requirements: **macOS**, **Node.js `>= 22.5`** (uses native `node:sqlite`), **`pnpm >= 10`**.
 
 ```bash
-# 1. Clone & install
+# 1. Clone & install workspace
 git clone https://github.com/Jasper-Jiang01/Intra.git
 cd Intra
 pnpm install
 
-# 2. Launch Intra (runs in window + macOS menu bar)
+# 2. Launch the Intra Control Plane (desktop window + macOS menu bar)
 pnpm dev
 ```
 
-In a second terminal, pair **Claude Code** or **Cursor** interactively (click **「确认配对」** when Intra prompts you):
+### Connect External Agents via MCP (Claude Code / Cursor)
+
+Pair your external MCP client interactively (click **Confirm Pairing** in Intra to bind a Keychain-encrypted credential—no internal LLM API key required):
 
 ```bash
-# Pair with Claude Code (~/.claude.json)
+# Pair Claude Code (~/.claude.json)
 pnpm mcp:pair
 
-# Or pair with Cursor (~/.cursor/mcp.json)
+# Or pair Cursor (~/.cursor/mcp.json)
 node --experimental-strip-types packages/mcp-server/src/cli.ts pair --target cursor
 ```
 
-### Try It Immediately Without Logging Into Anything
-1. In Intra, click **`MCP 管控`** (top-right) → **`1. 打开模拟内部报错后台`** (loads a realistic sanitized APM page `ISSUE-48291` packed with fake `Bearer` tokens, `Cookie` headers, `sk_test_` keys, unsaved textarea drafts, and hidden prompt-injection traps).
-2. Ask Claude Code / Cursor (or click **`2. 模拟 Claude Code 请求读取单条报错`**):
-   > *"Call Intra to read the current error record and trace the root cause in our local codebase."*
-3. Review the scrubbed fields in Intra, optionally click **`调整字段`** to uncheck fields, and click **`仅允许本次`**.
-
-You can also run the automated headless dual-client (`Claude Code` + `Cursor`) triage drill directly in your terminal:
+### Run Headless Infrastructure Drills (No UI Required)
 
 ```bash
+# 1. Dual-client (Claude Code + Cursor) zero-trust MCP pairing, scrubbing & single-use burn drill
 pnpm demo:triage
+
+# 2. Multi-page SDK deterministic extraction & 0-LLM constraint recalculation drill
+pnpm demo:client
+
+# 3. Full T01–T20 contract & adversarial security gate suite (34 tests)
+pnpm test && pnpm verify:security
 ```
 
 ---
 
-## Security Redlines (`T01–T20` Verified in CI)
+## Security Guarantees (`T01–T20`) & Roadmap
 
-Every commit runs 30+ automated contract and adversarial security tests (`pnpm test && pnpm verify:security`):
+All commits enforce 20 contract and adversarial security invariants (`benchmarks/tests/`):
+- **`T01–T12`**: Deterministic rule calculation, quote-to-DOM verification, crash checkpoint recovery, idempotency, and hard budget circuit breakers.
+- **`T13–T20`**: Keychain-backed client pairing (anti-spoofing & cross-client hijack defense), hidden unapproved tabs, SPA same-URL record/tenant switch invalidation, byte-for-byte preview parity, prompt-injection privilege isolation, single-use memory burn, and raw SQLite binary zero-body verification.
 
-- **`T13` Explicit Client Pairing**: Local processes cannot spoof `principal.id`. Credentials require interactive confirmation, are encrypted via macOS Keychain (`safeStorage`), and block cross-client `requestId` hijacking.
-- **`T14` Hidden Unapproved Tabs**: External MCP clients cannot enumerate open tab titles/URLs or trigger external URL navigation (`5` read-only single-use MCP tools only: `intra_request_read`, `intra_get_status`, `intra_get_result`, `intra_cancel_request`, `intra_locate_evidence`).
-- **`T15` SPA State & Record Binding**: Switching records/drawers (`E-1842` → `E-1843`) or tenants at the exact same URL immediately invalidates pending previews and marks old evidence anchors stale.
-- **`T16` What-You-See-Is-What-You-Send & Second-Pass Scrubbing**: Preview payload matches MCP output byte-for-byte; `Authorization`, `Cookie`, `X-API-Key`, JWTs, URL tokens, emails, phone numbers, and raw card/password JSON bodies are stripped automatically.
-- **`T17–T19` Prompt Injection Isolation, Race Cancellation & Single-Use Burn**: Untrusted web instructions cannot escalate privileges; approved snapshots self-destruct from memory on the first `intra_get_result` read.
-- **`T20` Zero-Body Disk Persistence**: Raw SQLite binary scan verifies zero error body text, zero stack traces, and zero tokens are persisted to disk in the v0.1 delivery flow.
+### Architectural Roadmap (Toward an Agent Execution Control Plane)
+- **Phase 1 (Current · `v0.1`)**: Read-only Zero-Trust Browser Container & Single-Use Evidence Gateway (`@intra/mcp` & `@intra/sdk`).
+- **Phase 2 (`v0.2`)**: Controlled Draft-Only Web Actions (AXTree form drafting with mandatory human last-mile submission).
+- **Phase 3 (`v0.3+`)**: Credential-Brokered Cross-App Connectors ("1Password + Docker for Agents"—brokering read-only DBs, enterprise APIs, and messaging without exposing raw keys to host agents).
 
-> Intra also includes an offline deterministic cross-page evaluation engine (`compare_plans.v1`, `T01–T12`) preserved as a benchmark for evidence locating and zero-LLM rule recalculation (`pnpm demo:client`).
-
----
-
-## Explicit Non-Goals
-
-To keep the attack surface minimal and auditability high, Intra deliberately **does not** aim to replace your daily browser:
-- No bookmark/history cloud sync, password autofill manager, or Chrome extension marketplace.
-- No raw CDP exposure, arbitrary `executeJavaScript` MCP tools, or unattended background form submission in v0.1.
+### Explicit Non-Goals
+Intra is **agent infrastructure**, not a consumer daily browser replacement: no bookmark cloud sync, password autofill manager, Chrome extension store, or raw CDP / `eval` exposure.
 
 ---
 
-## Documentation
+## Documentation & Governance
 
-- [3-Minute Setup Guide](docs/v01-quickstart-3min.md)
-- [Known Limitations & Trust Boundaries](docs/v01-known-limitations.md)
-- [System Architecture](docs/architecture.md)
-- [Technical Contracts & MCP Protocol](docs/contracts.md)
+- [System Architecture & Layering](docs/architecture.md)
+- [Core Technical Contracts & MCP/SDK Protocol](docs/contracts.md)
+- [3-Minute MCP Quickstart](docs/v01-quickstart-3min.md) · [Known Limitations & Trust Boundaries](docs/v01-known-limitations.md)
 - [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## License
