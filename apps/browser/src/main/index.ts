@@ -19,9 +19,6 @@ import type {
 } from '../shared/ipc-types.ts';
 import { ElectronTabManager } from './tab-manager.ts';
 
-// Enable built-in Node 22 SQLite inside Electron main process
-app.commandLine.appendSwitch('js-flags', '--experimental-sqlite');
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const LOCAL_USER: Principal = {
