@@ -5,10 +5,12 @@ import { app, BrowserWindow, dialog, ipcMain, safeStorage } from 'electron';
 import { FixtureModelAdapter, OpenAICompatibleModelAdapter, type ModelAdapter } from '@intra/models';
 import { PermissionGateway, type Principal } from '@intra/permissions';
 import {
+  inferTemplateAndDimensions,
   LocalIpcServer,
   RuntimeStore,
   TaskService,
   type ComparePlansConstraints,
+  type TaskTemplate,
 } from '@intra/runtime';
 import { IntraIpcClient } from '@intra/sdk';
 import type {
@@ -17,7 +19,7 @@ import type {
   UpdateModelSettingsInput,
   ViewportBounds,
 } from '../shared/ipc-types.ts';
-import { ElectronTabManager } from './tab-manager.ts';
+import { ElectronTabManager, NEWTAB_URL } from './tab-manager.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -199,21 +201,9 @@ async function createMainWindow(): Promise<void> {
     console.warn('[Intra] Local Unix socket server did not bind:', err);
   }
 
-  // Seed 3 starter benchmark pricing tabs so first-time open-source users can test immediately
-  tabManager.createTab(resolveStarterFixtureUrl('page_a.html'), {
-    customId: 'page_a',
-    selected: true,
+  // Start cleanly with a single modern Intra New Tab (no unstyled test HTML dumped on screen!)
+  tabManager.createTab(NEWTAB_URL, {
     activate: true,
-  });
-  tabManager.createTab(resolveStarterFixtureUrl('page_b.html'), {
-    customId: 'page_b',
-    selected: true,
-    activate: false,
-  });
-  tabManager.createTab(resolveStarterFixtureUrl('page_c.html'), {
-    customId: 'page_c',
-    selected: true,
-    activate: false,
   });
 
   // Register strict IPC handlers verifying trusted shell sender
@@ -233,7 +223,26 @@ async function createMainWindow(): Promise<void> {
 
   ipcMain.handle('tabs:create', (e, url?: string) => {
     assertTrustedSender(e);
-    return tabManager!.createTab(url || 'https://example.com', { activate: true });
+    return tabManager!.createTab(url || NEWTAB_URL, { activate: true });
+  });
+
+  ipcMain.handle('tabs:openBenchmarkSample', (e) => {
+    assertTrustedSender(e);
+    const created = [
+      tabManager!.createTab(resolveStarterFixtureUrl('page_a.html'), {
+        selected: true,
+        activate: true,
+      }),
+      tabManager!.createTab(resolveStarterFixtureUrl('page_b.html'), {
+        selected: true,
+        activate: false,
+      }),
+      tabManager!.createTab(resolveStarterFixtureUrl('page_c.html'), {
+        selected: true,
+        activate: false,
+      }),
+    ];
+    return created;
   });
 
   ipcMain.handle('tabs:close', (e, tabId: string) => {
@@ -292,6 +301,7 @@ async function createMainWindow(): Promise<void> {
       e,
       input: {
         goal: string;
+        template?: TaskTemplate;
         tabIds: string[];
         constraints: ComparePlansConstraints;
       },
@@ -299,7 +309,21 @@ async function createMainWindow(): Promise<void> {
       assertTrustedSender(e);
       const selectedInfos = input.tabIds
         .map((id) => tabManager!.getTabInfo(id))
-        .filter((t): t is NonNullable<typeof t> => Boolean(t));
+        .filter((t): t is NonNullable<typeof t> => Boolean(t && !t.isNewTab));
+
+      if (selectedInfos.length === 0) {
+        throw new Error('请先打开并选择至少 1 个真实网页标签。');
+      }
+
+      const inferred = inferTemplateAndDimensions(input.goal);
+      const chosenTemplate: TaskTemplate = input.template ?? inferred.template;
+      const mergedConstraints: ComparePlansConstraints = {
+        ...input.constraints,
+        dimensions:
+          input.constraints.dimensions && input.constraints.dimensions.length > 0
+            ? input.constraints.dimensions
+            : inferred.dimensions,
+      };
 
       const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
       for (const tab of selectedInfos) {
@@ -318,7 +342,7 @@ async function createMainWindow(): Promise<void> {
       return taskService!.createTask(
         {
           requestId: `ui_${Date.now()}`,
-          template: 'compare_plans.v1',
+          template: chosenTemplate,
           goal: input.goal,
           sources: selectedInfos.map((t) => ({
             sourceId: t.id,
@@ -327,7 +351,7 @@ async function createMainWindow(): Promise<void> {
             tabId: t.id,
             documentVersion: t.documentVersion,
           })),
-          constraints: input.constraints,
+          constraints: mergedConstraints,
         },
         LOCAL_USER,
       );

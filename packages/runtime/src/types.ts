@@ -8,17 +8,20 @@ export interface SourceRef {
   documentVersion: string;
 }
 
+export type TaskTemplate = 'compare_plans.v1' | 'web_research.v1';
+
 export interface ComparePlansConstraints {
   seats: number;
   monthly_budget_cny: number;
   billing: 'monthly' | 'annual' | 'any';
   required_features: string[];
+  dimensions?: string[];
 }
 
 export interface Task {
   id: string;
   owner: Principal;
-  template: 'compare_plans.v1';
+  template: TaskTemplate;
   goal: string;
   sources: SourceRef[];
   createdAt: string;
@@ -159,13 +162,40 @@ export interface ComparisonSummaryJson {
   unresolved: string[];
 }
 
+export interface WebResearchSummaryJson {
+  task_id: string;
+  run_id: string;
+  status: 'succeeded' | 'partial';
+  artifact_id: string;
+  scope: 'all_selected_sources' | 'verified_sources_only';
+  verified_sources: string[];
+  missing_sources: string[];
+  headline: string;
+  dimensions: string[];
+  pages: Array<{
+    source: string;
+    title: string;
+    url: string;
+    overview: string;
+    overview_evidence_refs: string[];
+    findings: Array<{
+      dimension: string;
+      summary: string;
+      evidence_refs: string[];
+    }>;
+  }>;
+  unresolved: string[];
+}
+
 export interface Artifact {
   id: string;
   runId: string;
   taskId: string;
+  template?: TaskTemplate;
   version: number;
   scope: 'all_selected_sources' | 'verified_sources_only';
   summaryJson: ComparisonSummaryJson;
+  researchJson?: WebResearchSummaryJson;
   markdown: string;
   factIds: string[];
   createdAt: string;
@@ -191,7 +221,7 @@ export interface RuntimeEvent {
 
 export interface CreateTaskInput {
   requestId: string;
-  template: 'compare_plans.v1';
+  template: TaskTemplate;
   goal: string;
   sources: SourceRef[];
   constraints: ComparePlansConstraints;

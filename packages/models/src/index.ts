@@ -34,9 +34,38 @@ export interface ModelExtractResponse {
   usage: ModelUsage;
 }
 
+export interface ExtractedDimensionItem {
+  dimension: string;
+  summary: string;
+  quote?: string;
+}
+
+export interface ExtractedPageResearch {
+  pageTitle: string;
+  overview: string;
+  overviewQuote?: string;
+  items: ExtractedDimensionItem[];
+  openQuestions: string[];
+}
+
+export interface ModelResearchRequest {
+  sourceId: string;
+  visibleText: string;
+  goal: string;
+  dimensions: string[];
+  signal?: AbortSignal;
+}
+
+export interface ModelResearchResponse {
+  modelId: string;
+  research: ExtractedPageResearch;
+  usage: ModelUsage;
+}
+
 export interface ModelAdapter {
   readonly modelId: string;
   extractPlanFacts(req: ModelExtractRequest): Promise<ModelExtractResponse>;
+  extractPageResearch?(req: ModelResearchRequest): Promise<ModelResearchResponse>;
 }
 
 /**
@@ -100,6 +129,72 @@ export class FixtureModelAdapter implements ModelAdapter {
       modelId: this.modelId,
       candidate,
       usage: { inputTokens: 320, outputTokens: 120, estimatedCostUsd: 0.0012 },
+    };
+  }
+
+  async extractPageResearch(req: ModelResearchRequest): Promise<ModelResearchResponse> {
+    if (req.signal?.aborted) {
+      throw new Error('ABORTED');
+    }
+    if (this.delayMs > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, this.delayMs);
+        req.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(new Error('ABORTED'));
+          },
+          { once: true },
+        );
+      });
+    }
+    this.callCount += 1;
+
+    const lines = req.visibleText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const pageTitle = lines[0] ?? req.sourceId;
+    const informativeLines = lines.filter((l) => l.length >= 14);
+    const fallbackPool = informativeLines.length > 0 ? informativeLines : lines;
+
+    const overviewLine = fallbackPool[1] ?? fallbackPool[0] ?? '页面已完成可见正文采集。';
+    const dims =
+      req.dimensions.length > 0 ? req.dimensions : ['核心定位', '关键信息与亮点', '限制或注意事项'];
+
+    const usedIndices = new Set<number>();
+    const items: ExtractedDimensionItem[] = dims.map((dim, idx) => {
+      const keywords = dim
+        .replace(/[、，,/\s]+/g, ' ')
+        .split(' ')
+        .filter((k) => k.length >= 2);
+
+      let matchedIdx = fallbackPool.findIndex(
+        (line, i) => !usedIndices.has(i) && keywords.some((kw) => line.toLowerCase().includes(kw.toLowerCase())),
+      );
+      if (matchedIdx === -1) {
+        matchedIdx = Math.min(idx + 1, Math.max(0, fallbackPool.length - 1));
+      }
+      usedIndices.add(matchedIdx);
+      const chosenLine = fallbackPool[matchedIdx] ?? overviewLine;
+      return {
+        dimension: dim,
+        summary: chosenLine.length > 120 ? `${chosenLine.slice(0, 117)}...` : chosenLine,
+        quote: chosenLine,
+      };
+    });
+
+    return {
+      modelId: this.modelId,
+      research: {
+        pageTitle,
+        overview: overviewLine.length > 140 ? `${overviewLine.slice(0, 137)}...` : overviewLine,
+        overviewQuote: overviewLine,
+        items,
+        openQuestions: [],
+      },
+      usage: { inputTokens: 380, outputTokens: 160, estimatedCostUsd: 0.0014 },
     };
   }
 }

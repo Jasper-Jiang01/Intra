@@ -6,6 +6,7 @@ import type {
   RuntimeEvent,
   Step,
   Task,
+  TaskTemplate,
 } from '@intra/runtime';
 
 export interface BrowserTabInfo {
@@ -13,6 +14,8 @@ export interface BrowserTabInfo {
   title: string;
   url: string;
   sanitizedUrl: string;
+  faviconUrl?: string;
+  isNewTab: boolean;
   documentVersion: string;
   isLoading: boolean;
   canGoBack: boolean;
@@ -60,6 +63,7 @@ export interface IntraBridgeApi {
   tabs: {
     list: () => Promise<{ tabs: BrowserTabInfo[]; activeTabId: string | null }>;
     create: (url?: string) => Promise<BrowserTabInfo>;
+    openBenchmarkSample: () => Promise<BrowserTabInfo[]>;
     close: (tabId: string) => Promise<void>;
     activate: (tabId: string | null) => Promise<void>;
     navigate: (tabId: string, urlOrQuery: string) => Promise<void>;
@@ -77,6 +81,7 @@ export interface IntraBridgeApi {
     list: () => Promise<TaskListEntry[]>;
     createFromSelectedTabs: (input: {
       goal: string;
+      template?: TaskTemplate;
       tabIds: string[];
       constraints: ComparePlansConstraints;
     }) => Promise<{ taskId: string; runId: string }>;

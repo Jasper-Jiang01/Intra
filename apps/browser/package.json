@@ -16,6 +16,7 @@
     "@intra/permissions": "workspace:*",
     "@intra/runtime": "workspace:*",
     "@intra/sdk": "workspace:*",
+    "lucide-react": "^1.96.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

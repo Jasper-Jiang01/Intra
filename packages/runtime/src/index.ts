@@ -4,3 +4,4 @@ export * from './sqlite-store.ts';
 export * from './service.ts';
 export * from './ipc-server.ts';
 export * from './rules/compare-plans.ts';
+export * from './rules/web-research.ts';

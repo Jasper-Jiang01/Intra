@@ -11,11 +11,14 @@ import {
 } from '@intra/browser-engine';
 import type { BrowserTabInfo, ViewportBounds } from '../shared/ipc-types.ts';
 
+export const NEWTAB_URL = 'intra://newtab';
+
 interface ManagedTab {
   id: string;
   view: WebContentsView;
   title: string;
   url: string;
+  faviconUrl?: string;
   docSeq: number;
   selectedForTask: boolean;
 }
@@ -42,15 +45,19 @@ export class ElectronTabManager implements BrowserEngine {
     this.sessionConfigured = true;
     const browsingSession = session.fromPartition(BROWSING_PARTITION);
 
-    // Deny sensitive hardware/ambient permissions by default (docs/security-and-permissions.md)
+    // Deny sensitive hardware/ambient permissions by default
     browsingSession.setPermissionRequestHandler((_wc, _permission, callback) => {
       callback(false);
     });
   }
 
-  createTab(initialUrl: string, options?: { selected?: boolean; activate?: boolean; customId?: string }): BrowserTabInfo {
+  createTab(
+    initialUrl: string = NEWTAB_URL,
+    options?: { selected?: boolean; activate?: boolean; customId?: string; title?: string },
+  ): BrowserTabInfo {
     this.tabSeq += 1;
     const id = options?.customId ?? `tab_${this.tabSeq}`;
+    const isStartNewTab = !initialUrl || initialUrl === NEWTAB_URL;
 
     const view = new WebContentsView({
       webPreferences: {
@@ -66,8 +73,8 @@ export class ElectronTabManager implements BrowserEngine {
     const managed: ManagedTab = {
       id,
       view,
-      title: '加载中…',
-      url: initialUrl,
+      title: options?.title ?? (isStartNewTab ? '新标签页' : '加载中…'),
+      url: isStartNewTab ? NEWTAB_URL : initialUrl,
       docSeq: 1,
       selectedForTask: options?.selected ?? false,
     };
@@ -75,7 +82,7 @@ export class ElectronTabManager implements BrowserEngine {
 
     const wc = view.webContents;
 
-    // Restrict popups: open safe http(s) links as controlled tabs; deny everything else
+    // Open safe http(s) popup links as controlled tabs
     wc.setWindowOpenHandler(({ url }) => {
       if (url.startsWith('https://') || url.startsWith('http://')) {
         this.createTab(url, { activate: true });
@@ -83,7 +90,6 @@ export class ElectronTabManager implements BrowserEngine {
       return { action: 'deny' };
     });
 
-    // Block dangerous protocol navigations from remote pages
     wc.on('will-navigate', (event, navUrl) => {
       const allowed =
         navUrl.startsWith('https://') ||
@@ -95,8 +101,17 @@ export class ElectronTabManager implements BrowserEngine {
     });
 
     wc.on('page-title-updated', (_e, title) => {
-      managed.title = title || managed.url;
-      this.onChange();
+      if (managed.url !== NEWTAB_URL) {
+        managed.title = title || managed.url;
+        this.onChange();
+      }
+    });
+
+    wc.on('page-favicon-updated', (_e, favicons) => {
+      if (favicons.length > 0 && managed.url !== NEWTAB_URL) {
+        managed.faviconUrl = favicons[0];
+        this.onChange();
+      }
     });
 
     wc.on('did-start-loading', () => {
@@ -104,21 +119,30 @@ export class ElectronTabManager implements BrowserEngine {
     });
 
     wc.on('did-stop-loading', () => {
-      managed.url = wc.getURL() || managed.url;
-      managed.title = wc.getTitle() || managed.title;
+      if (managed.url !== NEWTAB_URL) {
+        const currentUrl = wc.getURL();
+        if (currentUrl && currentUrl !== 'about:blank') {
+          managed.url = currentUrl;
+        }
+        managed.title = wc.getTitle() || managed.title;
+      }
       this.onChange();
     });
 
     // Increment documentVersion on every navigation so old page read Grants auto-expire (T06)
     wc.on('did-navigate', (_e, navUrl) => {
+      if (navUrl === 'about:blank') return;
       if (managed.url && managed.url !== navUrl) {
         managed.docSeq += 1;
       }
       managed.url = navUrl;
+      this.syncLayout();
       this.onChange();
     });
 
-    void wc.loadURL(this.normalizeUrlOrSearch(initialUrl));
+    if (!isStartNewTab) {
+      void wc.loadURL(this.normalizeUrlOrSearch(initialUrl));
+    }
 
     if (options?.activate !== false) {
       this.activateTab(id);
@@ -134,11 +158,17 @@ export class ElectronTabManager implements BrowserEngine {
     const managed = this.tabs.get(tabId);
     if (!managed) return;
 
-    this.win.contentView.removeChildView(managed.view);
+    const children = this.win.contentView.children;
+    if (children.includes(managed.view)) {
+      this.win.contentView.removeChildView(managed.view);
+    }
     managed.view.webContents.close();
     this.tabs.delete(tabId);
 
-    if (this.activeTabId === tabId) {
+    if (this.tabs.size === 0) {
+      const fresh = this.createTab(NEWTAB_URL, { activate: true });
+      this.activeTabId = fresh.id;
+    } else if (this.activeTabId === tabId) {
       const remaining = [...this.tabs.keys()];
       this.activeTabId = remaining.at(-1) ?? null;
     }
@@ -146,9 +176,6 @@ export class ElectronTabManager implements BrowserEngine {
     this.onChange();
   }
 
-  /**
-   * Pass `null` when switching to a React-rendered Task Tab or Task Library so WebContentsViews hide cleanly.
-   */
   activateTab(tabId: string | null): void {
     if (tabId !== null && !this.tabs.has(tabId)) return;
     this.activeTabId = tabId;
@@ -159,9 +186,23 @@ export class ElectronTabManager implements BrowserEngine {
   navigate(tabId: string, urlOrQuery: string): void {
     const managed = this.tabs.get(tabId);
     if (!managed) return;
-    const target = this.normalizeUrlOrSearch(urlOrQuery);
+    const trimmed = urlOrQuery.trim();
+    if (!trimmed || trimmed === NEWTAB_URL) {
+      managed.url = NEWTAB_URL;
+      managed.title = '新标签页';
+      managed.faviconUrl = undefined;
+      managed.selectedForTask = false;
+      this.syncLayout();
+      this.onChange();
+      return;
+    }
+
+    const target = this.normalizeUrlOrSearch(trimmed);
     managed.docSeq += 1;
     managed.url = target;
+    managed.title = '加载中…';
+    managed.faviconUrl = undefined;
+    this.syncLayout();
     void managed.view.webContents.loadURL(target);
     this.onChange();
   }
@@ -182,7 +223,7 @@ export class ElectronTabManager implements BrowserEngine {
 
   reload(tabId: string): void {
     const managed = this.tabs.get(tabId);
-    if (!managed) return;
+    if (!managed || managed.url === NEWTAB_URL) return;
     managed.docSeq += 1;
     managed.view.webContents.reload();
     this.onChange();
@@ -190,7 +231,7 @@ export class ElectronTabManager implements BrowserEngine {
 
   toggleSelected(tabId: string): BrowserTabInfo[] {
     const managed = this.tabs.get(tabId);
-    if (managed) {
+    if (managed && managed.url !== NEWTAB_URL) {
       managed.selectedForTask = !managed.selectedForTask;
       this.onChange();
     }
@@ -220,7 +261,9 @@ export class ElectronTabManager implements BrowserEngine {
     const children = this.win.contentView.children;
 
     for (const [id, managed] of this.tabs.entries()) {
+      const isNewTab = managed.url === NEWTAB_URL;
       const shouldShow =
+        !isNewTab &&
         this.bounds.visible &&
         this.activeTabId === id &&
         this.bounds.width > 10 &&
@@ -263,17 +306,25 @@ export class ElectronTabManager implements BrowserEngine {
 
   private toTabInfo(managed: ManagedTab): BrowserTabInfo {
     const wc = managed.view.webContents;
-    const liveUrl = !wc.isDestroyed() && wc.getURL() ? wc.getURL() : managed.url;
+    const isNewTab = managed.url === NEWTAB_URL;
+    const wcUrl = !wc.isDestroyed() ? wc.getURL() : '';
+    const liveUrl = isNewTab
+      ? NEWTAB_URL
+      : wcUrl && wcUrl !== 'about:blank'
+        ? wcUrl
+        : managed.url;
     return {
       id: managed.id,
-      title: managed.title,
+      title: isNewTab ? '新标签页' : managed.title,
       url: liveUrl,
-      sanitizedUrl: sanitizeUrl(liveUrl),
+      sanitizedUrl: isNewTab ? NEWTAB_URL : sanitizeUrl(liveUrl),
+      faviconUrl: isNewTab ? undefined : managed.faviconUrl,
+      isNewTab,
       documentVersion: `doc_v${managed.docSeq}`,
-      isLoading: !wc.isDestroyed() && wc.isLoading(),
-      canGoBack: !wc.isDestroyed() && wc.navigationHistory.canGoBack(),
-      canGoForward: !wc.isDestroyed() && wc.navigationHistory.canGoForward(),
-      selectedForTask: managed.selectedForTask,
+      isLoading: !isNewTab && !wc.isDestroyed() && wc.isLoading(),
+      canGoBack: !isNewTab && !wc.isDestroyed() && wc.navigationHistory.canGoBack(),
+      canGoForward: !isNewTab && !wc.isDestroyed() && wc.navigationHistory.canGoForward(),
+      selectedForTask: isNewTab ? false : managed.selectedForTask,
     };
   }
 
@@ -281,8 +332,8 @@ export class ElectronTabManager implements BrowserEngine {
 
   async captureVisibleText(sourceId: string, signal?: AbortSignal): Promise<CapturedPage> {
     const managed = this.tabs.get(sourceId);
-    if (!managed || managed.view.webContents.isDestroyed()) {
-      throw new Error(`Tab not found: ${sourceId}`);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      throw new Error(`Tab not ready for capture: ${sourceId}`);
     }
     if (signal?.aborted) {
       throw new Error('ABORTED');
@@ -291,7 +342,7 @@ export class ElectronTabManager implements BrowserEngine {
     const wc = managed.view.webContents;
     if (wc.isLoading()) {
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 4000);
+        const timer = setTimeout(resolve, 4500);
         wc.once('did-stop-loading', () => {
           clearTimeout(timer);
           resolve();

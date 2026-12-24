@@ -6,12 +6,13 @@ import type {
   UpdateModelSettingsInput,
   ViewportBounds,
 } from '../shared/ipc-types.ts';
-import type { ComparePlansConstraints, RuntimeEvent } from '@intra/runtime';
+import type { ComparePlansConstraints, RuntimeEvent, TaskTemplate } from '@intra/runtime';
 
 const api: IntraBridgeApi = {
   tabs: {
     list: () => ipcRenderer.invoke('tabs:list'),
     create: (url?: string) => ipcRenderer.invoke('tabs:create', url),
+    openBenchmarkSample: () => ipcRenderer.invoke('tabs:openBenchmarkSample'),
     close: (tabId: string) => ipcRenderer.invoke('tabs:close', tabId),
     activate: (tabId: string | null) => ipcRenderer.invoke('tabs:activate', tabId),
     navigate: (tabId: string, urlOrQuery: string) =>
@@ -39,6 +40,7 @@ const api: IntraBridgeApi = {
     list: () => ipcRenderer.invoke('tasks:list'),
     createFromSelectedTabs: (input: {
       goal: string;
+      template?: TaskTemplate;
       tabIds: string[];
       constraints: ComparePlansConstraints;
     }) => ipcRenderer.invoke('tasks:createFromSelectedTabs', input),

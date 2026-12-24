@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { BrowserEngine } from '@intra/browser-engine';
 import { locateQuoteInText } from '@intra/browser-engine';
-import type { ExtractedPlanCandidate, ModelAdapter } from '@intra/models';
+import type {
+  ExtractedPageResearch,
+  ExtractedPlanCandidate,
+  ModelAdapter,
+} from '@intra/models';
 import {
   BudgetTracker,
   DEFAULT_BUDGET,
@@ -11,6 +15,7 @@ import {
   type Principal,
 } from '@intra/permissions';
 import { evaluateComparePlans } from './rules/compare-plans.ts';
+import { evaluateWebResearch, inferTemplateAndDimensions } from './rules/web-research.ts';
 import { RuntimeStore } from './store.ts';
 import {
   RuntimeError,
@@ -567,14 +572,17 @@ export class TaskService {
 
       this.setRunStatus(run, 'verifying');
 
-      // Deterministic calculation step (0 LLM calls)
+      // Deterministic synthesis/calculation step (0 LLM calls)
+      const isResearch = task.template === 'web_research.v1';
       const calcStep: Step = {
         id: this.nextId('step'),
         runId: run.id,
-        kind: 'calculate',
-        executor: 'rules:compare_plans.v1',
+        kind: isResearch ? 'summarize' : 'calculate',
+        executor: isResearch ? 'rules:web_research.v1' : 'rules:compare_plans.v1',
         dependsOn: [],
-        inputSummary: `seats=${run.constraints.seats}, budget=${run.constraints.monthly_budget_cny}`,
+        inputSummary: isResearch
+          ? `dimensions=${(run.constraints.dimensions ?? []).join(',')}`
+          : `seats=${run.constraints.seats}, budget=${run.constraints.monthly_budget_cny}`,
         attempts: 1,
         status: 'running',
       };
@@ -600,6 +608,20 @@ export class TaskService {
         constraints: run.constraints,
       });
 
+      const researchResult = isResearch
+        ? evaluateWebResearch({
+            taskId: task.id,
+            runId: run.id,
+            artifactId,
+            goal: task.goal,
+            allSources: task.sources,
+            verifiedSourceIds: verifiedOrderedIds,
+            facts: allFacts,
+            dimensions:
+              run.constraints.dimensions ?? inferTemplateAndDimensions(task.goal).dimensions,
+          })
+        : undefined;
+
       if (controller.signal.aborted || this.isHalted(run.id)) {
         return;
       }
@@ -608,11 +630,13 @@ export class TaskService {
         id: artifactId,
         runId: run.id,
         taskId: task.id,
+        template: task.template,
         version: run.version,
-        scope: evalResult.summaryJson.scope,
+        scope: researchResult ? researchResult.researchJson.scope : evalResult.summaryJson.scope,
         summaryJson: evalResult.summaryJson,
-        markdown: evalResult.markdown,
-        factIds: evalResult.usedFactIds,
+        researchJson: researchResult?.researchJson,
+        markdown: researchResult ? researchResult.markdown : evalResult.markdown,
+        factIds: researchResult ? researchResult.usedFactIds : evalResult.usedFactIds,
         createdAt: new Date().toISOString(),
       };
 
@@ -680,6 +704,7 @@ export class TaskService {
       stepId: captureStep.id,
       kind: 'capture',
       sourceId: source.sourceId,
+      sourceTitle: source.title,
     });
 
     let captured;
@@ -753,7 +778,9 @@ export class TaskService {
     this.store.saveStep(captureStep);
     this.store.appendEvent(run.id, 'step.succeeded', {
       stepId: captureStep.id,
+      kind: 'capture',
       sourceId: source.sourceId,
+      sourceTitle: captured.title || source.title,
     });
 
     // 3. Reserve model budget & run extraction (T10)
@@ -773,6 +800,7 @@ export class TaskService {
       stepId: extractStep.id,
       kind: 'extract',
       sourceId: source.sourceId,
+      sourceTitle: captured.title || source.title,
     });
 
     try {
@@ -789,35 +817,151 @@ export class TaskService {
     }
 
     try {
-      const response = await this.modelAdapter.extractPlanFacts({
-        sourceId: source.sourceId,
-        visibleText: snapshot.visibleText,
-        goal: task.goal,
-        signal,
-      });
+      if (task.template === 'web_research.v1' && this.modelAdapter.extractPageResearch) {
+        const dims =
+          run.constraints.dimensions ?? inferTemplateAndDimensions(task.goal).dimensions;
+        const response = await this.modelAdapter.extractPageResearch({
+          sourceId: source.sourceId,
+          visibleText: snapshot.visibleText,
+          goal: task.goal,
+          dimensions: dims,
+          signal,
+        });
 
-      // Refuse late writes if run was cancelled or paused mid-flight (T09)
-      if (signal.aborted || this.isHalted(run.id)) {
-        extractStep.status = 'cancelled';
-        this.store.saveStep(extractStep);
-        return false;
+        if (signal.aborted || this.isHalted(run.id)) {
+          extractStep.status = 'cancelled';
+          this.store.saveStep(extractStep);
+          return false;
+        }
+
+        budgetTracker.settleModelCall(response.usage);
+        this.persistResearchFacts(task.id, snapshot, response.research);
+      } else {
+        const response = await this.modelAdapter.extractPlanFacts({
+          sourceId: source.sourceId,
+          visibleText: snapshot.visibleText,
+          goal: task.goal,
+          signal,
+        });
+
+        // Refuse late writes if run was cancelled or paused mid-flight (T09)
+        if (signal.aborted || this.isHalted(run.id)) {
+          extractStep.status = 'cancelled';
+          this.store.saveStep(extractStep);
+          return false;
+        }
+
+        budgetTracker.settleModelCall(response.usage);
+        this.persistCandidateFacts(task.id, snapshot, response.candidate);
       }
-
-      budgetTracker.settleModelCall(response.usage);
-      this.persistCandidateFacts(task.id, snapshot, response.candidate);
 
       extractStep.status = 'succeeded';
       this.store.saveStep(extractStep);
       this.store.appendEvent(run.id, 'step.succeeded', {
         stepId: extractStep.id,
+        kind: 'extract',
         sourceId: source.sourceId,
+        sourceTitle: captured.title || source.title,
       });
       return true;
     } catch {
       extractStep.status = signal.aborted || this.isHalted(run.id) ? 'cancelled' : 'failed';
       extractStep.errorCode = 'EXTRACT_ERROR';
       this.store.saveStep(extractStep);
+      this.store.appendEvent(run.id, 'step.failed', {
+        stepId: extractStep.id,
+        kind: 'extract',
+        sourceId: source.sourceId,
+        sourceTitle: captured.title || source.title,
+        errorCode: 'EXTRACT_ERROR',
+      });
       return false;
+    }
+  }
+
+  private persistResearchFacts(
+    taskId: string,
+    snapshot: Snapshot,
+    research: ExtractedPageResearch,
+  ): void {
+    // Clear prior research facts for this source on re-fetch
+    for (const [id, existing] of [...this.store.facts.entries()]) {
+      if (
+        existing.taskId === taskId &&
+        existing.sourceId === snapshot.sourceId &&
+        existing.fieldName.startsWith('research_')
+      ) {
+        this.store.facts.delete(id);
+      }
+    }
+
+    const createEvidenceIfFound = (fieldName: string, quote?: string): string[] => {
+      if (!quote) return [];
+      const match = locateQuoteInText(snapshot.visibleText, quote);
+      const exact = match.found ? match.exactText : quote;
+      const ev: Evidence = {
+        id: this.nextId('ev'),
+        taskId,
+        snapshotId: snapshot.id,
+        sourceId: snapshot.sourceId,
+        fieldName,
+        quote: exact,
+        locator: {
+          exactText: exact,
+          prefix: match.found ? match.prefix : undefined,
+          suffix: match.found ? match.suffix : undefined,
+        },
+        capturedAt: snapshot.capturedAt,
+      };
+      this.store.saveEvidence(ev);
+      return [ev.id];
+    };
+
+    const overviewEv = createEvidenceIfFound('research_overview', research.overviewQuote);
+
+    this.store.saveFact({
+      id: this.nextId('fact'),
+      taskId,
+      sourceId: snapshot.sourceId,
+      fieldName: 'research_title',
+      value: research.pageTitle || snapshot.title,
+      evidenceIds: overviewEv,
+      verificationStatus: 'supported',
+    });
+
+    this.store.saveFact({
+      id: this.nextId('fact'),
+      taskId,
+      sourceId: snapshot.sourceId,
+      fieldName: 'research_overview',
+      value: research.overview,
+      evidenceIds: overviewEv,
+      verificationStatus: overviewEv.length > 0 ? 'supported' : 'unverified',
+    });
+
+    for (const item of research.items) {
+      const dimEv = createEvidenceIfFound(`research_dim:${item.dimension}`, item.quote);
+      this.store.saveFact({
+        id: this.nextId('fact'),
+        taskId,
+        sourceId: snapshot.sourceId,
+        fieldName: `research_dim:${item.dimension}`,
+        value: item.summary,
+        evidenceIds: dimEv,
+        verificationStatus: dimEv.length > 0 ? 'supported' : 'unverified',
+      });
+    }
+
+    for (const q of research.openQuestions) {
+      this.store.saveFact({
+        id: this.nextId('fact'),
+        taskId,
+        sourceId: snapshot.sourceId,
+        fieldName: 'research_question',
+        value: q,
+        evidenceIds: [],
+        verificationStatus: 'unknown',
+      });
     }
   }
 
