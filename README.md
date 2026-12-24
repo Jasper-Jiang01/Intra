@@ -60,8 +60,8 @@ Requirements: **macOS**, **Node.js `>= 22.5`** (uses native `node:sqlite`), **`p
 
 ```bash
 # 1. Clone & install
-git clone https://github.com/Jasper-Jiang01/intra.git
-cd intra
+git clone https://github.com/Jasper-Jiang01/Intra.git
+cd Intra
 pnpm install
 
 # 2. Launch Intra (runs in window + macOS menu bar)

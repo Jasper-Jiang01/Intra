@@ -58,8 +58,8 @@ Claude Code 请求读取一条报错记录
 
 ```bash
 # 1. 克隆并安装依赖
-git clone https://github.com/Jasper-Jiang01/intra.git
-cd intra
+git clone https://github.com/Jasper-Jiang01/Intra.git
+cd Intra
 pnpm install
 
 # 2. 启动 Intra 桌面与菜单栏控制端
