@@ -1,0 +1,30 @@
+{
+  "name": "@intra/browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Intra agent-native desktop browser for macOS",
+  "type": "module",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview"
+  },
+  "dependencies": {
+    "@intra/browser-engine": "workspace:*",
+    "@intra/models": "workspace:*",
+    "@intra/permissions": "workspace:*",
+    "@intra/runtime": "workspace:*",
+    "@intra/sdk": "workspace:*",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.3",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.1.5",
+    "electron-vite": "^3.0.0",
+    "vite": "^6.2.0"
+  }
+}

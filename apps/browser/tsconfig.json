@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "baseUrl": ".",
+    "paths": {
+      "@intra/permissions": ["../../packages/permissions/src/index.ts"],
+      "@intra/browser-engine": ["../../packages/browser-engine/src/index.ts"],
+      "@intra/models": ["../../packages/models/src/index.ts"],
+      "@intra/runtime": ["../../packages/runtime/src/index.ts"],
+      "@intra/sdk": ["../../packages/sdk/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*"]
+}

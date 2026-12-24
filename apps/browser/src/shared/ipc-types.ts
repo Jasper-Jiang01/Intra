@@ -1,0 +1,114 @@
+import type {
+  Artifact,
+  ComparePlansConstraints,
+  Evidence,
+  Run,
+  RuntimeEvent,
+  Step,
+  Task,
+} from '@intra/runtime';
+
+export interface BrowserTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  sanitizedUrl: string;
+  documentVersion: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  selectedForTask: boolean;
+}
+
+export interface ViewportBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+}
+
+export interface ModelSettingsView {
+  mode: 'fixture' | 'byok';
+  baseUrl: string;
+  modelId: string;
+  hasApiKey: boolean;
+  ipcSocketPath: string;
+}
+
+export interface UpdateModelSettingsInput {
+  mode: 'fixture' | 'byok';
+  baseUrl: string;
+  modelId: string;
+  apiKey?: string;
+}
+
+export interface PendingExternalApproval {
+  approvalId: string;
+  agentId: string;
+  agentLabel?: string;
+  goal: string;
+  sourceIds: string[];
+}
+
+export interface TaskListEntry {
+  task: Task;
+  runs: Run[];
+}
+
+export interface IntraBridgeApi {
+  tabs: {
+    list: () => Promise<{ tabs: BrowserTabInfo[]; activeTabId: string | null }>;
+    create: (url?: string) => Promise<BrowserTabInfo>;
+    close: (tabId: string) => Promise<void>;
+    activate: (tabId: string | null) => Promise<void>;
+    navigate: (tabId: string, urlOrQuery: string) => Promise<void>;
+    goBack: (tabId: string) => Promise<void>;
+    goForward: (tabId: string) => Promise<void>;
+    reload: (tabId: string) => Promise<void>;
+    toggleSelected: (tabId: string) => Promise<BrowserTabInfo[]>;
+    setViewportBounds: (bounds: ViewportBounds) => Promise<void>;
+    focusQuote: (sourceId: string, exactText?: string) => Promise<boolean>;
+    onUpdated: (
+      cb: (payload: { tabs: BrowserTabInfo[]; activeTabId: string | null }) => void,
+    ) => () => void;
+  };
+  tasks: {
+    list: () => Promise<TaskListEntry[]>;
+    createFromSelectedTabs: (input: {
+      goal: string;
+      tabIds: string[];
+      constraints: ComparePlansConstraints;
+    }) => Promise<{ taskId: string; runId: string }>;
+    rerun: (input: {
+      taskId: string;
+      changes: Partial<ComparePlansConstraints>;
+      reuseFacts: boolean;
+    }) => Promise<{ runId: string }>;
+    delete: (taskId: string) => Promise<void>;
+  };
+  runs: {
+    get: (runId: string) => Promise<{ run: Run; steps: Step[] }>;
+    events: (runId: string, afterSeq?: number) => Promise<RuntimeEvent[]>;
+    pause: (runId: string) => Promise<{ status: string }>;
+    resume: (runId: string) => Promise<Run>;
+    cancel: (runId: string) => Promise<{ status: string }>;
+    onEvent: (cb: (event: RuntimeEvent) => void) => () => void;
+  };
+  artifacts: {
+    get: (artifactId: string) => Promise<Artifact>;
+    exportMarkdown: (artifactId: string) => Promise<{ saved: boolean; filePath?: string }>;
+  };
+  evidence: {
+    get: (evidenceId: string) => Promise<Evidence>;
+  };
+  settings: {
+    get: () => Promise<ModelSettingsView>;
+    update: (input: UpdateModelSettingsInput) => Promise<ModelSettingsView>;
+  };
+  externalIpc: {
+    triggerDemoCall: () => Promise<{ ok: boolean; error?: string }>;
+    respondApproval: (approvalId: string, approved: boolean) => Promise<void>;
+    onApprovalRequired: (cb: (req: PendingExternalApproval) => void) => () => void;
+  };
+}

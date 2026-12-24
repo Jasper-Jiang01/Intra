@@ -1,0 +1,14 @@
+{
+  "name": "@intra/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@intra/browser-engine": "workspace:*",
+    "@intra/models": "workspace:*",
+    "@intra/permissions": "workspace:*"
+  }
+}

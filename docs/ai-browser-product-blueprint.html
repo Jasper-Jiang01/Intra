@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 浏览器 · 产品概念蓝图</title>
+<style>
+  :root {
+    --bg: #F7F7F5;
+    --surface: #FFFFFF;
+    --surface-muted: #F2F2F0;
+    --text: #171717;
+    --text-muted: #6B6B68;
+    --border: rgba(23, 23, 23, 0.10);
+    --border-strong: rgba(23, 23, 23, 0.18);
+    --brand: #0FDC78;
+    --brand-strong: #05994F;
+    --brand-soft: #E5FFF2;
+    --brand-text: #004D26;
+    --accent: #80C1FF;
+    --warning: #EFAA17;
+    --radius: 10px;
+    --radius-lg: 16px;
+    --maxw: 920px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+    font-size: 16px;
+  }
+  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 28px; }
+
+  /* ===== Header ===== */
+  header { padding: 72px 0 40px; }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 13px; font-weight: 600; letter-spacing: .04em;
+    color: var(--brand-text);
+    background: var(--brand-soft);
+    padding: 6px 14px; border-radius: 999px;
+  }
+  .eyebrow .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--brand); }
+  h1 {
+    font-size: 56px; line-height: 1.12; font-weight: 700;
+    letter-spacing: -0.02em; margin: 24px 0 16px;
+  }
+  h1 .mark { color: var(--brand-strong); }
+  .lead { font-size: 20px; line-height: 1.65; color: var(--text-muted); max-width: 640px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
+  .chip {
+    font-size: 13px; color: var(--text-muted);
+    border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px;
+    background: var(--surface);
+  }
+
+  /* ===== Section scaffolding ===== */
+  section { padding: 48px 0; border-top: 1px solid var(--border); }
+  .sec-head { margin-bottom: 28px; }
+  .sec-num {
+    font-size: 13px; font-weight: 700; letter-spacing: .06em;
+    color: var(--brand-strong); text-transform: uppercase;
+  }
+  h2 { font-size: 28px; font-weight: 700; letter-spacing: -0.01em; margin-top: 8px; }
+  .sec-sub { color: var(--text-muted); margin-top: 8px; max-width: 640px; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius-lg); padding: 28px;
+  }
+
+  /* ===== Diff cards ===== */
+  .diff-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .diff {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius-lg); padding: 24px;
+  }
+  .diff .icon {
+    width: 40px; height: 40px; border-radius: 10px;
+    background: var(--brand-soft); color: var(--brand-text);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px; font-weight: 700; margin-bottom: 16px;
+  }
+  .diff h3 { font-size: 18px; font-weight: 650; margin-bottom: 8px; }
+  .diff p { font-size: 14px; color: var(--text-muted); }
+  .diff .gap {
+    margin-top: 14px; font-size: 13px; color: var(--text-muted);
+    padding-top: 12px; border-top: 1px dashed var(--border);
+  }
+  .diff .gap b { color: var(--text); font-weight: 600; }
+
+  /* ===== Diagram ===== */
+  .diagram { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 20px; }
+  .diagram svg { width: 100%; height: auto; display: block; }
+  .diagram-note { font-size: 14px; color: var(--text-muted); margin-top: 16px; text-align: center; }
+
+  /* ===== IA wireframe ===== */
+  .browser {
+    background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg); overflow: hidden;
+    box-shadow: 0 24px 60px -30px rgba(23,23,23,0.25);
+  }
+  .browser-bar { padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface-muted); }
+  .traffic { display: flex; gap: 7px; margin-bottom: 12px; }
+  .traffic span { width: 11px; height: 11px; border-radius: 50%; background: var(--border-strong); }
+  .addr {
+    display: flex; align-items: center; gap: 10px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 999px; padding: 8px 16px; font-size: 13px; color: var(--text-muted);
+  }
+  .addr .spark { color: var(--brand-strong); font-weight: 600; }
+  .browser-body { display: grid; grid-template-columns: 220px 1fr 240px; min-height: 300px; }
+  .panel { padding: 18px; font-size: 13px; }
+  .panel-side { background: var(--surface-muted); border-right: 1px solid var(--border); }
+  .panel-main { background: var(--surface); }
+  .panel-right { background: var(--surface-muted); border-left: 1px solid var(--border); }
+  .panel-label {
+    font-size: 12px; font-weight: 700; letter-spacing: .04em;
+    color: var(--brand-strong); text-transform: uppercase; margin-bottom: 14px;
+  }
+  .ia-item {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 10px 12px; margin-bottom: 10px;
+    font-size: 13px;
+  }
+  .ia-item b { display: block; font-size: 13px; margin-bottom: 2px; }
+  .ia-item span { color: var(--text-muted); font-size: 12px; }
+  .main-mock {
+    border: 1px dashed var(--border-strong); border-radius: var(--radius);
+    padding: 20px; min-height: 240px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .mock-line { height: 10px; border-radius: 6px; background: var(--surface-muted); }
+  .mock-line.w60 { width: 60%; }
+  .mock-line.w40 { width: 40%; }
+  .mock-line.w80 { width: 80%; }
+  .mock-line.accent { background: var(--brand-soft); }
+
+  /* ===== Journey ===== */
+  .journey { display: flex; flex-direction: column; gap: 0; }
+  .step {
+    display: grid; grid-template-columns: 44px 1fr; gap: 18px;
+    padding: 18px 0; position: relative;
+  }
+  .step:not(:last-child)::after {
+    content: ""; position: absolute; left: 21px; top: 54px; bottom: -2px;
+    width: 2px; background: var(--border);
+  }
+  .step-num {
+    width: 44px; height: 44px; border-radius: 50%;
+    background: var(--brand-soft); color: var(--brand-text);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 16px; z-index: 1;
+  }
+  .step-body h3 { font-size: 17px; font-weight: 650; margin-bottom: 4px; }
+  .step-body p { font-size: 14px; color: var(--text-muted); }
+  .step-body .tag {
+    display: inline-block; font-size: 12px; font-weight: 600;
+    color: var(--brand-text); background: var(--brand-soft);
+    padding: 2px 10px; border-radius: 999px; margin-top: 8px;
+  }
+  .example {
+    background: var(--surface-muted); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px 20px; margin-bottom: 12px;
+    font-size: 14px;
+  }
+  .example .q { color: var(--brand-strong); font-weight: 600; }
+
+  /* ===== MVP scope ===== */
+  .scope { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .scope-col { border-radius: var(--radius-lg); padding: 24px; border: 1px solid var(--border); }
+  .scope-in { background: var(--surface); border-color: var(--brand); }
+  .scope-out { background: var(--surface); }
+  .scope-col h3 { font-size: 15px; font-weight: 700; margin-bottom: 14px; }
+  .scope-in h3 { color: var(--brand-strong); }
+  .scope-out h3 { color: var(--text-muted); }
+  .scope-col ul { list-style: none; }
+  .scope-col li {
+    font-size: 14px; padding: 8px 0; border-bottom: 1px solid var(--border);
+    display: flex; gap: 10px; align-items: flex-start;
+  }
+  .scope-col li:last-child { border-bottom: none; }
+  .scope-col .mk { font-weight: 700; flex-shrink: 0; }
+  .scope-in .mk { color: var(--brand-strong); }
+  .scope-out .mk { color: var(--text-muted); }
+
+  /* ===== Roadmap ===== */
+  .roadmap { display: flex; flex-direction: column; }
+  .road {
+    display: grid; grid-template-columns: 120px 1fr; gap: 24px;
+    padding: 24px 0; border-bottom: 1px solid var(--border);
+  }
+  .road:last-child { border-bottom: none; }
+  .road .ver {
+    font-size: 15px; font-weight: 700; color: var(--brand-strong);
+  }
+  .road .ver small { display: block; font-weight: 500; color: var(--text-muted); font-size: 12px; margin-top: 4px; }
+  .road-body h3 { font-size: 16px; font-weight: 650; margin-bottom: 6px; }
+  .road-body p { font-size: 14px; color: var(--text-muted); }
+  .road-tags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .road-tags span {
+    font-size: 12px; color: var(--text-muted);
+    background: var(--surface-muted); border-radius: 6px; padding: 3px 10px;
+  }
+
+  /* ===== Waypoint boundary ===== */
+  .boundary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .boundary-card { border-radius: var(--radius-lg); padding: 24px; border: 1px solid var(--border); background: var(--surface); }
+  .boundary-card h3 { font-size: 16px; font-weight: 700; margin-bottom: 6px; }
+  .boundary-card .role { font-size: 13px; color: var(--brand-strong); font-weight: 600; margin-bottom: 12px; }
+  .boundary-card ul { list-style: none; }
+  .boundary-card li { font-size: 14px; color: var(--text-muted); padding: 6px 0; padding-left: 18px; position: relative; }
+  .boundary-card li::before { content: ""; position: absolute; left: 0; top: 14px; width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+  .shared-note {
+    margin-top: 16px; grid-column: 1 / -1;
+    background: var(--brand-soft); border: 1px solid var(--brand);
+    border-radius: var(--radius-lg); padding: 20px 24px;
+    font-size: 14px; color: var(--brand-text);
+  }
+  .shared-note b { font-weight: 700; }
+
+  /* ===== Decisions ===== */
+  .decision-list { display: flex; flex-direction: column; gap: 12px; }
+  .decision {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius-lg); padding: 20px 24px;
+    display: flex; gap: 16px; align-items: flex-start;
+  }
+  .decision .num {
+    flex-shrink: 0; width: 28px; height: 28px; border-radius: 50%;
+    background: var(--surface-muted); color: var(--text-muted);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 13px; margin-top: 2px;
+  }
+  .decision h3 { font-size: 15px; font-weight: 650; margin-bottom: 4px; }
+  .decision p { font-size: 14px; color: var(--text-muted); }
+
+  footer { padding: 48px 0 72px; text-align: center; color: var(--text-muted); font-size: 13px; }
+
+  @media (max-width: 720px) {
+    h1 { font-size: 38px; }
+    .diff-grid, .scope, .boundary-grid { grid-template-columns: 1fr; }
+    .browser-body { grid-template-columns: 1fr; }
+    .panel-side, .panel-right { border: none; border-top: 1px solid var(--border); }
+    .road { grid-template-columns: 1fr; gap: 8px; }
+    .shared-note { grid-column: 1; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <div class="eyebrow"><span class="dot"></span>产品概念蓝图 · 草案 v0.1</div>
+    <h1>AI 浏览器<span class="mark">·</span>会派活的浏览器</h1>
+    <p class="lead">你面对的不是网页，也不是某一个 AI，而是一个能召唤其他 agent 协作的<b>总调度台</b>。它接到你的任务，自己拆解、派活、汇总——像一家公司里的「AI 内网」。</p>
+    <div class="chips">
+      <span class="chip">独立浏览器</span>
+      <span class="chip">Agent 编排</span>
+      <span class="chip">可介入 · 可观测</span>
+      <span class="chip">与 Waypoint 协同</span>
+      <span class="chip">首发场景：日常信息任务</span>
+    </div>
+  </div>
+</header>
+
+<!-- 01 定位与差异化 -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-num">01 · 定位</div>
+      <h2>护城河不在「操作网页」，在「编排 + 透明 + 可介入」</h2>
+      <p class="sec-sub">让 AI 自己点网页，OpenAI Operator、Manus、Comet、Dia 都在做。真正的空白，是你最开始说的那半句——召唤其他 agent，并让你看得见、管得住。</p>
+    </div>
+    <div class="diff-grid">
+      <div class="diff">
+        <div class="icon">◈</div>
+        <h3>编排</h3>
+        <p>任务自动拆解，派给各司其职的 agent 协作，而不是一个大模型硬扛到底。</p>
+        <div class="gap"><b>现状：</b>多数产品是「单 agent 串行」，不是「多 agent 分工」。</div>
+      </div>
+      <div class="diff">
+        <div class="icon">◉</div>
+        <h3>透明</h3>
+        <p>它拆成了几步、派给了谁、正在干嘛，全程可见，而不是一个黑盒转圈。</p>
+        <div class="gap"><b>现状：</b>Operator/Comet 的中间过程对用户基本不可见。</div>
+      </div>
+      <div class="diff">
+        <div class="icon">↗</div>
+        <h3>可介入</h3>
+        <p>关键时刻能喊停、能改主意、能接管，而不是眼睁睁看它跑偏。</p>
+        <div class="gap"><b>现状：</b>几乎没有产品把「中途介入」当一等公民来做。</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 02 概念架构 -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-num">02 · 概念架构</div>
+      <h2>总调度台 + 四层 agent 生态 + 旁路介入</h2>
+      <p class="sec-sub">「AI 内网」的骨架：一个入口，背后是一个协作网络。</p>
+    </div>
+    <div class="diagram">
+      <svg viewBox="0 0 720 490" width="100%" height="auto" role="img" aria-label="AI 浏览器总调度台概念架构图">
+        <defs>
+          <marker id="a-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L7 4 L1 7 Z" fill="#A1A1AA"/></marker>
+          <marker id="a-brand" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L7 4 L1 7 Z" fill="#0FDC78"/></marker>
+          <marker id="a-lead" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M1 1 L7 4 L1 7 Z" fill="#A1A1AA"/></marker>
+        </defs>
+
+        <line x1="360" y1="80" x2="360" y2="122" stroke="#A1A1AA" stroke-width="1.5" marker-end="url(#a-arr)"/>
+        <line x1="360" y1="202" x2="360" y2="250" stroke="#0FDC78" stroke-width="1.8" marker-end="url(#a-brand)"/>
+        <text x="372" y="216" font-size="12" fill="#6B6B68">召唤 · 派活</text>
+        <path d="M500 162 L580 162 L580 410 L480 410" fill="none" stroke="#A1A1AA" stroke-width="1.2" stroke-dasharray="5 5" marker-end="url(#a-lead)"/>
+        <text x="588" y="286" font-size="12" fill="#6B6B68">可视化 · 介入</text>
+
+        <g>
+          <rect x="300" y="44" width="120" height="36" rx="18" fill="#FFFFFF" stroke="rgba(23,23,23,0.14)"/>
+          <text x="360" y="68" text-anchor="middle" font-size="14" fill="#171717" font-weight="500">用户</text>
+        </g>
+
+        <g>
+          <rect x="220" y="122" width="280" height="80" rx="8" fill="#E5FFF2" stroke="#0FDC78"/>
+          <text x="360" y="158" text-anchor="middle" font-size="14" fill="#004D26" font-weight="600">AI 浏览器 · 总调度台</text>
+          <text x="360" y="184" text-anchor="middle" font-size="12" fill="#004D26">上网入口 + 调度中枢</text>
+        </g>
+
+        <rect x="40" y="250" width="500" height="110" rx="12" fill="none" stroke="rgba(23,23,23,0.14)" stroke-dasharray="6 5"/>
+        <text x="52" y="274" font-size="12" fill="#6B6B68">Agent 生态</text>
+
+        <g>
+          <rect x="60" y="288" width="96" height="44" rx="8" fill="#FFFFFF" stroke="rgba(23,23,23,0.14)"/>
+          <text x="108" y="315" text-anchor="middle" font-size="13" fill="#171717">内置预置</text>
+        </g>
+        <g>
+          <rect x="188" y="288" width="96" height="44" rx="8" fill="#FFFFFF" stroke="rgba(23,23,23,0.14)"/>
+          <text x="236" y="315" text-anchor="middle" font-size="13" fill="#171717">第三方 MCP</text>
+        </g>
+        <g>
+          <rect x="316" y="288" width="96" height="44" rx="8" fill="#FFFFFF" stroke="rgba(23,23,23,0.14)"/>
+          <text x="364" y="315" text-anchor="middle" font-size="13" fill="#171717">用户自建</text>
+        </g>
+        <g>
+          <rect x="444" y="288" width="96" height="44" rx="8" fill="#FFFFFF" stroke="rgba(23,23,23,0.14)"/>
+          <text x="492" y="315" text-anchor="middle" font-size="13" fill="#171717">开放市场</text>
+        </g>
+
+        <g>
+          <rect x="240" y="384" width="240" height="60" rx="8" fill="#FFFFFF" stroke="rgba(23,23,23,0.14)"/>
+          <text x="360" y="412" text-anchor="middle" font-size="14" fill="#171717" font-weight="600">Waypoint</text>
+          <text x="360" y="434" text-anchor="middle" font-size="12" fill="#6B6B68">Agent 运行工作台</text>
+        </g>
+      </svg>
+      <p class="diagram-note">绿色是主路径（派活）；灰色虚线是旁路（Waypoint 盯着整个调度过程，随时介入）。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 03 信息架构 -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-num">03 · 信息架构</div>
+      <h2>独立浏览器的界面分区</h2>
+      <p class="sec-sub">地址栏不只是输网址，也是「下达任务」的入口；侧边栏是总调度台，右侧是 Waypoint 观测窗。</p>
+    </div>
+    <div class="browser">
+      <div class="browser-bar">
+        <div class="traffic"><span></span><span></span><span></span></div>
+        <div class="addr"><span class="spark">✦</span> 告诉我你想做什么，或输入网址…</div>
+      </div>
+      <div class="browser-body">
+        <div class="panel panel-side">
+          <div class="panel-label">调度台</div>
+          <div class="ia-item"><b>当前任务</b><span>查 MacBook Pro M4 全网最低价</span></div>
+          <div class="ia-item"><b>拆解步骤</b><span>3 个 agent 分工中</span></div>
+          <div class="ia-item"><b>Agent 列表</b><span>内置 · 4 个可用</span></div>
+        </div>
+        <div class="panel panel-main">
+          <div class="panel-label">主视图 · 网页</div>
+          <div class="main-mock">
+            <div class="mock-line w80"></div>
+            <div class="mock-line w60"></div>
+            <div class="mock-line w40"></div>
+            <div class="mock-line accent w80"></div>
+            <div class="mock-line w60"></div>
+            <div class="mock-line w40"></div>
+          </div>
+        </div>
+        <div class="panel panel-right">
+          <div class="panel-label">Waypoint</div>
+          <div class="ia-item"><b>运行轨迹</b><span>搜索 → 比价 → 汇总</span></div>
+          <div class="ia-item"><b>当前步骤</b><span>比价 agent 执行中</span></div>
+          <div class="ia-item"><b>介入</b><span>⏸ 暂停 / 接管</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 04 用户旅程 -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-num">04 · 核心用户旅程</div>
+      <h2>一条「日常信息任务」如何被完成</h2>
+    </div>
+    <div class="card">
+      <div class="example">用户在地址栏输入：<span class="q">「帮我查一下 MacBook Pro M4 全网最低价，整理成对比表」</span></div>
+      <div class="journey">
+        <div class="step">
+          <div class="step-num">1</div>
+          <div class="step-body">
+            <h3>理解与拆解</h3>
+            <p>总调度台把这句话拆成「检索 → 比价 → 制表」三个子任务，决定派给谁。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num">2</div>
+          <div class="step-body">
+            <h3>派活 · 并行执行</h3>
+            <p>搜索 agent 去查、比价 agent 去各电商比价、制表 agent 准备结构。浏览器执行器驱动网页点击 / 读取。</p>
+            <span class="tag">此处可介入：用户看到拆解结果，可提前喊停或改条件</span>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num">3</div>
+          <div class="step-body">
+            <h3>汇总 · 交付</h3>
+            <p>三个 agent 的结果汇总成一张对比表，附价格链接，交付给用户。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num">4</div>
+          <div class="step-body">
+            <h3>可回看 · 可追溯</h3>
+            <p>全程轨迹留在 Waypoint：每一步派给了谁、花了多久、为什么这么选。</p>
+            <span class="tag">关键决策点：哪些步骤需要用户确认（如「下单」）才继续</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 05 MVP 范围 -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-num">05 · MVP 范围</div>
+      <h2>第一块能跑的东西，越小越真</h2>
+    </div>
+    <div class="scope">
+      <div class="scope-col scope-in">
+        <h3>✓ 本期做</h3>
+        <ul>
+          <li><span class="mk">✓</span>Electron 浏览器壳（地址栏 + 标签 + 调度台侧边栏）</li>
+          <li><span class="mk">✓</span>一个「查询并整理」的 agent 闭环</li>
+          <li><span class="mk">✓</span>浏览器执行器（驱动网页点击 / 输入 / 读取）</li>
+          <li><span class="mk">✓</span>调度中枢 —— 只点亮「内置预置」这一层</li>
+          <li><span class="mk">✓</span>最小 Waypoint：看到它在干嘛 + 能喊停</li>
+        </ul>
+      </div>
+      <div class="scope-col scope-out">
+        <h3>✗ 本期不做</h3>
+        <ul>
+          <li><span class="mk">✗</span>第三方 MCP 接入</li>
+          <li><span class="mk">✗</span>用户自建 agent</li>
+          <li><span class="mk">✗</span>开放市场 / 生态</li>
+          <li><span class="mk">✗</span>账号体系、多设备同步</li>
+          <li><span class="mk">✗</span>复杂审批 / 权限系统（先用「确认弹窗」顶住）</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 06 版本路线 -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-num">06 · 版本路线</div>
+      <h2>四层生态逐步点亮</h2>
+    </div>
+    <div class="card roadmap">
+      <div class="road">
+        <div class="ver">v0 · MVP<small>日常信息任务</small></div>
+        <div class="road-body">
+          <h3>单层生态跑通闭环</h3>
+          <p>Electron 壳 + 内置预置 agent + 浏览器执行器 + 最小 Waypoint。验证「编排 + 透明 + 可介入」是否成立。</p>
+          <div class="road-tags"><span>内置预置</span><span>查询 / 整理</span><span>最小介入</span></div>
+        </div>
+      </div>
+      <div class="road">
+        <div class="ver">v1<small>深度工作流</small></div>
+        <div class="road-body">
+          <h3>接第三方 MCP，扩展能力</h3>
+          <p>接入外部工具与 API，支撑「调研 → 整理 → 产出报告」的深度工作流。</p>
+          <div class="road-tags"><span>第三方 MCP</span><span>报告 / 表格产出</span></div>
+        </div>
+      </div>
+      <div class="road">
+        <div class="ver">v2<small>用户自建</small></div>
+        <div class="road-body">
+          <h3>让用户搭自己的 agent</h3>
+          <p>可视化配置专属 agent / 工作流，从「用它给的」到「造自己的」。</p>
+          <div class="road-tags"><span>用户自建</span><span>自定义工作流</span></div>
+        </div>
+      </div>
+      <div class="road">
+        <div class="ver">v3<small>开放市场</small></div>
+        <div class="road-body">
+          <h3>形成生态</h3>
+          <p>像应用商店一样，社区可贡献、可分发 agent，真正成为「AI 内网」。</p>
+          <div class="road-tags"><span>开放市场</span><span>生态分发</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 07 与 Waypoint 边界 -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-num">07 · 与 Waypoint 的边界</div>
+      <h2>一个负责「派活 + 执行」，一个负责「看得见 + 管得住」</h2>
+    </div>
+    <div class="boundary-grid">
+      <div class="boundary-card">
+        <h3>AI 浏览器</h3>
+        <div class="role">调度 · 执行 · 交付</div>
+        <ul>
+          <li>理解任务、拆解子任务</li>
+          <li>召唤 agent、驱动网页执行</li>
+          <li>汇总结果、交付用户</li>
+        </ul>
+      </div>
+      <div class="boundary-card">
+        <h3>Waypoint</h3>
+        <div class="role">可视化 · 介入 · 追溯</div>
+        <ul>
+          <li>呈现运行轨迹与决策</li>
+          <li>提供暂停 / 接管 / 回退</li>
+          <li>作为独立组件 / 包分发</li>
+        </ul>
+      </div>
+      <div class="shared-note">
+        <b>二者共享同一份「运行事件流」协议：</b>AI 浏览器把每一步「派给了谁、做了什么、结果如何」作为事件流抛出来，Waypoint 消费这份事件流做可视化与介入。这样 Waypoint 保持独立、可复用，二者通过接口解耦，而非焊死在一起。
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 08 待决策项 -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="sec-num">08 · 待决策项</div>
+      <h2>动手前还需要拍板的事</h2>
+    </div>
+    <div class="decision-list">
+      <div class="decision">
+        <div class="num">1</div>
+        <div><h3>命名</h3><p>「AI 浏览器」是品类不是名字。需要一个能承载「编排 + 可介入」气质的正式名。</p></div>
+      </div>
+      <div class="decision">
+        <div class="num">2</div>
+        <div><h3>自动 vs 可介入的边界</h3><p>哪些动作它自己就办（查资料、读网页），哪些必须停下确认（下单、发消息、改文件）？</p></div>
+      </div>
+      <div class="decision">
+        <div class="num">3</div>
+        <div><h3>「浏览器执行器」的路线</h3><p>优先走结构化 API（快、稳），还是优先真浏览器自动化（通用、震撼），还是混合？</p></div>
+      </div>
+      <div class="decision">
+        <div class="num">4</div>
+        <div><h3>与 Cherry Studio 的关系</h3><p>它和你的多模型对话场景是互补还是重叠？开源策略上怎么摆，避免资源打架？</p></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">AI 浏览器 · 产品概念蓝图 · 草案 v0.1 · 待你 review 后迭代</div>
+</footer>
+
+</body>
+</html>

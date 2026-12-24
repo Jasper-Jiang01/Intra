@@ -1,0 +1,13 @@
+{
+  "name": "@intra/example-local-agent-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@intra/browser-engine": "workspace:*",
+    "@intra/models": "workspace:*",
+    "@intra/permissions": "workspace:*",
+    "@intra/runtime": "workspace:*",
+    "@intra/sdk": "workspace:*"
+  }
+}

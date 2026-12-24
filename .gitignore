@@ -1,0 +1,11 @@
+node_modules/
+dist/
+out/
+.vite/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+.env
+.env.local
+coverage/
