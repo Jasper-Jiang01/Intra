@@ -1,0 +1,42 @@
+appId: dev.intra.browser
+productName: Intra
+copyright: Copyright © 2026 Intra Contributors
+asar: true
+directories:
+  buildResources: build
+  output: release
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: ../../packages/mcp-server
+    to: mcp-server
+    filter:
+      - package.json
+      - src/**/*
+  - from: ../../benchmarks/fixtures
+    to: fixtures
+    filter:
+      - fixture-error-dashboard-sanitized.html
+      - internal_error_console.html
+mac:
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  notarize: true
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+electronFuses:
+  runAsNode: false
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  onlyLoadAppFromAsar: true

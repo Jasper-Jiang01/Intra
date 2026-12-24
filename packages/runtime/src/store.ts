@@ -18,6 +18,74 @@ export interface IdempotencyRecord {
 }
 
 /**
+ * Zero-body delivery audit record (v0.1 Section 4.1 & T20).
+ * Stores ONLY task/request ID, timestamp, client label, allowlisted field category names,
+ * policy decision, and local evidence reference — NEVER raw error messages, stack traces, URLs, or tokens.
+ */
+export interface DeliveryAuditRecord {
+  id: string;
+  requestId: string;
+  timestamp: string;
+  principalId: string;
+  clientLabel: string;
+  fieldCategories: string[];
+  decision:
+    | 'pairing_approved'
+    | 'pairing_revoked'
+    | 'paused_for_login'
+    | 'approved_locked'
+    | 'delivered_once'
+    | 'rejected'
+    | 'cancelled'
+    | 'denied_unauthorized'
+    | 'denied_stale_or_switched'
+    | 'prompt_injection_flagged';
+  sourceAnchorRef: string;
+}
+
+/**
+ * Pure numeric & error-code funnel diagnostics (Sprint 2.3 & Sprint 5.1).
+ * Contains ZERO business text, URLs, record IDs, or user identifiers.
+ */
+export interface OnboardingFunnelMetrics {
+  appInitializedAt: string;
+  firstPairedAt?: string;
+  firstSourceReadyAt?: string;
+  firstDeliveredAt?: string;
+  installToPairMs?: number;
+  pairToFirstDeliveryMs?: number;
+  installToFirstDeliveryMs?: number;
+  counters: {
+    pairingApprovedCount: number;
+    pairingRevokedCount: number;
+    readRequestsTotal: number;
+    deliveredOnceCount: number;
+    rejectedCount: number;
+    cancelledCount: number;
+    staleBlockedCount: number;
+    authWallPausedCount: number;
+    extractionErrorCounts: Record<string, number>;
+  };
+}
+
+export function createInitialFunnelMetrics(nowIso = new Date().toISOString()): OnboardingFunnelMetrics {
+  return {
+    appInitializedAt: nowIso,
+    counters: {
+      pairingApprovedCount: 0,
+      pairingRevokedCount: 0,
+      readRequestsTotal: 0,
+      deliveredOnceCount: 0,
+      rejectedCount: 0,
+      cancelledCount: 0,
+      staleBlockedCount: 0,
+      authWallPausedCount: 0,
+      extractionErrorCounts: {},
+    },
+  };
+}
+
+/**
  * Structured persistence layer for TaskService.
  * Uses clean transactional methods so a SQLite adapter can swap in without changing TaskService.
  */
@@ -31,6 +99,8 @@ export class RuntimeStore {
   readonly artifacts = new Map<string, Artifact>();
   readonly events = new Map<string, RuntimeEvent[]>();
   readonly idempotency = new Map<string, IdempotencyRecord>();
+  readonly deliveryAudits: DeliveryAuditRecord[] = [];
+  protected funnelMetrics: OnboardingFunnelMetrics = createInitialFunnelMetrics();
   private readonly eventListeners = new Set<(event: RuntimeEvent) => void>();
 
   onEvent(listener: (event: RuntimeEvent) => void): () => void {
@@ -176,5 +246,26 @@ export class RuntimeStore {
     for (const [key, rec] of [...this.idempotency.entries()]) {
       if (rec.taskId === taskId) this.idempotency.delete(key);
     }
+  }
+
+  saveDeliveryAudit(record: DeliveryAuditRecord): void {
+    this.deliveryAudits.push(structuredClone(record));
+  }
+
+  listDeliveryAudits(): DeliveryAuditRecord[] {
+    return this.deliveryAudits.map((r) => structuredClone(r));
+  }
+
+  clearDeliveryAudits(): void {
+    this.deliveryAudits.length = 0;
+    this.funnelMetrics = createInitialFunnelMetrics();
+  }
+
+  getFunnelMetrics(): OnboardingFunnelMetrics {
+    return structuredClone(this.funnelMetrics);
+  }
+
+  saveFunnelMetrics(metrics: OnboardingFunnelMetrics): void {
+    this.funnelMetrics = structuredClone(metrics);
   }
 }

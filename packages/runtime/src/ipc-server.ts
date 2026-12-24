@@ -1,25 +1,42 @@
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { PermissionError, type Principal } from '@intra/permissions';
+import { PermissionError, toBrowserResourceUri, type Principal } from '@intra/permissions';
+import {
+  EphemeralDeliveryBroker,
+  type ApprovedDeliveryPayload,
+  type DeliveryRequestStatus,
+  type PendingPairingRequest,
+  type ReadRequestSummary,
+} from './ephemeral-broker.ts';
 import type { TaskService } from './service.ts';
 import type { CreateTaskInput, RerunTaskInput } from './types.ts';
 
+export type IpcRpcMethod =
+  | 'pairing.request'
+  | 'pairing.status'
+  | 'delivery.requestRead'
+  | 'delivery.getStatus'
+  | 'delivery.getResult'
+  | 'delivery.cancel'
+  | 'delivery.locateEvidence'
+  | 'tasks.create'
+  | 'tasks.rerun'
+  | 'runs.get'
+  | 'runs.waitForCompletion'
+  | 'runs.events'
+  | 'runs.cancel'
+  | 'artifacts.get'
+  | 'evidence.get';
+
 export interface IpcRpcRequest {
   id: string;
-  principal: {
+  authToken?: string;
+  principal?: {
     id: string;
     label?: string;
   };
-  method:
-    | 'tasks.create'
-    | 'tasks.rerun'
-    | 'runs.get'
-    | 'runs.waitForCompletion'
-    | 'runs.events'
-    | 'runs.cancel'
-    | 'artifacts.get'
-    | 'evidence.get';
+  method: string;
   params: Record<string, unknown>;
 }
 
@@ -43,24 +60,42 @@ export interface ExternalApprovalHookRequest {
 export interface LocalIpcServerOptions {
   socketPath: string;
   service: TaskService;
+  broker?: EphemeralDeliveryBroker;
   ownerUserId?: string;
   /**
-   * Optional hook invoked when an external agent requests task creation without an existing grant,
-   * allowing the Browser UI (Waypoint sidebar) to prompt the user for one-click scoped approval.
+   * Enforces explicit client pairing credentials on all external read/delivery methods (`T13`).
    */
+  requireAuthToken?: boolean;
   onApprovalRequired?: (req: ExternalApprovalHookRequest) => Promise<boolean>;
+  onPairingRequested?: (req: PendingPairingRequest) => void;
+  onReadRequested?: (req: ReadRequestSummary) => void;
+  onStateChanged?: () => void;
 }
 
 /**
- * Restricted local Unix domain socket IPC server for `@intra/sdk` external agents.
- * Never binds to TCP/public network in v0.1 (Section 5.3 & 6.2).
+ * Restricted local Unix domain socket IPC server for Intra v0.1.
+ * Exposes ONLY explicit pairing + the 5 single-use Two-Phase Snapshot delivery methods
+ * (plus offline `compare_plans.v1` SDK baseline methods).
+ * Never exposes tab enumeration (`listTabs`) or external navigation/tab-opening (`openTab`) (`T14`).
  */
 export class LocalIpcServer {
   private server: net.Server | null = null;
   private readonly options: LocalIpcServerOptions;
+  readonly broker: EphemeralDeliveryBroker;
 
   constructor(options: LocalIpcServerOptions) {
     this.options = options;
+    this.broker =
+      options.broker ??
+      new EphemeralDeliveryBroker({
+        store: options.service.store,
+        permissions: options.service.permissions,
+        getBrowserEngine: () => options.service.browserEngine,
+        ownerUserId: options.ownerUserId,
+        onPairingRequested: options.onPairingRequested,
+        onReadRequested: options.onReadRequested,
+        onStateChanged: options.onStateChanged,
+      });
   }
 
   async start(): Promise<void> {
@@ -119,10 +154,6 @@ export class LocalIpcServer {
     socket.write(`${rawResp}\n`);
   }
 
-  /**
-   * Processes a single JSON-RPC request line and returns the serialized JSON-RPC response line.
-   * Used both by the Unix domain socket listener and by in-process / sandboxed transport bridges.
-   */
   async handleRawJsonLine(line: string): Promise<string> {
     let req: IpcRpcRequest;
     try {
@@ -136,15 +167,8 @@ export class LocalIpcServer {
       return JSON.stringify(resp);
     }
 
-    const principal: Principal = {
-      id: req.principal?.id || 'external_unknown',
-      type: 'external_agent',
-      ownerUserId: this.options.ownerUserId ?? 'user_local',
-      label: req.principal?.label,
-    };
-
     try {
-      const result = await this.dispatch(req, principal);
+      const result = await this.dispatch(req);
       const resp: IpcRpcResponse = { id: req.id, ok: true, result };
       return JSON.stringify(resp);
     } catch (err) {
@@ -154,12 +178,13 @@ export class LocalIpcServer {
           : err && typeof err === 'object' && 'code' in err
             ? String((err as { code: unknown }).code)
             : 'INTERNAL_ERROR';
+      // Zero sensitive leak in error messages (T08 & T20)
       const message =
         err instanceof PermissionError
           ? 'Access denied for requested action.'
           : err instanceof Error
             ? err.message
-            : 'Unknown error';
+            : 'Request failed.';
       const resp: IpcRpcResponse = {
         id: req.id,
         ok: false,
@@ -169,12 +194,78 @@ export class LocalIpcServer {
     }
   }
 
-  private async dispatch(req: IpcRpcRequest, principal: Principal): Promise<unknown> {
+  private resolveCallerPrincipal(req: IpcRpcRequest, enforcePairing: boolean): Principal {
+    if (req.authToken || enforcePairing || this.options.requireAuthToken) {
+      return this.broker.authenticateToken(req.authToken);
+    }
+    return {
+      id: req.principal?.id || 'external_unknown',
+      type: 'external_agent',
+      ownerUserId: this.options.ownerUserId ?? 'user_local',
+      label: req.principal?.label,
+    };
+  }
+
+  private async dispatch(req: IpcRpcRequest): Promise<unknown> {
     const { service, onApprovalRequired } = this.options;
     const p = req.params ?? {};
 
     switch (req.method) {
+      // 1. Explicit Pairing Handshake (user must click "确认配对" in Intra UI)
+      case 'pairing.request':
+        return this.broker.requestPairing({
+          clientLabel: p.clientLabel ? String(p.clientLabel) : req.principal?.label,
+          waitTimeoutMs: typeof p.waitTimeoutMs === 'number' ? p.waitTimeoutMs : 0,
+        });
+
+      case 'pairing.status':
+        return this.broker.getPairingStatus(String(p.pairingId ?? ''));
+
+      // 2. Converged v0.1 Single-Use Read & Delivery Primitives (strictly require paired token!)
+      case 'delivery.requestRead': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        return this.broker.requestRead(principal, {
+          purpose: String(p.purpose ?? ''),
+          requestedFields: Array.isArray(p.requestedFields)
+            ? (p.requestedFields as string[])
+            : undefined,
+          waitTimeoutMs: typeof p.waitTimeoutMs === 'number' ? p.waitTimeoutMs : undefined,
+        });
+      }
+
+      case 'delivery.getStatus': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        return this.broker.getStatus(
+          principal,
+          String(p.requestId ?? ''),
+          typeof p.waitTimeoutMs === 'number' ? p.waitTimeoutMs : 0,
+        );
+      }
+
+      case 'delivery.getResult': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        const payload: ApprovedDeliveryPayload = this.broker.consumeApprovedResult(
+          principal,
+          String(p.requestId ?? ''),
+        );
+        return payload;
+      }
+
+      case 'delivery.cancel': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        const res: { requestId: string; status: DeliveryRequestStatus } =
+          this.broker.cancelByClient(principal, String(p.requestId ?? ''));
+        return res;
+      }
+
+      case 'delivery.locateEvidence': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        return this.broker.locateEvidence(principal, String(p.evidenceId ?? ''));
+      }
+
+      // 3. Offline `compare_plans.v1` SDK baseline methods (T01–T12 compatibility)
       case 'tasks.create': {
+        const principal = this.resolveCallerPrincipal(req, false);
         const input = p.input as CreateTaskInput;
         const hasCreate = service.permissions.hasGrant({
           principal,
@@ -198,7 +289,9 @@ export class LocalIpcServer {
                 principalId: principal.id,
                 taskId: '*',
                 resourceRef: src.sourceId,
+                resourceUri: toBrowserResourceUri(src.sourceId),
                 documentVersion: src.documentVersion,
+                stateFingerprint: src.documentVersion,
                 actions: ['page:read_visible_text'],
                 purpose: `Approved IPC request: ${input.goal}`,
                 expiresAt,
@@ -217,26 +310,37 @@ export class LocalIpcServer {
         }
         return service.createTask(input, principal);
       }
-      case 'tasks.rerun':
-        return service.rerunTask(
-          String(p.taskId),
-          p.input as RerunTaskInput,
-          principal,
-        );
-      case 'runs.get':
+
+      case 'tasks.rerun': {
+        const principal = this.resolveCallerPrincipal(req, false);
+        return service.rerunTask(String(p.taskId), p.input as RerunTaskInput, principal);
+      }
+      case 'runs.get': {
+        const principal = this.resolveCallerPrincipal(req, false);
         return service.getRun(String(p.runId), principal);
+      }
       case 'runs.waitForCompletion':
         return service.waitForRun(String(p.runId));
-      case 'runs.events':
+      case 'runs.events': {
+        const principal = this.resolveCallerPrincipal(req, false);
         return service.getRunEvents(String(p.runId), Number(p.afterSeq ?? 0), principal);
-      case 'runs.cancel':
+      }
+      case 'runs.cancel': {
+        const principal = this.resolveCallerPrincipal(req, false);
         return service.cancelRun(String(p.runId), principal);
-      case 'artifacts.get':
+      }
+      case 'artifacts.get': {
+        const principal = this.resolveCallerPrincipal(req, false);
         return service.getArtifact(String(p.artifactId), principal);
-      case 'evidence.get':
+      }
+      case 'evidence.get': {
+        const principal = this.resolveCallerPrincipal(req, false);
         return service.getEvidence(String(p.evidenceId), principal);
+      }
+
+      // 4. Hard-deny any tab enumeration, navigation, tab-opening, or arbitrary JS RPC (`T14`)
       default:
-        throw new Error(`Unsupported IPC method: ${String(req.method)}`);
+        throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
     }
   }
 }

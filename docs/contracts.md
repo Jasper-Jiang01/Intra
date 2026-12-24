@@ -97,6 +97,9 @@ export interface Step {
 
 export type GrantAction =
   | 'page:read_visible_text'
+  | 'page:open_tab'
+  | 'page:highlight_quote'
+  | 'page:request_takeover'
   | 'model:send_excerpts'
   | 'run:create'
   | 'run:read'
@@ -108,8 +111,10 @@ export interface Grant {
   id: string;
   principalId: string;
   taskId: string;
-  resourceRef: string;       // 如 sourceId 或 "*"
-  documentVersion?: string;  // 页面读取授权强制绑定文档版本
+  resourceRef: string;       // 向后兼容标识，如 sourceId / tabId 或 "*"
+  resourceUri?: string;      // 多 Adapter 统一资源 URI，如 "browser://tab_1" / "db://prod_ro/orders"
+  documentVersion?: string;  // 向后兼容网页文档版本
+  stateFingerprint?: string; // 通用资源状态指纹（网页为 doc_vN，草稿为 payloadHash，跳转/变更即失效）
   actions: GrantAction[];
   purpose: string;
   expiresAt: string;
@@ -220,3 +225,26 @@ created → planning → running → verifying → succeeded
 | `runs.cancel` | `{ runId }` | `{ status: 'cancelled' }` | 幂等，重复取消无副作用 |
 | `artifacts.get` | `{ artifactId }` | `{ artifact }` | 默认仅返回结构化摘要与 `evidence_refs`，读取原文另需 `evidence:read_quote` |
 | `tasks.rerun` | `{ taskId, changes, reuseFacts }` | `{ runId }` | 创建新版本 `Run`，保留旧版历史并重查授权 |
+
+---
+
+## 4. Zero-LLM 受控浏览器直通原语与 MCP 协议（v0.1 Control Plane）
+
+针对自带推理大脑的外部 AI Agent（Claude Code、Cursor、Codex、自研 MCP 客户端），`LocalIpcServer` 与 `@intra/mcp` 默认提供**免内置模型调用（Zero-LLM）、强制配对鉴权（Pairing Token）**的受控浏览器容器原语：
+
+### 4.1 进程配对鉴权（Agent Pairing Token）
+- 开启鉴权模式（`requireAuthToken: true`）后，所有外部 IPC 请求必须携带宿主签发的 `authToken`（由 `INTRA_AGENT_TOKEN` 传入 `@intra/mcp`）。
+- 服务端通过令牌反查已绑定的 `Principal`，**忽略客户端自报身份**，阻断本机未授权脚本冒用其他 Agent 的 `Grant`。
+- 预留 `PolicyEngine` 与 `AuditExporter` 扩展接口，开源版默认执行本地弹窗审批与本地审计，商业版可无分叉挂载团队级 Policy-as-Code。
+
+### 4.2 Zero-LLM 直通 IPC 方法与 MCP Tools 映射
+
+| IPC 方法 | MCP Tool 名称 | 关键安全与交互语义 |
+|---|---|---|
+| `browser.listTabs` | `intra_list_tabs` | 列出当前容器内受控标签页的 `tabId`、`title`、脱敏 `url`、`stateFingerprint`（`documentVersion`）及当前 Agent 对该页是否已获 `granted` 授权（绝不返回未授权页正文或敏感 URL 参数） |
+| `browser.openTab` | `intra_open_tab` | 受控打开或聚焦指定 `http(s)://` 标签页（阻断 `javascript:` / `file:` 等危险协议），新开标签页默认未获正文读取授权，仍需走 `readPage` 授权闸门 |
+| `browser.readPage` | `intra_read_page` | 校验 `(principalId, tabId, stateFingerprint)` 的 `page:read_visible_text` 授权；若无授权则挂起触发浏览器逐页审批。通过后执行脱敏采集（剥离隐藏节点、输入框、Authorization/Cookie/Secret 凭证文本与侧栏越界导航），落盘 `Snapshot` 并检测记录 Prompt Injection 审计告警 |
+| `browser.highlightQuote` | `intra_highlight_quote` | 在真实 `WebContentsView` 中滚动定位并高亮展示指定原文证据片段（让人类实时“看得见” Agent 正在依据哪段原文下结论） |
+| `browser.requestTakeover` | `intra_request_human_takeover` | 当页面遇到 SSO 登录过期、2FA 验证码或人工确认节点时挂起任务并提示用户接管鼠标；支持 `waitTimeoutMs`（默认 25s，防止 MCP 60s 调用断连），超时未完成返回 `{ status: 'waiting_user', takeoverId }` 供后续查询，用户点击「已完成接管并授权当前页」后原子签发跳转后最新 `stateFingerprint` 的只读授权 |
+| `browser.getTakeoverStatus` | `intra_check_takeover` | 查询 `takeoverId` 的最新状态（`waiting_user` / `completed` / `cancelled`）以及登录跳转完成后的最新 `stateFingerprint` |
+| `grants.list` / `grants.revoke` | —（宿主控制面） | 列出或单页即时撤销已签发给外部 Agent 的有效 `Grant` |

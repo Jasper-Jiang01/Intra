@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AccessControlStateView,
   BrowserTabInfo,
   IntraBridgeApi,
   PendingExternalApproval,
@@ -13,6 +14,7 @@ const api: IntraBridgeApi = {
     list: () => ipcRenderer.invoke('tabs:list'),
     create: (url?: string) => ipcRenderer.invoke('tabs:create', url),
     openBenchmarkSample: () => ipcRenderer.invoke('tabs:openBenchmarkSample'),
+    openErrorConsoleSample: () => ipcRenderer.invoke('tabs:openErrorConsoleSample'),
     close: (tabId: string) => ipcRenderer.invoke('tabs:close', tabId),
     activate: (tabId: string | null) => ipcRenderer.invoke('tabs:activate', tabId),
     navigate: (tabId: string, urlOrQuery: string) =>
@@ -84,6 +86,35 @@ const api: IntraBridgeApi = {
       const listener = (_e: Electron.IpcRendererEvent, req: PendingExternalApproval) => cb(req);
       ipcRenderer.on('ipc:approvalRequired', listener);
       return () => ipcRenderer.removeListener('ipc:approvalRequired', listener);
+    },
+  },
+  accessControl: {
+    getState: () => ipcRenderer.invoke('ac:getState'),
+    confirmPairing: (pairingId: string, approved: boolean) =>
+      ipcRenderer.invoke('ac:confirmPairing', pairingId, approved),
+    revokeClient: (clientId: string) => ipcRenderer.invoke('ac:revokeClient', clientId),
+    preparePreview: (requestId: string, tabId: string) =>
+      ipcRenderer.invoke('ac:preparePreview', requestId, tabId),
+    updateFields: (requestId: string, selectedFieldKeys: string[]) =>
+      ipcRenderer.invoke('ac:updateFields', requestId, selectedFieldKeys),
+    checkFreshness: (requestId: string) =>
+      ipcRenderer.invoke('ac:checkFreshness', requestId),
+    approveOnce: (requestId: string, previewHash: string) =>
+      ipcRenderer.invoke('ac:approveOnce', requestId, previewHash),
+    rejectOrStop: (requestId: string, mode?: 'rejected' | 'cancelled') =>
+      ipcRenderer.invoke('ac:rejectOrStop', requestId, mode),
+    locateEvidence: (evidenceId: string) =>
+      ipcRenderer.invoke('ac:locateEvidence', evidenceId),
+    pauseForLogin: (requestId: string) =>
+      ipcRenderer.invoke('ac:pauseForLogin', requestId),
+    exportDiagnostics: () => ipcRenderer.invoke('ac:exportDiagnostics'),
+    clearLocalRecords: () => ipcRenderer.invoke('ac:clearLocalRecords'),
+    triggerSimulatedRead: () => ipcRenderer.invoke('ac:triggerSimulatedRead'),
+    onStateUpdated: (cb: (state: AccessControlStateView) => void) => {
+      const listener = (_e: Electron.IpcRendererEvent, state: AccessControlStateView) =>
+        cb(state);
+      ipcRenderer.on('ac:stateUpdated', listener);
+      return () => ipcRenderer.removeListener('ac:stateUpdated', listener);
     },
   },
 };

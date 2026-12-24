@@ -1,0 +1,14 @@
+{
+  "name": "@intra/mcp",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Model Context Protocol (MCP) server for the Intra controlled browser container.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "intra-mcp": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

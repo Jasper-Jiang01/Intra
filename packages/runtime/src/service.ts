@@ -46,7 +46,7 @@ const SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
 export class TaskService {
   readonly store: RuntimeStore;
   readonly permissions: PermissionGateway;
-  private readonly browserEngine: BrowserEngine;
+  readonly browserEngine: BrowserEngine;
   private modelAdapter: ModelAdapter;
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly activeRunPromises = new Map<string, Promise<void>>();

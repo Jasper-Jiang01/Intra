@@ -1,7 +1,13 @@
 import type {
   Artifact,
+  CandidatePreviewView,
   ComparePlansConstraints,
+  DeliveryAuditRecord,
   Evidence,
+  OnboardingFunnelMetrics,
+  PairedClientRecord,
+  PendingPairingRequest,
+  ReadRequestSummary,
   Run,
   RuntimeEvent,
   Step,
@@ -21,6 +27,7 @@ export interface BrowserTabInfo {
   canGoBack: boolean;
   canGoForward: boolean;
   selectedForTask: boolean;
+  leasedByAgents?: string[];
 }
 
 export interface ViewportBounds {
@@ -37,6 +44,8 @@ export interface ModelSettingsView {
   modelId: string;
   hasApiKey: boolean;
   ipcSocketPath: string;
+  pairClaudeCmd: string;
+  pairCursorCmd: string;
 }
 
 export interface UpdateModelSettingsInput {
@@ -54,6 +63,19 @@ export interface PendingExternalApproval {
   sourceIds: string[];
 }
 
+export interface AccessControlStateView {
+  pendingPairings: PendingPairingRequest[];
+  pairedClients: PairedClientRecord[];
+  waitingRequests: ReadRequestSummary[];
+  lockedRequests: ReadRequestSummary[];
+  activePreview: CandidatePreviewView | null;
+  deliveryAudits: DeliveryAuditRecord[];
+  funnelMetrics?: OnboardingFunnelMetrics;
+  pairClaudeCmd: string;
+  pairCursorCmd: string;
+  lastPairedConfigJson?: string;
+}
+
 export interface TaskListEntry {
   task: Task;
   runs: Run[];
@@ -64,6 +86,7 @@ export interface IntraBridgeApi {
     list: () => Promise<{ tabs: BrowserTabInfo[]; activeTabId: string | null }>;
     create: (url?: string) => Promise<BrowserTabInfo>;
     openBenchmarkSample: () => Promise<BrowserTabInfo[]>;
+    openErrorConsoleSample: () => Promise<BrowserTabInfo>;
     close: (tabId: string) => Promise<void>;
     activate: (tabId: string | null) => Promise<void>;
     navigate: (tabId: string, urlOrQuery: string) => Promise<void>;
@@ -115,5 +138,35 @@ export interface IntraBridgeApi {
     triggerDemoCall: () => Promise<{ ok: boolean; error?: string }>;
     respondApproval: (approvalId: string, approved: boolean) => Promise<void>;
     onApprovalRequired: (cb: (req: PendingExternalApproval) => void) => () => void;
+  };
+  accessControl: {
+    getState: () => Promise<AccessControlStateView>;
+    confirmPairing: (
+      pairingId: string,
+      approved: boolean,
+    ) => Promise<{ approved: boolean; mcpConfigJson?: string }>;
+    revokeClient: (clientId: string) => Promise<boolean>;
+    preparePreview: (requestId: string, tabId: string) => Promise<CandidatePreviewView>;
+    updateFields: (
+      requestId: string,
+      selectedFieldKeys: string[],
+    ) => Promise<CandidatePreviewView>;
+    checkFreshness: (requestId: string) => Promise<CandidatePreviewView | null>;
+    approveOnce: (
+      requestId: string,
+      previewHash: string,
+    ) => Promise<{ ok: boolean; reason?: string; preview?: CandidatePreviewView }>;
+    rejectOrStop: (
+      requestId: string,
+      mode?: 'rejected' | 'cancelled',
+    ) => Promise<boolean>;
+    locateEvidence: (
+      evidenceId: string,
+    ) => Promise<{ located: boolean; stale: boolean; message: string }>;
+    pauseForLogin: (requestId: string) => Promise<boolean>;
+    exportDiagnostics: () => Promise<{ saved: boolean; filePath?: string }>;
+    clearLocalRecords: () => Promise<void>;
+    triggerSimulatedRead: () => Promise<{ ok: boolean; message?: string }>;
+    onStateUpdated: (cb: (state: AccessControlStateView) => void) => () => void;
   };
 }

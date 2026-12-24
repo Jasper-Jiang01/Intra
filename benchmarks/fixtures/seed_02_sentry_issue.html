@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Sentry · TypeError: Cannot read properties of undefined (reading 'tenantId')</title>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>TypeError: Cannot read properties of undefined (reading 'tenantId')</h1>
+      <p>Issue PROD-API-9041 · Events: 1,284 · Affected Users: 312</p>
+    </header>
+
+    <section class="tags-grid">
+      <h2>Tags</h2>
+      <div>environment: production | release: api-gateway@2.14.3 | region: ap-southeast-1</div>
+    </section>
+
+    <section class="stack-trace">
+      <h2>Stack Trace (In-App)</h2>
+      <details open>
+        <summary>src/middleware/tenant-context.ts in resolveTenantContext at line 47:19</summary>
+        <pre><code>45 | export async function resolveTenantContext(req: IncomingRequest) {
+46 |   const session = req.authSession;
+47 |   return session.claims.tenantId;
+48 | }</code></pre>
+      </details>
+    </section>
+
+    <section class="breadcrumbs">
+      <h2>Breadcrumbs</h2>
+      <table>
+        <thead>
+          <tr><th>Timestamp</th><th>Category</th><th>Detail</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>11:40:12.204</td>
+            <td>http.request</td>
+            <td>GET https://internal-auth.corp.example/v1/verify?access_token=tok_live_998877secret&amp;tenant=acme -> 401</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="request-context">
+      <h2>Request Headers</h2>
+      <pre>Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzQyIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+Cookie: session_id=sess_prod_ultra_secret_cookie_value; theme=dark
+X-API-Key: sk-live-abcdef1234567890secretkeyvalue</pre>
+    </section>
+  </main>
+</body>
+</html>

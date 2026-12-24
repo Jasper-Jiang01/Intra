@@ -1,0 +1,71 @@
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { INTRA_MCP_TOOLS } from '../packages/mcp-server/src/index.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+
+function assert(condition: boolean, message: string): void {
+  if (!condition) {
+    process.stderr.write(`[SECURITY GATE FAILED] ${message}\n`);
+    process.exit(1);
+  }
+}
+
+// 1. Required release & compliance artifacts
+for (const rel of [
+  'LICENSE',
+  'SECURITY.md',
+  'docs/v01-quickstart-3min.md',
+  'docs/v01-known-limitations.md',
+  'apps/browser/electron-builder.yml',
+  'apps/browser/build/entitlements.mac.plist',
+]) {
+  assert(existsSync(path.join(rootDir, rel)), `Missing required release file: ${rel}`);
+}
+
+// 2. Verify zero plaintext key/token fallback in Electron main & MCP server
+const mainSrc = readFileSync(path.join(rootDir, 'apps/browser/src/main/index.ts'), 'utf8');
+assert(
+  !mainSrc.includes('plainApiKeyFallback'),
+  'Plaintext API key disk fallback detected in apps/browser/src/main/index.ts',
+);
+assert(
+  !mainSrc.includes('mcp-pairing.json'),
+  'Legacy unencrypted mcp-pairing.json detected in apps/browser/src/main/index.ts',
+);
+
+const mcpSrc = readFileSync(path.join(rootDir, 'packages/mcp-server/src/index.ts'), 'utf8');
+assert(
+  !mcpSrc.includes('parsed.defaultToken'),
+  'Silent defaultToken auto-trust detected in packages/mcp-server/src/index.ts',
+);
+
+// 3. Verify converged 5-tool MCP surface (no open_tab or list_tabs)
+const toolNames = INTRA_MCP_TOOLS.map((t) => t.name);
+const expectedTools = [
+  'intra_request_read',
+  'intra_get_status',
+  'intra_get_result',
+  'intra_cancel_request',
+  'intra_locate_evidence',
+];
+assert(
+  JSON.stringify(toolNames) === JSON.stringify(expectedTools),
+  `MCP tools surface mismatch: got ${JSON.stringify(toolNames)}`,
+);
+
+// 4. Verify Electron Fuses & Hardened Runtime config
+const builderYml = readFileSync(path.join(rootDir, 'apps/browser/electron-builder.yml'), 'utf8');
+assert(builderYml.includes('hardenedRuntime: true'), 'hardenedRuntime must be enabled');
+assert(builderYml.includes('notarize: true'), 'macOS notarization must be enabled');
+assert(builderYml.includes('runAsNode: false'), 'Electron Fuse runAsNode must be false');
+assert(
+  builderYml.includes('enableNodeCliInspectArguments: false'),
+  'Electron Fuse enableNodeCliInspectArguments must be false',
+);
+
+process.stdout.write(
+  '✓ Intra v0.1 release security & hardening check passed (5-tool MCP surface, zero plaintext fallback, Electron Fuses & release docs verified).\n',
+);

@@ -9,6 +9,7 @@ export default defineConfig({
       '@intra/models': path.resolve(__dirname, 'packages/models/src/index.ts'),
       '@intra/runtime': path.resolve(__dirname, 'packages/runtime/src/index.ts'),
       '@intra/sdk': path.resolve(__dirname, 'packages/sdk/src/index.ts'),
+      '@intra/mcp': path.resolve(__dirname, 'packages/mcp-server/src/index.ts'),
       '@intra/agent-compare-plans': path.resolve(__dirname, 'agents/compare-plans/src/index.ts'),
     },
   },

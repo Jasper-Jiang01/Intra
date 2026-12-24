@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>企业运营后台 · 异常工单与结算监控</title>
+</head>
+<body>
+  <main>
+    <h1>商户异常结算工单列表</h1>
+    <table class="ant-table">
+      <thead>
+        <tr><th>工单号</th><th>商户名称</th><th>异常状态</th><th>发生时间</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>WO-20261224-09</td>
+          <td>星海跨境贸易</td>
+          <td>渠道回执超时待人工核对</td>
+          <td>2026-12-24 11:15:00</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <aside class="ant-drawer-content" aria-label="工单详情抽屉">
+      <h2>工单详情抽屉 · WO-20261224-09</h2>
+      <p>上游网关流水号：CHNL_774102 · 建议动作：核对银联清分对账单后手动解冻。</p>
+    </aside>
+
+    <iframe
+      id="grafana-metrics-frame"
+      title="结算延迟监控子面板"
+      srcdoc="<section><h3>实时监控面板</h3><p>银联通道 P99 结算延迟：1,840ms（高于阈值 500ms）</p></section>"
+    ></iframe>
+  </main>
+</body>
+</html>

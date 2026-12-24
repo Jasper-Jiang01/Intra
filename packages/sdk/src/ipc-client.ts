@@ -1,8 +1,11 @@
 import net from 'node:net';
 import type {
+  ApprovedDeliveryPayload,
   Artifact,
   CreateTaskInput,
+  DeliveryRequestStatus,
   Evidence,
+  IpcRpcMethod,
   IpcRpcResponse,
   RerunTaskInput,
   Run,
@@ -14,6 +17,7 @@ import type {
 export interface IntraIpcClientOptions {
   socketPath?: string;
   sendRawLine?: (jsonLine: string) => Promise<string>;
+  authToken?: string;
   agentId: string;
   agentLabel?: string;
 }
@@ -29,11 +33,12 @@ export class IntraIpcClient {
     this.options = options;
   }
 
-  private async rpc<T>(method: string, params: Record<string, unknown>): Promise<T> {
+  private async rpc<T>(method: IpcRpcMethod, params: Record<string, unknown> = {}): Promise<T> {
     this.reqSeq += 1;
     const id = `rpc_${Date.now()}_${this.reqSeq}`;
     const payload = JSON.stringify({
       id,
+      ...(this.options.authToken ? { authToken: this.options.authToken } : {}),
       principal: {
         id: this.options.agentId,
         label: this.options.agentLabel,
@@ -92,6 +97,55 @@ export class IntraIpcClient {
       });
     });
   }
+
+  readonly pairing = {
+    request: (input?: {
+      clientLabel?: string;
+      waitTimeoutMs?: number;
+    }): Promise<{
+      pairingId: string;
+      status: 'pending_user' | 'paired' | 'rejected';
+      authToken?: string;
+      clientId?: string;
+    }> => this.rpc('pairing.request', input ?? {}),
+    status: (
+      pairingId: string,
+    ): Promise<{
+      pairingId: string;
+      status: 'pending_user' | 'paired' | 'rejected';
+      authToken?: string;
+      clientId?: string;
+    }> => this.rpc('pairing.status', { pairingId }),
+  };
+
+  readonly delivery = {
+    requestRead: (input: {
+      purpose: string;
+      requestedFields?: string[];
+      waitTimeoutMs?: number;
+    }): Promise<{ requestId: string; status: DeliveryRequestStatus; recipient: string }> =>
+      this.rpc('delivery.requestRead', input),
+    getStatus: (
+      requestId: string,
+      waitTimeoutMs = 0,
+    ): Promise<{ requestId: string; status: DeliveryRequestStatus }> =>
+      this.rpc('delivery.getStatus', { requestId, waitTimeoutMs }),
+    getResult: (requestId: string): Promise<ApprovedDeliveryPayload> =>
+      this.rpc('delivery.getResult', { requestId }),
+    cancel: (
+      requestId: string,
+    ): Promise<{ requestId: string; status: DeliveryRequestStatus }> =>
+      this.rpc('delivery.cancel', { requestId }),
+    locateEvidence: (
+      evidenceId: string,
+    ): Promise<{
+      located: boolean;
+      stale: boolean;
+      evidenceId: string;
+      source?: string;
+      message: string;
+    }> => this.rpc('delivery.locateEvidence', { evidenceId }),
+  };
 
   readonly tasks = {
     create: (input: CreateTaskInput): Promise<{ taskId: string; runId: string }> =>

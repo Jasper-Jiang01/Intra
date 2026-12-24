@@ -8,6 +8,7 @@ const workspaceAliases = {
   '@intra/models': path.resolve(__dirname, '../../packages/models/src/index.ts'),
   '@intra/runtime': path.resolve(__dirname, '../../packages/runtime/src/index.ts'),
   '@intra/sdk': path.resolve(__dirname, '../../packages/sdk/src/index.ts'),
+  '@intra/mcp': path.resolve(__dirname, '../../packages/mcp-server/src/index.ts'),
 };
 
 export default defineConfig({
@@ -20,6 +21,7 @@ export default defineConfig({
           '@intra/models',
           '@intra/runtime',
           '@intra/sdk',
+          '@intra/mcp',
         ],
       }),
     ],
@@ -41,7 +43,10 @@ export default defineConfig({
   renderer: {
     plugins: [react()],
     resolve: {
-      alias: workspaceAliases,
+      alias: {
+        ...workspaceAliases,
+        '@': path.resolve(__dirname, 'src/renderer'),
+      },
     },
   },
 });

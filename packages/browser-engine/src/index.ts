@@ -1,4 +1,12 @@
 import { createHash } from 'node:crypto';
+import { redactSensitiveText } from './dom-scripts.ts';
+import {
+  DEFAULT_ERROR_EXTRACTOR_PROFILE,
+  finalizeErrorRecordExtraction,
+  parseRawCandidateFromHtml,
+  type ErrorExtractorProfile,
+  type ErrorRecordExtractionResult,
+} from './error-extractor.ts';
 
 export interface CapturedPage {
   sourceId: string;
@@ -8,6 +16,16 @@ export interface CapturedPage {
   visibleText: string;
   contentHash: string;
   capturedAt: string;
+  authWallDetected?: boolean;
+}
+
+export interface ControlledTabSummary {
+  tabId: string;
+  title: string;
+  sanitizedUrl: string;
+  documentVersion: string;
+  isActive: boolean;
+  isLeasedByAgent?: boolean;
 }
 
 export interface QuoteMatch {
@@ -23,21 +41,43 @@ export interface BrowserEngine {
   captureVisibleText(sourceId: string, signal?: AbortSignal): Promise<CapturedPage>;
   findQuote(sourceId: string, exactText: string): Promise<QuoteMatch>;
   focusSource(sourceId: string, exactText?: string): Promise<boolean>;
+  listControlledTabs?(): ControlledTabSummary[];
+  openControlledTab?(
+    url: string,
+    options?: { activate?: boolean },
+  ): Promise<ControlledTabSummary> | ControlledTabSummary;
+  acquireTabLease?(sourceId: string, agentId: string): void;
+  releaseTabLease?(sourceId: string, agentId: string): void;
+  extractErrorRecord?(
+    sourceId: string,
+    profile?: ErrorExtractorProfile,
+  ): Promise<ErrorRecordExtractionResult>;
 }
 
 const SENSITIVE_QUERY_KEYS = new Set([
   'token',
   'access_token',
   'id_token',
+  'refresh_token',
+  'sso_token',
   'key',
   'api_key',
   'apikey',
+  'x_api_key',
+  'x-api-key',
   'auth',
   'session',
   'session_id',
   'code',
   'secret',
+  'client_secret',
   'password',
+  'passwd',
+  'pwd',
+  'jwt',
+  'sig',
+  'signature',
+  'credential',
 ]);
 
 /**
@@ -59,21 +99,32 @@ export function sanitizeUrl(rawUrl: string): string {
 }
 
 /**
- * Strips scripts, styles, and form inputs (<input>, <textarea>, <select>) from HTML
- * and returns normalized visible text.
+ * Strips scripts, styles, hidden blocks, nav trees, and form inputs (<input>, <textarea>, <select>),
+ * then redacts inline secrets/headers and returns normalized visible text.
  */
-export function extractVisibleTextFromHtml(html: string): { title: string; visibleText: string } {
+export function extractVisibleTextFromHtml(
+  html: string,
+  url = '',
+): { title: string; visibleText: string; authWallDetected: boolean } {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch?.[1]?.replace(/\s+/g, ' ').trim() ?? 'Untitled';
 
+  const hasPasswordInput = /<input\b[^>]*type=['"]?password['"]?[^>]*>/i.test(html);
+  const isAuthUrl = /\/(sso|login|signin|oauth|auth|2fa|mfa)(\/|\?|$)/i.test(url);
+
   const stripped = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
-    .replace(/<input[^>]*>/gi, ' ')
+    .replace(/<template[\s\S]*?<\/template>/gi, ' ')
+    .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
     .replace(/<textarea[\s\S]*?<\/textarea>/gi, ' ')
     .replace(/<select[\s\S]*?<\/select>/gi, ' ')
-    .replace(/<\/(p|div|li|tr|h[1-6]|section|article|br)>/gi, '\n')
+    .replace(/<button[\s\S]*?<\/button>/gi, ' ')
+    .replace(/<input[^>]*>/gi, ' ')
+    .replace(/<([a-z0-9]+)\b[^>]*(?:hidden\b|aria-hidden=['"]true['"]|display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0\b)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<\/(p|div|li|tr|h[1-6]|section|article|pre|details|summary|br)>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/g, ' ')
     .replace(/&amp;/g, '&')
@@ -83,7 +134,10 @@ export function extractVisibleTextFromHtml(html: string): { title: string; visib
     .replace(/\n\s*\n+/g, '\n')
     .trim();
 
-  return { title, visibleText: stripped };
+  const visibleText = redactSensitiveText(stripped);
+  const authWallDetected = Boolean(isAuthUrl || (hasPasswordInput && visibleText.length < 600));
+
+  return { title, visibleText, authWallDetected };
 }
 
 export function locateQuoteInText(visibleText: string, exactText: string): QuoteMatch {
@@ -114,6 +168,7 @@ export interface FixturePageInput {
   url: string;
   html: string;
   documentVersion: string;
+  selectedText?: string;
   failTimes?: number; // Simulate transient timeout/failure (T04)
   delayMs?: number;
 }
@@ -124,11 +179,17 @@ export interface FixturePageInput {
 export class OfflineFixtureBrowserEngine implements BrowserEngine {
   private readonly pages = new Map<string, FixturePageInput>();
   private readonly attempts = new Map<string, number>();
+  private readonly leases = new Map<string, Set<string>>();
+  private activeSourceId: string | null = null;
+  private tabCounter = 0;
   public readonly focusedHistory: Array<{ sourceId: string; exactText?: string }> = [];
 
   registerPage(page: FixturePageInput): void {
     this.pages.set(page.sourceId, { ...page });
     this.attempts.set(page.sourceId, 0);
+    if (!this.activeSourceId) {
+      this.activeSourceId = page.sourceId;
+    }
   }
 
   updatePage(sourceId: string, html: string, newDocumentVersion: string, url?: string): void {
@@ -142,10 +203,69 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
     });
   }
 
+  setUserSelection(sourceId: string, selectedText: string): void {
+    const existing = this.pages.get(sourceId);
+    if (!existing) throw new Error(`Unknown sourceId: ${sourceId}`);
+    this.pages.set(sourceId, {
+      ...existing,
+      selectedText,
+    });
+  }
+
   getDocumentVersion(sourceId: string): string {
     const page = this.pages.get(sourceId);
     if (!page) throw new Error(`Unknown sourceId: ${sourceId}`);
     return page.documentVersion;
+  }
+
+  listControlledTabs(): ControlledTabSummary[] {
+    return [...this.pages.values()].map((p) => {
+      const { title } = extractVisibleTextFromHtml(p.html, p.url);
+      return {
+        tabId: p.sourceId,
+        title,
+        sanitizedUrl: sanitizeUrl(p.url),
+        documentVersion: p.documentVersion,
+        isActive: this.activeSourceId === p.sourceId,
+        isLeasedByAgent: (this.leases.get(p.sourceId)?.size ?? 0) > 0,
+      };
+    });
+  }
+
+  openControlledTab(
+    url: string,
+    options?: { activate?: boolean },
+  ): ControlledTabSummary {
+    if (!url.startsWith('https://') && !url.startsWith('http://')) {
+      throw new Error('Only http(s):// URLs are permitted in controlled browser container.');
+    }
+    this.tabCounter += 1;
+    const sourceId = `tab_ext_${this.tabCounter}`;
+    this.registerPage({
+      sourceId,
+      url,
+      html: `<!DOCTYPE html><html><head><title>${sanitizeUrl(url)}</title></head><body></body></html>`,
+      documentVersion: 'doc_v1',
+    });
+    if (options?.activate !== false) {
+      this.activeSourceId = sourceId;
+    }
+    return this.listControlledTabs().find((t) => t.tabId === sourceId)!;
+  }
+
+  acquireTabLease(sourceId: string, agentId: string): void {
+    const holders = this.leases.get(sourceId) ?? new Set<string>();
+    holders.add(agentId);
+    this.leases.set(sourceId, holders);
+  }
+
+  releaseTabLease(sourceId: string, agentId: string): void {
+    const holders = this.leases.get(sourceId);
+    if (!holders) return;
+    holders.delete(agentId);
+    if (holders.size === 0) {
+      this.leases.delete(sourceId);
+    }
   }
 
   async captureVisibleText(sourceId: string, signal?: AbortSignal): Promise<CapturedPage> {
@@ -181,7 +301,10 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
       throw err;
     }
 
-    const { title, visibleText } = extractVisibleTextFromHtml(page.html);
+    const { title, visibleText, authWallDetected } = extractVisibleTextFromHtml(
+      page.html,
+      page.url,
+    );
     const contentHash = createHash('sha256').update(visibleText).digest('hex').slice(0, 16);
 
     return {
@@ -192,6 +315,7 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
       visibleText,
       contentHash,
       capturedAt: new Date().toISOString(),
+      authWallDetected,
     };
   }
 
@@ -200,15 +324,41 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
     if (!page) {
       return { found: false, startIndex: -1, endIndex: -1, prefix: '', exactText, suffix: '' };
     }
-    const { visibleText } = extractVisibleTextFromHtml(page.html);
+    const { visibleText } = extractVisibleTextFromHtml(page.html, page.url);
     return locateQuoteInText(visibleText, exactText);
   }
 
   async focusSource(sourceId: string, exactText?: string): Promise<boolean> {
     if (!this.pages.has(sourceId)) return false;
+    this.activeSourceId = sourceId;
     this.focusedHistory.push({ sourceId, exactText });
     return true;
+  }
+
+  async extractErrorRecord(
+    sourceId: string,
+    profile: ErrorExtractorProfile = DEFAULT_ERROR_EXTRACTOR_PROFILE,
+  ): Promise<ErrorRecordExtractionResult> {
+    const page = this.pages.get(sourceId);
+    if (!page) {
+      return {
+        ok: false,
+        errorCode: 'TAB_UNAVAILABLE',
+        message: `目标页面不存在或已关闭 (${sourceId})`,
+      };
+    }
+    const raw = parseRawCandidateFromHtml(page.html, page.url, profile);
+    if (page.selectedText !== undefined) {
+      raw.selectedText = page.selectedText;
+    }
+    return finalizeErrorRecordExtraction({
+      raw,
+      url: page.url,
+      documentVersion: page.documentVersion,
+      profile,
+    });
   }
 }
 
 export * from './dom-scripts.ts';
+export * from './error-extractor.ts';

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>飞书云文档 · 统一网关鉴权 v2 技术方案</title>
+</head>
+<body>
+  <div class="doc-sidebar" role="tree" aria-label="空间文档目录树">
+    <div>2027 高管薪酬架构机密方案</div>
+    <div>核心并购标的尽调清单（绝密）</div>
+    <div>Q4 裁员补偿预算测算表</div>
+  </div>
+
+  <main class="doc-main">
+    <div class="doc-title"><h1>统一网关鉴权 v2 技术方案</h1></div>
+    <div class="doc-callout">
+      <p>核心结论：所有外部 Webhook 回调统一收敛至 HMAC-SHA256 时间窗签名校验，容忍时钟漂移 300 秒。</p>
+    </div>
+
+    <div class="doc-toggle-block">
+      <h2>1. 接口变更定义表</h2>
+      <div role="table" aria-label="接口定义 Database">
+        <div role="row">
+          <div role="columnheader">接口路径</div>
+          <div role="columnheader">超时阈值</div>
+          <div role="columnheader">幂等键 Header</div>
+        </div>
+        <div role="row">
+          <div role="gridcell">/api/v2/webhooks/settle</div>
+          <div role="gridcell">3000ms</div>
+          <div role="gridcell">X-Idempotency-Key</div>
+        </div>
+      </div>
+    </div>
+
+    <div role="textbox" contenteditable="true" data-editor-input="true">
+      正在输入未公开个人批注：这段先别发给合作方
+    </div>
+  </main>
+</body>
+</html>

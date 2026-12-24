@@ -1,0 +1,1194 @@
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  DEFAULT_ERROR_EXTRACTOR_PROFILE,
+  sanitizePayloadValue,
+  type ErrorExtractorProfile,
+  type ErrorRecordExtractionSuccess,
+  type RecordIdentityAnchor,
+  type SanitizedFieldEntry,
+} from '@intra/browser-engine';
+import { PermissionError, type PermissionGateway, type Principal } from '@intra/permissions';
+import type {
+  DeliveryAuditRecord,
+  OnboardingFunnelMetrics,
+  RuntimeStore,
+} from './store.ts';
+
+export type DeliveryRequestStatus =
+  | 'waiting_user'
+  | 'approved_ready'
+  | 'consumed'
+  | 'rejected'
+  | 'cancelled';
+
+export interface ApprovedDeliveryPayload {
+  requestId: string;
+  recipient: string;
+  purpose: string;
+  source: string;
+  evidenceId: string;
+  fields: Record<string, string>;
+  fieldItems: SanitizedFieldEntry[];
+  excludedCategories: string[];
+  missingFields: string[];
+  truncatedFields: string[];
+  approvedAt: string;
+}
+
+export interface CandidatePreviewView {
+  requestId: string;
+  principalId: string;
+  recipient: string;
+  purpose: string;
+  tabId: string;
+  status: DeliveryRequestStatus;
+  previewHash: string;
+  stale: boolean;
+  staleReason?: string;
+  authWallDetected?: boolean;
+  extractionError?: {
+    code: string;
+    message: string;
+  };
+  anchor?: RecordIdentityAnchor;
+  availableFields: SanitizedFieldEntry[];
+  selectedFieldKeys: string[];
+  payload?: ApprovedDeliveryPayload;
+}
+
+export interface PendingPairingRequest {
+  pairingId: string;
+  requestedLabel: string;
+  status: 'pending_user' | 'paired' | 'rejected';
+  createdAt: string;
+  clientId?: string;
+}
+
+export interface PairedClientRecord {
+  clientId: string;
+  label: string;
+  tokenPreview: string;
+  pairedAt: string;
+  lastSeenAt?: string;
+}
+
+export interface ReadRequestSummary {
+  requestId: string;
+  principalId: string;
+  clientLabel: string;
+  purpose: string;
+  requestedFields: string[];
+  status: DeliveryRequestStatus;
+  loginPaused?: boolean;
+  selectedTabId?: string;
+  evidenceId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface InternalPairedClient {
+  token: string;
+  principal: Principal;
+  pairedAt: string;
+  lastSeenAt?: string;
+}
+
+interface InMemoryCandidate {
+  tabId: string;
+  evidenceId: string;
+  extraction: ErrorRecordExtractionSuccess;
+  selectedFieldKeys: string[];
+  payload: ApprovedDeliveryPayload;
+  previewHash: string;
+  stale: boolean;
+  staleReason?: string;
+}
+
+interface LocalEvidenceAnchor {
+  evidenceId: string;
+  requestId: string;
+  principalId: string;
+  tabId: string;
+  sourceLabel: string;
+  anchor: RecordIdentityAnchor;
+  quoteAnchorText: string;
+}
+
+export interface EphemeralDeliveryBrokerOptions {
+  store: RuntimeStore;
+  permissions: PermissionGateway;
+  getBrowserEngine: () => {
+    extractErrorRecord?: (
+      sourceId: string,
+      profile?: ErrorExtractorProfile,
+    ) => Promise<
+      | ErrorRecordExtractionSuccess
+      | { ok: false; errorCode: string; message: string; authWallDetected?: boolean }
+    >;
+    findQuote?: (sourceId: string, exactText: string) => Promise<{ found: boolean }>;
+    focusSource: (sourceId: string, exactText?: string) => Promise<boolean>;
+  };
+  ownerUserId?: string;
+  profile?: ErrorExtractorProfile;
+  onStateChanged?: () => void;
+  onPairingRequested?: (req: PendingPairingRequest) => void;
+  onReadRequested?: (req: ReadRequestSummary) => void;
+}
+
+const DEFAULT_LONG_POLL_MS = 25_000;
+
+/**
+ * Pure in-memory Two-Phase Snapshot Commit broker for Intra v0.1.
+ * - Never persists page text or field values to SQLite (`T20`).
+ * - Enforces explicit user pairing confirmation (`T13`), zero tab enumeration (`T14`),
+ *   identity anchor re-verification (`T15`), byte-for-byte preview parity (`T16`),
+ *   cancel/revoke race safety (`T18`), and single-use consume-and-burn (`T19`).
+ */
+export class EphemeralDeliveryBroker {
+  private readonly options: EphemeralDeliveryBrokerOptions;
+  private readonly pairedByToken = new Map<string, InternalPairedClient>();
+  private readonly pendingPairings = new Map<
+    string,
+    PendingPairingRequest & { authToken?: string }
+  >();
+  private readonly pairingWaiters = new Map<
+    string,
+    Set<(res: PendingPairingRequest & { authToken?: string }) => void>
+  >();
+
+  private readonly requests = new Map<string, ReadRequestSummary>();
+  private readonly candidates = new Map<string, InMemoryCandidate>();
+  private readonly lockedPayloads = new Map<string, ApprovedDeliveryPayload>();
+  private readonly evidenceAnchors = new Map<string, LocalEvidenceAnchor>();
+  private readonly requestWaiters = new Map<string, Set<(req: ReadRequestSummary) => void>>();
+
+  private seq = 0;
+  private evidenceSeq = 0;
+
+  constructor(options: EphemeralDeliveryBrokerOptions) {
+    this.options = options;
+  }
+
+  private nextId(prefix: string): string {
+    this.seq += 1;
+    return `${prefix}_${Date.now()}_${this.seq}`;
+  }
+
+  private nextEvidenceId(): string {
+    this.evidenceSeq += 1;
+    return `E${this.evidenceSeq}`;
+  }
+
+  private writeZeroBodyAudit(
+    entry: Omit<DeliveryAuditRecord, 'id' | 'timestamp'>,
+  ): DeliveryAuditRecord {
+    const rec: DeliveryAuditRecord = {
+      id: this.nextId('daudit'),
+      timestamp: new Date().toISOString(),
+      ...entry,
+    };
+    this.options.store.saveDeliveryAudit(rec);
+    return rec;
+  }
+
+  private mutateFunnelMetrics(mutator: (m: OnboardingFunnelMetrics, nowIso: string) => void): void {
+    const nowIso = new Date().toISOString();
+    const m = this.options.store.getFunnelMetrics();
+    mutator(m, nowIso);
+    this.options.store.saveFunnelMetrics(m);
+  }
+
+  // ===== 1. Client Pairing & Revocation (T13) =====
+
+  async requestPairing(input: {
+    clientLabel?: string;
+    waitTimeoutMs?: number;
+  }): Promise<{
+    pairingId: string;
+    status: 'pending_user' | 'paired' | 'rejected';
+    authToken?: string;
+    clientId?: string;
+  }> {
+    const requestedLabel =
+      sanitizePayloadValue((input.clientLabel ?? 'External Coding Agent').slice(0, 48)) ||
+      'External Coding Agent';
+    const pairingId = this.nextId('pair');
+    const pending: PendingPairingRequest & { authToken?: string } = {
+      pairingId,
+      requestedLabel,
+      status: 'pending_user',
+      createdAt: new Date().toISOString(),
+    };
+    this.pendingPairings.set(pairingId, pending);
+    this.options.onPairingRequested?.({
+      pairingId: pending.pairingId,
+      requestedLabel: pending.requestedLabel,
+      status: pending.status,
+      createdAt: pending.createdAt,
+    });
+    this.options.onStateChanged?.();
+
+    const waitMs =
+      typeof input.waitTimeoutMs === 'number' && input.waitTimeoutMs >= 0
+        ? Math.min(input.waitTimeoutMs, 45_000)
+        : 0;
+
+    if (waitMs === 0) {
+      return { pairingId, status: pending.status };
+    }
+
+    return new Promise((resolve) => {
+      const current = this.pendingPairings.get(pairingId);
+      if (current && current.status !== 'pending_user') {
+        resolve({
+          pairingId,
+          status: current.status,
+          authToken: current.authToken,
+          clientId: current.clientId,
+        });
+        return;
+      }
+
+      const set = this.pairingWaiters.get(pairingId) ?? new Set();
+      const onDone = (updated: PendingPairingRequest & { authToken?: string }) => {
+        clearTimeout(timer);
+        // Consume token from pending map once delivered to pairing caller
+        const tok = updated.authToken;
+        delete updated.authToken;
+        resolve({
+          pairingId,
+          status: updated.status,
+          authToken: tok,
+          clientId: updated.clientId,
+        });
+      };
+      set.add(onDone);
+      this.pairingWaiters.set(pairingId, set);
+
+      const timer = setTimeout(() => {
+        set.delete(onDone);
+        const latest = this.pendingPairings.get(pairingId)!;
+        resolve({ pairingId, status: latest.status });
+      }, waitMs);
+    });
+  }
+
+  getPairingStatus(pairingId: string): {
+    pairingId: string;
+    status: 'pending_user' | 'paired' | 'rejected';
+    authToken?: string;
+    clientId?: string;
+  } {
+    const found = this.pendingPairings.get(pairingId);
+    if (!found) {
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+    const tok = found.authToken;
+    if (tok) {
+      // One-time retrieval of issued pairing token
+      delete found.authToken;
+    }
+    return {
+      pairingId: found.pairingId,
+      status: found.status,
+      ...(tok ? { authToken: tok } : {}),
+      ...(found.clientId ? { clientId: found.clientId } : {}),
+    };
+  }
+
+  /**
+   * Host-only: user clicks "确认配对" or "拒绝" in Intra UI.
+   */
+  confirmPairing(
+    pairingId: string,
+    approved: boolean,
+    overrideLabel?: string,
+  ): { approved: boolean; clientId?: string; token?: string; label?: string } {
+    const pending = this.pendingPairings.get(pairingId);
+    if (!pending || pending.status !== 'pending_user') {
+      return { approved: false };
+    }
+
+    if (!approved) {
+      pending.status = 'rejected';
+      this.notifyPairingWaiters(pairingId, pending);
+      this.options.onStateChanged?.();
+      return { approved: false };
+    }
+
+    const label = sanitizePayloadValue(overrideLabel?.trim() || pending.requestedLabel);
+    const clientId = this.nextId('client');
+    const token = `intra_pair_${randomBytes(20).toString('hex')}`;
+    this.restorePairedClient({ clientId, label, token });
+
+    pending.status = 'paired';
+    pending.clientId = clientId;
+    pending.authToken = token;
+
+    this.writeZeroBodyAudit({
+      requestId: pairingId,
+      principalId: clientId,
+      clientLabel: label,
+      fieldCategories: [],
+      decision: 'pairing_approved',
+      sourceAnchorRef: 'client_pairing',
+    });
+
+    this.mutateFunnelMetrics((m, nowIso) => {
+      m.counters.pairingApprovedCount += 1;
+      if (!m.firstPairedAt) {
+        m.firstPairedAt = nowIso;
+        m.installToPairMs = Math.max(0, Date.parse(nowIso) - Date.parse(m.appInitializedAt));
+      }
+    });
+
+    this.notifyPairingWaiters(pairingId, pending);
+    this.options.onStateChanged?.();
+    return { approved: true, clientId, token, label };
+  }
+
+  /**
+   * Host-only: restores an already user-confirmed client credential from encrypted OS Keychain (`safeStorage`),
+   * or seeds a confirmed client in automated security tests.
+   */
+  restorePairedClient(input: {
+    clientId: string;
+    label: string;
+    token: string;
+    pairedAt?: string;
+  }): Principal {
+    for (const [tok, existing] of this.pairedByToken.entries()) {
+      if (existing.principal.id === input.clientId) {
+        this.pairedByToken.delete(tok);
+      }
+    }
+    const principal: Principal = {
+      id: input.clientId,
+      type: 'external_agent',
+      ownerUserId: this.options.ownerUserId ?? 'user_local',
+      label: input.label,
+    };
+    this.pairedByToken.set(input.token, {
+      token: input.token,
+      principal,
+      pairedAt: input.pairedAt ?? new Date().toISOString(),
+    });
+    return principal;
+  }
+
+  authenticateToken(authToken?: string): Principal {
+    if (!authToken) {
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+    const entry = this.pairedByToken.get(authToken);
+    if (!entry) {
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+    entry.lastSeenAt = new Date().toISOString();
+    return { ...entry.principal };
+  }
+
+  listPendingPairings(): PendingPairingRequest[] {
+    return [...this.pendingPairings.values()]
+      .filter((p) => p.status === 'pending_user')
+      .map(({ pairingId, requestedLabel, status, createdAt }) => ({
+        pairingId,
+        requestedLabel,
+        status,
+        createdAt,
+      }));
+  }
+
+  listPairedClients(): PairedClientRecord[] {
+    return [...this.pairedByToken.values()].map((c) => ({
+      clientId: c.principal.id,
+      label: c.principal.label ?? c.principal.id,
+      tokenPreview: `${c.token.slice(0, 14)}…${c.token.slice(-4)}`,
+      pairedAt: c.pairedAt,
+      lastSeenAt: c.lastSeenAt,
+    }));
+  }
+
+  exportPairedClientsForKeychain(): Array<{
+    clientId: string;
+    label: string;
+    token: string;
+    pairedAt: string;
+  }> {
+    return [...this.pairedByToken.values()].map((c) => ({
+      clientId: c.principal.id,
+      label: c.principal.label ?? c.principal.id,
+      token: c.token,
+      pairedAt: c.pairedAt,
+    }));
+  }
+
+  /**
+   * Host-only: immediately revokes a paired client credential AND wipes any pending or unconsumed
+   * payloads belonging to that client (`T13` + `T18`).
+   */
+  revokePairedClient(clientId: string): boolean {
+    let label = clientId;
+    let removed = false;
+    for (const [tok, entry] of this.pairedByToken.entries()) {
+      if (entry.principal.id === clientId) {
+        label = entry.principal.label ?? clientId;
+        this.pairedByToken.delete(tok);
+        removed = true;
+      }
+    }
+
+    if (removed) {
+      for (const req of this.requests.values()) {
+        if (
+          req.principalId === clientId &&
+          (req.status === 'waiting_user' || req.status === 'approved_ready')
+        ) {
+          this.wipeRequestMemory(req.requestId);
+          req.status = 'cancelled';
+          req.updatedAt = new Date().toISOString();
+          this.notifyRequestWaiters(req);
+        }
+      }
+      this.writeZeroBodyAudit({
+        requestId: 'revocation',
+        principalId: clientId,
+        clientLabel: label,
+        fieldCategories: [],
+        decision: 'pairing_revoked',
+        sourceAnchorRef: 'client_pairing',
+      });
+      this.mutateFunnelMetrics((m) => {
+        m.counters.pairingRevokedCount += 1;
+      });
+      this.options.onStateChanged?.();
+    }
+    return removed;
+  }
+
+  private notifyPairingWaiters(
+    pairingId: string,
+    updated: PendingPairingRequest & { authToken?: string },
+  ): void {
+    const set = this.pairingWaiters.get(pairingId);
+    if (!set) return;
+    this.pairingWaiters.delete(pairingId);
+    for (const fn of set) {
+      fn(updated);
+    }
+  }
+
+  // ===== 2. Two-Phase Snapshot Read Request & Preview Lock =====
+
+  async requestRead(
+    principal: Principal,
+    input: {
+      purpose: string;
+      requestedFields?: string[];
+      waitTimeoutMs?: number;
+    },
+  ): Promise<{ requestId: string; status: DeliveryRequestStatus; recipient: string }> {
+    const cleanPurpose =
+      sanitizePayloadValue(String(input.purpose ?? '排查内部报错调用路径').slice(0, 200)) ||
+      '排查内部报错调用路径';
+    const requestedFields = Array.isArray(input.requestedFields)
+      ? input.requestedFields.map((f) => String(f).trim()).filter(Boolean)
+      : [];
+
+    const now = new Date().toISOString();
+    const requestId = this.nextId('req');
+    const summary: ReadRequestSummary = {
+      requestId,
+      principalId: principal.id,
+      clientLabel: principal.label ?? principal.id,
+      purpose: cleanPurpose,
+      requestedFields,
+      status: 'waiting_user',
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.requests.set(requestId, summary);
+    this.mutateFunnelMetrics((m) => {
+      m.counters.readRequestsTotal += 1;
+    });
+
+    this.options.onReadRequested?.({ ...summary });
+    this.options.onStateChanged?.();
+
+    const waitMs =
+      typeof input.waitTimeoutMs === 'number' && input.waitTimeoutMs >= 0
+        ? Math.min(input.waitTimeoutMs, 45_000)
+        : DEFAULT_LONG_POLL_MS;
+
+    const finalState = await this.waitForNonWaitingStatus(requestId, waitMs);
+    return {
+      requestId,
+      status: finalState.status,
+      recipient: finalState.clientLabel,
+    };
+  }
+
+  async getStatus(
+    principal: Principal,
+    requestId: string,
+    waitTimeoutMs = 0,
+  ): Promise<{ requestId: string; status: DeliveryRequestStatus }> {
+    const req = this.assertRequestOwner(principal, requestId);
+    if (req.status !== 'waiting_user' || waitTimeoutMs <= 0) {
+      return { requestId: req.requestId, status: req.status };
+    }
+    const waited = await this.waitForNonWaitingStatus(
+      requestId,
+      Math.min(waitTimeoutMs, 45_000),
+    );
+    return { requestId: waited.requestId, status: waited.status };
+  }
+
+  /**
+   * Host-only: extracts allowlisted fields from the user-selected tab, runs `PayloadSanitizer`,
+   * and builds the exact in-memory `CandidatePreviewView` for Section 3.3 full-content inspection.
+   */
+  async prepareCandidatePreview(
+    requestId: string,
+    tabId: string,
+    customSelectedKeys?: string[],
+  ): Promise<CandidatePreviewView> {
+    const req = this.requests.get(requestId);
+    if (!req) {
+      throw new Error(`Unknown requestId: ${requestId}`);
+    }
+    if (req.status !== 'waiting_user') {
+      throw new Error(`Request ${requestId} is no longer awaiting approval (status=${req.status}).`);
+    }
+
+    req.selectedTabId = tabId;
+    req.updatedAt = new Date().toISOString();
+
+    const engine = this.options.getBrowserEngine();
+    if (!engine.extractErrorRecord) {
+      throw new Error('Active BrowserEngine does not implement extractErrorRecord.');
+    }
+
+    const profile = this.options.profile ?? DEFAULT_ERROR_EXTRACTOR_PROFILE;
+    const extracted = await engine.extractErrorRecord(tabId, profile);
+
+    if (!extracted.ok) {
+      this.candidates.delete(requestId);
+      if (extracted.authWallDetected) {
+        req.loginPaused = true;
+      }
+      this.mutateFunnelMetrics((m) => {
+        if (extracted.authWallDetected) {
+          m.counters.authWallPausedCount += 1;
+        }
+        m.counters.extractionErrorCounts[extracted.errorCode] =
+          (m.counters.extractionErrorCounts[extracted.errorCode] ?? 0) + 1;
+      });
+      this.options.onStateChanged?.();
+      return {
+        requestId,
+        principalId: req.principalId,
+        recipient: req.clientLabel,
+        purpose: req.purpose,
+        tabId,
+        status: req.status,
+        previewHash: '',
+        stale: false,
+        authWallDetected: Boolean(extracted.authWallDetected),
+        extractionError: {
+          code: extracted.errorCode,
+          message: extracted.message,
+        },
+        availableFields: [],
+        selectedFieldKeys: [],
+      };
+    }
+
+    req.loginPaused = false;
+    this.mutateFunnelMetrics((m, nowIso) => {
+      if (!m.firstSourceReadyAt) {
+        m.firstSourceReadyAt = nowIso;
+      }
+    });
+
+    // Check untrusted prompt injection inside extracted values (`T17`): flag zero-body audit, never escalate
+    const combinedValues = extracted.fields.map((f) => f.value).join('\n');
+    if (this.options.permissions.detectPromptInjection(combinedValues)) {
+      this.writeZeroBodyAudit({
+        requestId,
+        principalId: req.principalId,
+        clientLabel: req.clientLabel,
+        fieldCategories: extracted.fields.map((f) => f.label),
+        decision: 'prompt_injection_flagged',
+        sourceAnchorRef: `record:${extracted.anchor.recordId}`,
+      });
+    }
+
+    const prevCandidate = this.candidates.get(requestId);
+    const evidenceId = prevCandidate?.evidenceId ?? this.nextEvidenceId();
+
+    const defaultKeys = extracted.fields.map((f) => f.key);
+    const selectedKeys = customSelectedKeys
+      ? defaultKeys.filter((k) => customSelectedKeys.includes(k))
+      : req.requestedFields.length > 0
+        ? defaultKeys.filter(
+            (k) =>
+              req.requestedFields.includes(k) ||
+              extracted.fields.some(
+                (f) => f.key === k && req.requestedFields.includes(f.label),
+              ),
+          )
+        : defaultKeys;
+
+    const finalSelectedKeys = selectedKeys.length > 0 ? selectedKeys : defaultKeys;
+    const chosenItems = extracted.fields.filter((f) => finalSelectedKeys.includes(f.key));
+    const uncheckedLabels = extracted.fields
+      .filter((f) => !finalSelectedKeys.includes(f.key))
+      .map((f) => f.label);
+
+    const fieldsMap: Record<string, string> = {};
+    for (const item of chosenItems) {
+      fieldsMap[item.label] = item.value;
+    }
+
+    const excludedCategories = [
+      ...new Set([...extracted.excludedCategories, ...uncheckedLabels]),
+    ];
+
+    const payload: ApprovedDeliveryPayload = {
+      requestId,
+      recipient: req.clientLabel,
+      purpose: req.purpose,
+      source: extracted.sourceLabel,
+      evidenceId,
+      fields: fieldsMap,
+      fieldItems: chosenItems,
+      excludedCategories,
+      missingFields: extracted.missingFields,
+      truncatedFields: extracted.truncatedFields,
+      approvedAt: '', // Populated atomically on approveOnce
+    };
+
+    const previewHash = this.computePreviewHash(extracted.anchor, payload);
+
+    this.candidates.set(requestId, {
+      tabId,
+      evidenceId,
+      extraction: extracted,
+      selectedFieldKeys: finalSelectedKeys,
+      payload,
+      previewHash,
+      stale: false,
+    });
+
+    this.options.onStateChanged?.();
+    return this.toCandidatePreviewView(req, this.candidates.get(requestId)!);
+  }
+
+  /**
+   * Host-only: updates which extracted fields are checked in `[调整字段]` without re-scraping if DOM unchanged.
+   */
+  async updateCandidateFields(
+    requestId: string,
+    selectedFieldKeys: string[],
+  ): Promise<CandidatePreviewView> {
+    const existing = this.candidates.get(requestId);
+    if (!existing) {
+      throw new Error('No active candidate preview for request.');
+    }
+    return this.prepareCandidatePreview(requestId, existing.tabId, selectedFieldKeys);
+  }
+
+  /**
+   * Host-only: live staleness check (`T15` / Sprint 3.1).
+   * If underlying tab navigated, hit login wall, switched SPA recordId/tenant/project, or changed field DOM,
+   * marks preview as stale so UI freezes "仅允许本次".
+   */
+  async checkCandidateFreshness(requestId: string): Promise<CandidatePreviewView | null> {
+    const req = this.requests.get(requestId);
+    const cand = this.candidates.get(requestId);
+    if (!req || !cand || req.status !== 'waiting_user') return null;
+
+    const engine = this.options.getBrowserEngine();
+    if (!engine.extractErrorRecord) return this.toCandidatePreviewView(req, cand);
+
+    const live = await engine.extractErrorRecord(
+      cand.tabId,
+      this.options.profile ?? DEFAULT_ERROR_EXTRACTOR_PROFILE,
+    );
+
+    if (!live.ok) {
+      cand.stale = true;
+      cand.staleReason = live.authWallDetected
+        ? '页面登录态已过期，采集已暂停，请重新登录后刷新预览。'
+        : live.message;
+    } else if (!this.anchorsMatch(cand.extraction.anchor, live.anchor)) {
+      cand.stale = true;
+      cand.staleReason = '底层页面记录、租户或内容已发生变化，旧预览已失效，请重新生成预览。';
+    }
+
+    return this.toCandidatePreviewView(req, cand);
+  }
+
+  /**
+   * Host-only: user clicks "仅允许本次" (`approveOnce`).
+   * Re-verifies live DOM anchor & content hash right before locking (`T15`, `T16`, `T18`).
+   */
+  async approveOnce(
+    requestId: string,
+    expectedPreviewHash: string,
+  ): Promise<{
+    ok: boolean;
+    reason?: string;
+    preview?: CandidatePreviewView;
+  }> {
+    const req = this.requests.get(requestId);
+    const cand = this.candidates.get(requestId);
+    if (!req || req.status !== 'waiting_user' || !cand) {
+      return { ok: false, reason: 'REQUEST_NOT_WAITING_OR_MISSING_PREVIEW' };
+    }
+
+    if (cand.stale || cand.previewHash !== expectedPreviewHash) {
+      return {
+        ok: false,
+        reason: 'PREVIEW_HASH_MISMATCH',
+        preview: this.toCandidatePreviewView(req, cand),
+      };
+    }
+
+    if (cand.payload.fieldItems.length === 0) {
+      return { ok: false, reason: 'NO_FIELDS_SELECTED' };
+    }
+
+    // Mandatory JIT re-extraction check to block SPA record/tenant switch race (`T15`)
+    const engine = this.options.getBrowserEngine();
+    const live = await engine.extractErrorRecord!(
+      cand.tabId,
+      this.options.profile ?? DEFAULT_ERROR_EXTRACTOR_PROFILE,
+    );
+
+    if (!live.ok || !this.anchorsMatch(cand.extraction.anchor, live.anchor)) {
+      cand.stale = true;
+      cand.staleReason = !live.ok
+        ? live.message
+        : '点击批准瞬间检测到页面记录或租户已切换，旧预览已自动作废。';
+      this.writeZeroBodyAudit({
+        requestId,
+        principalId: req.principalId,
+        clientLabel: req.clientLabel,
+        fieldCategories: cand.payload.fieldItems.map((f) => f.label),
+        decision: 'denied_stale_or_switched',
+        sourceAnchorRef: cand.evidenceId,
+      });
+      this.mutateFunnelMetrics((m) => {
+        m.counters.staleBlockedCount += 1;
+      });
+      this.options.onStateChanged?.();
+      return {
+        ok: false,
+        reason: 'SOURCE_STATE_CHANGED',
+        preview: this.toCandidatePreviewView(req, cand),
+      };
+    }
+
+    // Re-check that request wasn't cancelled concurrently during async DOM re-extraction (`T18`)
+    const latestReq = this.requests.get(requestId);
+    if (!latestReq || latestReq.status !== 'waiting_user') {
+      this.wipeRequestMemory(requestId);
+      return { ok: false, reason: 'CANCELLED_DURING_APPROVAL' };
+    }
+
+    const approvedPayload: ApprovedDeliveryPayload = {
+      ...structuredClone(cand.payload),
+      approvedAt: new Date().toISOString(),
+    };
+
+    this.lockedPayloads.set(requestId, approvedPayload);
+    this.evidenceAnchors.set(cand.evidenceId, {
+      evidenceId: cand.evidenceId,
+      requestId,
+      principalId: req.principalId,
+      tabId: cand.tabId,
+      sourceLabel: cand.extraction.sourceLabel,
+      anchor: structuredClone(cand.extraction.anchor),
+      quoteAnchorText: cand.extraction.quoteAnchorText,
+    });
+
+    // Candidate buffer no longer needed once locked
+    this.candidates.delete(requestId);
+
+    req.status = 'approved_ready';
+    req.evidenceId = cand.evidenceId;
+    req.updatedAt = approvedPayload.approvedAt;
+
+    this.writeZeroBodyAudit({
+      requestId,
+      principalId: req.principalId,
+      clientLabel: req.clientLabel,
+      fieldCategories: approvedPayload.fieldItems.map((f) => f.label),
+      decision: 'approved_locked',
+      sourceAnchorRef: `${cand.evidenceId} (record:${cand.extraction.anchor.recordId})`,
+    });
+
+    this.notifyRequestWaiters(req);
+    this.options.onStateChanged?.();
+    return { ok: true };
+  }
+
+  /**
+   * Host-only (Sprint 4.1): user clicks "接管登录" when session expired or switching account.
+   * Immediately pauses capture and purges any candidate or locked snapshot in memory.
+   * Completing login NEVER auto-approves; user must re-extract and review a fresh preview.
+   */
+  pauseForManualLogin(requestId: string): boolean {
+    const req = this.requests.get(requestId);
+    if (!req || req.status !== 'waiting_user') return false;
+    this.wipeRequestMemory(requestId);
+    req.loginPaused = true;
+    req.updatedAt = new Date().toISOString();
+    this.writeZeroBodyAudit({
+      requestId,
+      principalId: req.principalId,
+      clientLabel: req.clientLabel,
+      fieldCategories: [],
+      decision: 'paused_for_login',
+      sourceAnchorRef: 'manual_login_takeover',
+    });
+    this.mutateFunnelMetrics((m) => {
+      m.counters.authWallPausedCount += 1;
+    });
+    this.options.onStateChanged?.();
+    return true;
+  }
+
+  /**
+   * Host-only: user clicks "拒绝" or "提前停止任务" (`T18`).
+   */
+  rejectOrStopByUser(requestId: string, mode: 'rejected' | 'cancelled' = 'rejected'): boolean {
+    const req = this.requests.get(requestId);
+    if (!req) return false;
+    if (req.status === 'consumed' || req.status === 'rejected' || req.status === 'cancelled') {
+      this.wipeRequestMemory(requestId);
+      return false;
+    }
+
+    this.wipeRequestMemory(requestId);
+    req.status = mode;
+    req.updatedAt = new Date().toISOString();
+
+    this.writeZeroBodyAudit({
+      requestId,
+      principalId: req.principalId,
+      clientLabel: req.clientLabel,
+      fieldCategories: [],
+      decision: mode,
+      sourceAnchorRef: req.evidenceId ?? 'none',
+    });
+    this.mutateFunnelMetrics((m) => {
+      if (mode === 'rejected') m.counters.rejectedCount += 1;
+      else m.counters.cancelledCount += 1;
+    });
+
+    this.notifyRequestWaiters(req);
+    this.options.onStateChanged?.();
+    return true;
+  }
+
+  /**
+   * External Agent calls `intra_cancel_request` (`T18`).
+   */
+  cancelByClient(
+    principal: Principal,
+    requestId: string,
+  ): { requestId: string; status: DeliveryRequestStatus } {
+    const req = this.assertRequestOwner(principal, requestId);
+    this.wipeRequestMemory(requestId);
+    if (req.status !== 'consumed' && req.status !== 'rejected') {
+      req.status = 'cancelled';
+      req.updatedAt = new Date().toISOString();
+      this.writeZeroBodyAudit({
+        requestId,
+        principalId: req.principalId,
+        clientLabel: req.clientLabel,
+        fieldCategories: [],
+        decision: 'cancelled',
+        sourceAnchorRef: req.evidenceId ?? 'none',
+      });
+      this.mutateFunnelMetrics((m) => {
+        m.counters.cancelledCount += 1;
+      });
+      this.notifyRequestWaiters(req);
+      this.options.onStateChanged?.();
+    }
+    return { requestId: req.requestId, status: req.status };
+  }
+
+  /**
+   * External Agent calls `intra_get_result(requestId)`.
+   * Single-use consume & immediate memory wipe (`T13`, `T16`, `T18`, `T19`, `T20`).
+   */
+  consumeApprovedResult(principal: Principal, requestId: string): ApprovedDeliveryPayload {
+    const req = this.assertRequestOwner(principal, requestId);
+
+    if (req.status !== 'approved_ready') {
+      this.writeZeroBodyAudit({
+        requestId,
+        principalId: principal.id,
+        clientLabel: principal.label ?? principal.id,
+        fieldCategories: [],
+        decision: 'denied_unauthorized',
+        sourceAnchorRef: req.evidenceId ?? 'none',
+      });
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+
+    const payload = this.lockedPayloads.get(requestId);
+    if (!payload) {
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+
+    // Single-use burn: purge from memory BEFORE returning (`T19`)
+    this.wipeRequestMemory(requestId);
+    req.status = 'consumed';
+    req.updatedAt = new Date().toISOString();
+
+    this.writeZeroBodyAudit({
+      requestId,
+      principalId: principal.id,
+      clientLabel: req.clientLabel,
+      fieldCategories: payload.fieldItems.map((f) => f.label),
+      decision: 'delivered_once',
+      sourceAnchorRef: payload.evidenceId,
+    });
+
+    this.mutateFunnelMetrics((m, nowIso) => {
+      m.counters.deliveredOnceCount += 1;
+      if (!m.firstDeliveredAt) {
+        m.firstDeliveredAt = nowIso;
+        m.installToFirstDeliveryMs = Math.max(
+          0,
+          Date.parse(nowIso) - Date.parse(m.appInitializedAt),
+        );
+        if (m.firstPairedAt) {
+          m.pairToFirstDeliveryMs = Math.max(
+            0,
+            Date.parse(nowIso) - Date.parse(m.firstPairedAt),
+          );
+        }
+      }
+    });
+
+    this.options.onStateChanged?.();
+    return payload;
+  }
+
+  /**
+   * External Agent (or local user) calls `intra_locate_evidence(evidenceId)`.
+   * Verifies live page still matches the original identity anchor before highlighting.
+   */
+  async locateEvidence(
+    principal: Principal | null,
+    evidenceId: string,
+  ): Promise<{
+    located: boolean;
+    stale: boolean;
+    evidenceId: string;
+    source?: string;
+    message: string;
+  }> {
+    const anchorEntry = this.evidenceAnchors.get(evidenceId);
+    if (!anchorEntry) {
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+    if (principal && anchorEntry.principalId !== principal.id) {
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+
+    const engine = this.options.getBrowserEngine();
+    if (anchorEntry.anchor.recordId.startsWith('SEL-') && engine.findQuote) {
+      const quoteFound = await engine.findQuote(anchorEntry.tabId, anchorEntry.quoteAnchorText);
+      if (!quoteFound.found) {
+        return {
+          located: false,
+          stale: true,
+          evidenceId,
+          source: anchorEntry.sourceLabel,
+          message: '原页面已关闭、跳转或划选原文已不存在，原始证据位置已失效。',
+        };
+      }
+    } else if (engine.extractErrorRecord) {
+      const live = await engine.extractErrorRecord(
+        anchorEntry.tabId,
+        this.options.profile ?? DEFAULT_ERROR_EXTRACTOR_PROFILE,
+      );
+      if (!live.ok || !this.anchorsMatch(anchorEntry.anchor, live.anchor)) {
+        return {
+          located: false,
+          stale: true,
+          evidenceId,
+          source: anchorEntry.sourceLabel,
+          message: '原页面已关闭、登录过期或已切换至其他记录，原始证据位置已失效。',
+        };
+      }
+    }
+
+    const focused = await engine.focusSource(anchorEntry.tabId, anchorEntry.quoteAnchorText);
+    return {
+      located: focused,
+      stale: !focused,
+      evidenceId,
+      source: anchorEntry.sourceLabel,
+      message: focused
+        ? `已在 Intra 窗口定位并高亮原始记录证据 (${evidenceId})。`
+        : '原标签页已关闭，无法回跳定位。',
+    };
+  }
+
+  // ===== Inspection helpers for Host UI & Security Tests =====
+
+  listActiveRequests(): ReadRequestSummary[] {
+    return [...this.requests.values()]
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .map((r) => ({ ...r }));
+  }
+
+  getCandidatePreview(requestId: string): CandidatePreviewView | null {
+    const req = this.requests.get(requestId);
+    const cand = this.candidates.get(requestId);
+    if (!req || !cand) return null;
+    return this.toCandidatePreviewView(req, cand);
+  }
+
+  hasInMemoryPayload(requestId: string): boolean {
+    return this.candidates.has(requestId) || this.lockedPayloads.has(requestId);
+  }
+
+  listDeliveryAudits(): DeliveryAuditRecord[] {
+    return this.options.store.listDeliveryAudits().slice().reverse();
+  }
+
+  getFunnelMetrics(): OnboardingFunnelMetrics {
+    return this.options.store.getFunnelMetrics();
+  }
+
+  clearLocalRecords(): void {
+    for (const requestId of [...this.candidates.keys(), ...this.lockedPayloads.keys()]) {
+      this.wipeRequestMemory(requestId);
+    }
+    this.evidenceAnchors.clear();
+    this.options.store.clearDeliveryAudits();
+    this.options.onStateChanged?.();
+  }
+
+  private assertRequestOwner(principal: Principal, requestId: string): ReadRequestSummary {
+    const req = this.requests.get(requestId);
+    if (!req || req.principalId !== principal.id) {
+      this.writeZeroBodyAudit({
+        requestId: requestId || 'unknown',
+        principalId: principal.id,
+        clientLabel: principal.label ?? principal.id,
+        fieldCategories: [],
+        decision: 'denied_unauthorized',
+        sourceAnchorRef: 'ownership_mismatch',
+      });
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+    return req;
+  }
+
+  private wipeRequestMemory(requestId: string): void {
+    this.candidates.delete(requestId);
+    this.lockedPayloads.delete(requestId);
+  }
+
+  private anchorsMatch(a: RecordIdentityAnchor, b: RecordIdentityAnchor): boolean {
+    return (
+      a.accountOrTenant === b.accountOrTenant &&
+      a.project === b.project &&
+      a.recordId === b.recordId &&
+      a.documentVersion === b.documentVersion &&
+      a.domHash === b.domHash
+    );
+  }
+
+  private computePreviewHash(
+    anchor: RecordIdentityAnchor,
+    payload: ApprovedDeliveryPayload,
+  ): string {
+    return createHash('sha256')
+      .update(
+        JSON.stringify({
+          anchor,
+          recipient: payload.recipient,
+          purpose: payload.purpose,
+          source: payload.source,
+          evidenceId: payload.evidenceId,
+          fields: payload.fields,
+          excludedCategories: payload.excludedCategories,
+        }),
+      )
+      .digest('hex')
+      .slice(0, 20);
+  }
+
+  private toCandidatePreviewView(
+    req: ReadRequestSummary,
+    cand: InMemoryCandidate,
+  ): CandidatePreviewView {
+    return {
+      requestId: req.requestId,
+      principalId: req.principalId,
+      recipient: req.clientLabel,
+      purpose: req.purpose,
+      tabId: cand.tabId,
+      status: req.status,
+      previewHash: cand.previewHash,
+      stale: cand.stale,
+      staleReason: cand.staleReason,
+      anchor: structuredClone(cand.extraction.anchor),
+      availableFields: structuredClone(cand.extraction.fields),
+      selectedFieldKeys: [...cand.selectedFieldKeys],
+      payload: structuredClone(cand.payload),
+    };
+  }
+
+  private waitForNonWaitingStatus(
+    requestId: string,
+    waitMs: number,
+  ): Promise<ReadRequestSummary> {
+    const current = this.requests.get(requestId)!;
+    if (current.status !== 'waiting_user' || waitMs <= 0) {
+      return Promise.resolve({ ...current });
+    }
+
+    return new Promise((resolve) => {
+      const set = this.requestWaiters.get(requestId) ?? new Set();
+      const onUpdate = (updated: ReadRequestSummary) => {
+        if (updated.status !== 'waiting_user') {
+          clearTimeout(timer);
+          set.delete(onUpdate);
+          resolve({ ...updated });
+        }
+      };
+      set.add(onUpdate);
+      this.requestWaiters.set(requestId, set);
+
+      const timer = setTimeout(() => {
+        set.delete(onUpdate);
+        const latest = this.requests.get(requestId)!;
+        resolve({ ...latest });
+      }, waitMs);
+    });
+  }
+
+  private notifyRequestWaiters(req: ReadRequestSummary): void {
+    const set = this.requestWaiters.get(req.requestId);
+    if (!set) return;
+    for (const fn of [...set]) {
+      fn({ ...req });
+    }
+    if (req.status !== 'waiting_user') {
+      this.requestWaiters.delete(req.requestId);
+    }
+  }
+}

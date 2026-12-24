@@ -1,5 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
-import { RuntimeStore, type IdempotencyRecord } from './store.ts';
+import {
+  RuntimeStore,
+  type DeliveryAuditRecord,
+  type IdempotencyRecord,
+  type OnboardingFunnelMetrics,
+} from './store.ts';
 import type {
   Artifact,
   Evidence,
@@ -80,11 +85,32 @@ export class SqliteRuntimeStore extends RuntimeStore {
         task_id TEXT NOT NULL,
         json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS delivery_audits (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS funnel_metrics (
+        singleton_key TEXT PRIMARY KEY,
+        json TEXT NOT NULL
+      );
     `);
   }
 
   private hydrateFromDisk(): void {
     const taskRows = this.db.prepare('SELECT json FROM tasks').all() as Array<{ json: string }>;
+    const auditRows = this.db
+      .prepare('SELECT json FROM delivery_audits ORDER BY timestamp ASC')
+      .all() as Array<{ json: string }>;
+    for (const r of auditRows) {
+      this.deliveryAudits.push(JSON.parse(r.json) as DeliveryAuditRecord);
+    }
+    const metricRow = this.db
+      .prepare('SELECT json FROM funnel_metrics WHERE singleton_key = ?')
+      .get('v01') as { json: string } | undefined;
+    if (metricRow?.json) {
+      this.funnelMetrics = JSON.parse(metricRow.json) as OnboardingFunnelMetrics;
+    }
     for (const r of taskRows) {
       const task = JSON.parse(r.json) as Task;
       this.tasks.set(task.id, task);
@@ -293,6 +319,30 @@ export class SqliteRuntimeStore extends RuntimeStore {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  override saveDeliveryAudit(record: DeliveryAuditRecord): void {
+    super.saveDeliveryAudit(record);
+    this.db
+      .prepare('INSERT OR REPLACE INTO delivery_audits (id, timestamp, json) VALUES (?, ?, ?)')
+      .run(record.id, record.timestamp, JSON.stringify(record));
+  }
+
+  override clearDeliveryAudits(): void {
+    super.clearDeliveryAudits();
+    this.db.exec('DELETE FROM delivery_audits; DELETE FROM funnel_metrics;');
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM;');
+    } catch {
+      // Ignore vacuum lock errors if inside nested readers
+    }
+  }
+
+  override saveFunnelMetrics(metrics: OnboardingFunnelMetrics): void {
+    super.saveFunnelMetrics(metrics);
+    this.db
+      .prepare('INSERT OR REPLACE INTO funnel_metrics (singleton_key, json) VALUES (?, ?)')
+      .run('v01', JSON.stringify(metrics));
   }
 
   close(): void {

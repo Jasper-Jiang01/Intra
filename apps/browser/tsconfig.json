@@ -1,17 +1,22 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "noUncheckedIndexedAccess": false,
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "jsx": "react-jsx",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "baseUrl": ".",
     "paths": {
+      "@/*": ["src/renderer/*"],
       "@intra/permissions": ["../../packages/permissions/src/index.ts"],
       "@intra/browser-engine": ["../../packages/browser-engine/src/index.ts"],
       "@intra/models": ["../../packages/models/src/index.ts"],
       "@intra/runtime": ["../../packages/runtime/src/index.ts"],
-      "@intra/sdk": ["../../packages/sdk/src/index.ts"]
+      "@intra/sdk": ["../../packages/sdk/src/index.ts"],
+      "@intra/mcp": ["../../packages/mcp-server/src/index.ts"]
     }
   },
   "include": ["src/**/*"]

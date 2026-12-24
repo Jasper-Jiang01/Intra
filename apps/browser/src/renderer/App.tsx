@@ -1,32 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
-  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
   Check,
-  CheckCircle2,
   Compass,
   Copy,
+  CornerDownLeft,
   Download,
   ExternalLink,
+  FileText,
   Globe,
-  Layers,
+  History,
   Loader2,
   Lock,
-  PanelLeft,
-  PanelRight,
-  Pause,
-  Play,
+  MessageSquare,
   Plus,
   Quote,
   RotateCw,
   Search,
+  Settings,
   ShieldAlert,
-  SlidersHorizontal,
   Sparkles,
-  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -36,144 +31,335 @@ import type {
   Evidence,
   Run,
   RuntimeEvent,
-  TaskTemplate,
 } from '@intra/runtime';
 import type {
+  AccessControlStateView,
   BrowserTabInfo,
   ModelSettingsView,
   PendingExternalApproval,
   TaskListEntry,
 } from '../shared/ipc-types.ts';
+import { ApprovalPreviewDrawer } from '@/components/ApprovalPreviewDrawer';
+
+import { Badge } from '@/components/ui/badge-clean';
+import { Button } from '@/components/ui/button-clean';
+import { ChatComposer, type ChatModel } from '@/components/ui/chat-composer-clean';
+import {
+  CitedAnswer,
+  type CitedSegment,
+  type CitedSource,
+} from '@/components/ui/cited-answer-clean';
+import {
+  DeepResearchProgress,
+  type ResearchSection,
+  type ResearchSource,
+} from '@/components/ui/deep-research-progress-clean';
+import { Kbd } from '@/components/ui/kbd-clean';
+import { MessageActions } from '@/components/ui/message-actions-clean';
+import {
+  PermissionRequest,
+  type PermissionDecision,
+} from '@/components/ui/permission-request-clean';
+import { SegmentedControl } from '@/components/ui/segmented-control-clean';
+import { Select } from '@/components/ui/select-clean';
+import { TextField } from '@/components/ui/text-field-clean';
+import { ThinkingLoader } from '@/components/ui/thinking-loader-clean';
+import { Toaster, toast } from '@/components/ui/toaster-clean';
+import {
+  ToolCallCard,
+  ToolCallGroup,
+  type ToolCallStatus,
+} from '@/components/ui/tool-call-card-clean';
 
 type ActiveSurface =
   | { kind: 'web'; tabId: string }
   | { kind: 'task'; taskId: string };
 
-const QUICK_SITES = [
-  { name: 'GitHub Trending', domain: 'github.com/trending', url: 'https://github.com/trending', icon: 'GH' },
-  { name: 'Hacker News', domain: 'news.ycombinator.com', url: 'https://news.ycombinator.com', icon: 'HN' },
-  { name: 'Wikipedia', domain: 'zh.wikipedia.org', url: 'https://zh.wikipedia.org', icon: 'W' },
-  { name: 'MDN Web Docs', domain: 'developer.mozilla.org', url: 'https://developer.mozilla.org', icon: 'M' },
-  { name: 'Product Hunt', domain: 'producthunt.com', url: 'https://www.producthunt.com', icon: 'PH' },
-  { name: 'V2EX 技术社区', domain: 'v2ex.com', url: 'https://www.v2ex.com', icon: 'V2' },
-];
-
-interface ReadableTimelineStep {
-  key: string;
-  title: string;
-  subtitle: string;
-  time: string;
-  tone: 'ok' | 'running' | 'warn' | 'err';
+interface ExternalApprovalEntry {
+  request: PendingExternalApproval;
+  decision: PermissionDecision | null;
 }
 
-function formatReadableTimeline(events: RuntimeEvent[]): ReadableTimelineStep[] {
-  const items: ReadableTimelineStep[] = [];
-  const stepMap = new Map<string, number>();
+interface DerivedToolCallItem {
+  id: string;
+  name: string;
+  summary: string;
+  status: ToolCallStatus;
+  startedAt?: number;
+  duration?: number;
+  args?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: string;
+}
+
+interface ModelPreset {
+  id: string;
+  name: string;
+  description: string;
+  mode: 'fixture' | 'byok';
+  baseUrl: string;
+  modelId: string;
+  requiresKey: boolean;
+}
+
+const MODEL_PRESETS: ModelPreset[] = [
+  {
+    id: 'fixture',
+    name: '离线引擎 (免Key)',
+    description: '本地确定性提取与核算，开箱即用',
+    mode: 'fixture',
+    baseUrl: 'https://api.openai.com/v1',
+    modelId: 'intra-local-engine',
+    requiresKey: false,
+  },
+  {
+    id: 'openai',
+    name: 'GPT-4o mini',
+    description: 'OpenAI · 速度快、结构化提取稳定',
+    mode: 'byok',
+    baseUrl: 'https://api.openai.com/v1',
+    modelId: 'gpt-4o-mini',
+    requiresKey: true,
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini 2.5 Flash',
+    description: 'Google · 适合多网页长文本提炼',
+    mode: 'byok',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    modelId: 'gemini-2.5-flash',
+    requiresKey: true,
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek V3',
+    description: 'DeepSeek · 中文理解与对比强',
+    mode: 'byok',
+    baseUrl: 'https://api.deepseek.com/v1',
+    modelId: 'deepseek-chat',
+    requiresKey: true,
+  },
+  {
+    id: 'ollama',
+    name: '本地 Ollama',
+    description: '本机 localhost:11434 私有免费推理',
+    mode: 'byok',
+    baseUrl: 'http://localhost:11434/v1',
+    modelId: 'qwen2.5:7b',
+    requiresKey: false,
+  },
+  {
+    id: 'custom',
+    name: '自定义模型 / Key…',
+    description: '配置任意兼容接口与 API 密钥',
+    mode: 'byok',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    modelId: '',
+    requiresKey: true,
+  },
+];
+
+const QUICK_SITES = [
+  { name: 'GitHub', url: 'https://github.com/trending' },
+  { name: 'Hacker News', url: 'https://news.ycombinator.com' },
+  { name: 'Product Hunt', url: 'https://www.producthunt.com' },
+  { name: 'Wikipedia', url: 'https://zh.wikipedia.org' },
+  { name: 'MDN', url: 'https://developer.mozilla.org' },
+];
+
+const STARTER_PROMPTS = [
+  '给 12 人团队挑一个支持访客且可以按月付款的方案，月预算 1200 元',
+  '对比当前打开网页的核心定位、关键亮点与限制注意事项',
+  '提炼页面里的计费规则、最低席位要求与容易踩坑的隐藏条款',
+];
+
+function parseSiteDomain(rawUrl: string, fallback: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, '') || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function detectPresetId(settings: ModelSettingsView | null): string {
+  if (!settings || settings.mode === 'fixture') return 'fixture';
+  const found = MODEL_PRESETS.find(
+    (p) =>
+      p.id !== 'fixture' &&
+      p.id !== 'custom' &&
+      settings.baseUrl.startsWith(p.baseUrl) &&
+      settings.modelId === p.modelId,
+  );
+  return found ? found.id : 'custom';
+}
+
+/** Determine whether user input in the Start Page Unified Bar is a URL, a Web Search, or an Agent Task */
+function classifyStartInput(raw: string, openWebCount: number): 'url' | 'search' | 'agent' {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'search';
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('file://') ||
+    /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(\/.*)?$/.test(trimmed)
+  ) {
+    return 'url';
+  }
+  const hasTaskSignal =
+    /(对比|比较|总结|提炼|挑|选出|推荐|预算|哪家|哪个好|分析这|帮我)/.test(trimmed) ||
+    (openWebCount > 0 && /[？?]/.test(trimmed));
+  return hasTaskSignal ? 'agent' : 'search';
+}
+
+function parseConversationalConstraintPatch(
+  text: string,
+  current: ComparePlansConstraints,
+): Partial<ComparePlansConstraints> | null {
+  const isShortAdjustment =
+    text.length <= 42 &&
+    /(改|换|如果|若是|变成|调|放宽|降到|升到|试试|呢|席|人|预算|年付|月付|访客)/.test(text) &&
+    !/(对比这|总结这|读取|新网页)/.test(text);
+
+  if (!isShortAdjustment) return null;
+
+  const patch: Partial<ComparePlansConstraints> = {};
+  let matched = false;
+
+  const seatMatch = text.match(/(\d+)\s*(?:个人|人|席)/);
+  if (seatMatch?.[1]) {
+    patch.seats = Math.max(1, Number(seatMatch[1]));
+    matched = true;
+  }
+
+  const budgetMatch =
+    text.match(/预算[^\d]*(\d+)/) ??
+    (!seatMatch ? text.match(/(\d{3,6})\s*(?:元|块)/) : null);
+  if (budgetMatch?.[1]) {
+    patch.monthly_budget_cny = Math.max(50, Number(budgetMatch[1]));
+    matched = true;
+  }
+
+  if (/(按年|年付)/.test(text)) {
+    patch.billing = 'annual';
+    matched = true;
+  } else if (/(按月|月付)/.test(text)) {
+    patch.billing = 'monthly';
+    matched = true;
+  } else if (/(不限周期|周期不限)/.test(text)) {
+    patch.billing = 'any';
+    matched = true;
+  }
+
+  if (/(不要访客|无需访客|不需要访客|去掉访客)/.test(text)) {
+    patch.required_features = current.required_features.filter((f) => f !== 'guests');
+    matched = true;
+  } else if (/(要访客|支持访客|加上访客)/.test(text)) {
+    patch.required_features = Array.from(new Set([...current.required_features, 'guests']));
+    matched = true;
+  }
+
+  return matched ? patch : null;
+}
+
+function describeRunPrompt(
+  taskGoal: string,
+  run: Run,
+  index: number,
+  customPrompt?: string,
+): string {
+  if (customPrompt) return customPrompt;
+  if (index === 0) return taskGoal;
+  const c = run.constraints;
+  const cycle =
+    c.billing === 'monthly' ? '必须月付' : c.billing === 'annual' ? '按年付' : '周期不限';
+  const guests = c.required_features.includes('guests') ? '需支持访客' : '不限访客';
+  return `调整条件重算：${c.seats} 人 · 月预算 ¥${c.monthly_budget_cny} · ${cycle} · ${guests}`;
+}
+
+function buildToolCallItems(events: RuntimeEvent[]): DerivedToolCallItem[] {
+  const items: DerivedToolCallItem[] = [];
+  const stepIndex = new Map<string, number>();
 
   for (const ev of events) {
-    const time = new Date(ev.timestamp).toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
+    const ts = Date.parse(ev.timestamp) || Date.now();
     const p = ev.payload ?? {};
 
-    if (ev.type === 'run.status_changed') {
-      const st = String(p.status);
-      if (st === 'planning') {
-        items.push({
-          key: `ev_${ev.seq}`,
-          title: '主 Agent 拆解任务目标',
-          subtitle: '校验已选标签页只读授权与模型调用预算',
-          time,
-          tone: 'ok',
-        });
-      } else if (st === 'paused') {
-        items.push({
-          key: `ev_${ev.seq}`,
-          title: '任务已暂停',
-          subtitle: '已保存当前检查点，等待用户继续或修改条件',
-          time,
-          tone: 'warn',
-        });
-      } else if (st === 'cancelled') {
-        items.push({
-          key: `ev_${ev.seq}`,
-          title: '用户终止了本次运行',
-          subtitle: '已向所有并行工作单元发送中止信号',
-          time,
-          tone: 'err',
-        });
-      }
-      continue;
-    }
-
     if (ev.type === 'step.started' || ev.type === 'step.succeeded' || ev.type === 'step.failed') {
-      const stepId = String(p.stepId ?? ev.seq);
-      const kind = String(p.kind ?? '');
-      const sourceTitle = String(p.sourceTitle ?? p.sourceId ?? '当前页面');
+      const stepId = String(p.stepId ?? `seq_${ev.seq}`);
+      const kind = String(p.kind ?? 'step');
+      const sourceLabel = String(p.sourceTitle ?? p.sourceId ?? '运行时');
 
-      let title = '执行步骤';
-      let subtitle = sourceTitle;
-      if (kind === 'capture') {
-        title = ev.type === 'step.started' ? '读取页面可见正文' : '完成页面快照采集';
-        subtitle = sourceTitle;
-      } else if (kind === 'extract') {
-        title = ev.type === 'step.started' ? '提炼关键事实与原文引文' : '完成事实与引文提取';
-        subtitle = sourceTitle;
-      } else if (kind === 'summarize' || kind === 'calculate') {
-        title = '交叉核验与生成结构化报告';
-        subtitle = '绑定原文证据锚点并生成对比矩阵';
-      }
+      const toolName =
+        kind === 'capture'
+          ? 'read_webpage'
+          : kind === 'extract'
+            ? 'extract_quotes'
+            : kind === 'calculate'
+              ? 'evaluate_rules'
+              : 'verify_report';
 
-      const tone: ReadableTimelineStep['tone'] =
-        ev.type === 'step.failed' ? 'err' : ev.type === 'step.succeeded' ? 'ok' : 'running';
-
-      const existingIdx = stepMap.get(stepId);
-      if (existingIdx !== undefined && items[existingIdx]) {
-        items[existingIdx] = {
-          key: `step_${stepId}`,
-          title: ev.type === 'step.failed' ? `${title}失败` : title,
-          subtitle,
-          time,
-          tone,
+      const existingIdx = stepIndex.get(stepId);
+      if (ev.type === 'step.started') {
+        const entry: DerivedToolCallItem = {
+          id: stepId,
+          name: toolName,
+          summary: sourceLabel,
+          status: 'running',
+          startedAt: ts,
+          args: { step: kind, page: sourceLabel },
         };
+        if (existingIdx !== undefined) items[existingIdx] = entry;
+        else {
+          stepIndex.set(stepId, items.length);
+          items.push(entry);
+        }
       } else {
-        stepMap.set(stepId, items.length);
-        items.push({ key: `step_${stepId}`, title, subtitle, time, tone });
+        const prev = existingIdx !== undefined ? items[existingIdx] : undefined;
+        const startedAt = prev?.startedAt ?? ts;
+        const duration = Math.max(1, ts - startedAt);
+        const updated: DerivedToolCallItem = {
+          id: stepId,
+          name: toolName,
+          summary: sourceLabel,
+          status: ev.type === 'step.succeeded' ? 'success' : 'error',
+          startedAt,
+          duration,
+          args: prev?.args ?? { step: kind, page: sourceLabel },
+          result:
+            ev.type === 'step.succeeded' ? { status: 'ok', seq: ev.seq } : undefined,
+          error:
+            ev.type === 'step.failed'
+              ? String(p.error ?? p.reason ?? '执行异常')
+              : undefined,
+        };
+        if (existingIdx !== undefined) items[existingIdx] = updated;
+        else {
+          stepIndex.set(stepId, items.length);
+          items.push(updated);
+        }
       }
-      continue;
-    }
-
-    if (ev.type === 'permission.denied') {
+    } else if (ev.type === 'permission.denied') {
       items.push({
-        key: `ev_${ev.seq}`,
-        title: '安全与权限网关拦截',
-        subtitle:
+        id: `perm_${ev.seq}`,
+        name: 'permission_guard',
+        summary:
           p.reason === 'prompt_injection_ignored'
-            ? `已忽略「${String(p.sourceId)}」中的网页诱导指令`
-            : `页面「${String(p.sourceId)}」已发生跳转，旧版本授权自动失效`,
-        time,
-        tone: 'warn',
+            ? '已拦截网页提示注入'
+            : '页面跳转后旧授权自动失效',
+        status: 'error',
+        startedAt: ts,
+        duration: 1,
+        error: String(p.reason ?? 'permission_denied'),
       });
     } else if (ev.type === 'budget.exceeded') {
       items.push({
-        key: `ev_${ev.seq}`,
-        title: '触达模型调用预算上限',
-        subtitle: '已停止派发额外请求，保留已完成部分',
-        time,
-        tone: 'warn',
-      });
-    } else if (ev.type === 'artifact.created') {
-      items.push({
-        key: `ev_${ev.seq}`,
-        title: '交付可溯源成果报告',
-        subtitle:
-          p.scope === 'all_selected_sources'
-            ? '全部选中网页均已完成核对'
-            : '部分网页可用，已生成限定范围结论',
-        time,
-        tone: 'ok',
+        id: `budget_${ev.seq}`,
+        name: 'budget_guard',
+        summary: '达到单次模型调用上限',
+        status: 'error',
+        startedAt: ts,
+        duration: 1,
+        error: 'budget.exceeded',
       });
     }
   }
@@ -185,69 +371,61 @@ export function App() {
   const [tabs, setTabs] = useState<BrowserTabInfo[]>([]);
   const [surface, setSurface] = useState<ActiveSurface | null>(null);
   const [addressInput, setAddressInput] = useState('');
-  const [startComposerInput, setStartComposerInput] = useState('');
+  const [startInput, setStartInput] = useState('');
 
-  // Dual-state panels: hidden in clean Browse Mode, open in Task Mode
-  const [showDispatchLeft, setShowDispatchLeft] = useState(false);
-  const [showWaypointRight, setShowWaypointRight] = useState(false);
+  // Browser-first: clean full-width New Tab on cold launch; Chat sidebar opens on demand (⌘K / task / button)
+  const [chatOpen, setChatOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   // Tasks & Runs
   const [taskEntries, setTaskEntries] = useState<TaskListEntry[]>([]);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeArtifact, setActiveArtifact] = useState<Artifact | null>(null);
+  const [evidenceMap, setEvidenceMap] = useState<Record<string, Evidence>>({});
   const [runEvents, setRunEvents] = useState<RuntimeEvent[]>([]);
-  const [showRawEvents, setShowRawEvents] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [runPromptLabels, setRunPromptLabels] = useState<Record<string, string>>({});
   const [inspectedEvidence, setInspectedEvidence] = useState<{
     evidence: Evidence;
     contextNote?: string;
   } | null>(null);
 
-  // General task dimensions + optional plan-comparison constraints
-  const [dimensions, setDimensions] = useState<string[]>([
-    '核心定位',
-    '关键能力与亮点',
-    '限制与注意事项',
-  ]);
-  const [newDimInput, setNewDimInput] = useState('');
-  const [seats, setSeats] = useState(12);
-  const [budgetCny, setBudgetCny] = useState(1200);
-  const [billing, setBilling] = useState<'monthly' | 'annual' | 'any'>('monthly');
-  const [requireGuests, setRequireGuests] = useState(true);
-
-  // Command palette (⌘K)
-  const [cmdkOpen, setCmdkOpen] = useState(false);
-  const [cmdkGoal, setCmdkGoal] = useState('');
-  const [cmdkTemplate, setCmdkTemplate] = useState<'auto' | TaskTemplate>('auto');
-
-  // Settings & Developer drawer
+  // Model & API Key Settings modal
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'model' | 'dev'>('model');
   const [settings, setSettings] = useState<ModelSettingsView | null>(null);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('fixture');
   const [settingsMode, setSettingsMode] = useState<'fixture' | 'byok'>('fixture');
   const [settingsBaseUrl, setSettingsBaseUrl] = useState('https://api.openai.com/v1');
   const [settingsModelId, setSettingsModelId] = useState('gpt-4o-mini');
   const [settingsApiKey, setSettingsApiKey] = useState('');
 
-  const [pendingApproval, setPendingApproval] = useState<PendingExternalApproval | null>(null);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  // External SDK approval inline in chat
+  const [externalApproval, setExternalApproval] = useState<ExternalApprovalEntry | null>(null);
+  const [accessControl, setAccessControl] = useState<AccessControlStateView>({
+    pendingPairings: [],
+    pairedClients: [],
+    waitingRequests: [],
+    lockedRequests: [],
+    activePreview: null,
+    deliveryAudits: [],
+    pairClaudeCmd: '',
+    pairCursorCmd: '',
+  });
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
-
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    setTimeout(() => {
-      setToastMsg((prev) => (prev === msg ? null : prev));
-    }, 2800);
-  }, []);
+  const threadEndRef = useRef<HTMLDivElement | null>(null);
 
   const refreshTasks = useCallback(
-    async (selectTaskId?: string, selectRunId?: string) => {
+    async (selectTaskId?: string | null, selectRunId?: string) => {
       const list = await window.intra.tasks.list();
       setTaskEntries(list);
 
-      const targetTask =
-        list.find((e) => e.task.id === (selectTaskId ?? activeTaskId)) ?? list[0] ?? null;
+      const desiredTaskId = selectTaskId === null ? null : (selectTaskId ?? activeTaskId);
+      const targetTask = desiredTaskId
+        ? (list.find((e) => e.task.id === desiredTaskId) ?? null)
+        : null;
 
       if (targetTask) {
         setActiveTaskId(targetTask.task.id);
@@ -258,14 +436,6 @@ export function App() {
 
         if (targetRun) {
           setActiveRunId(targetRun.id);
-          setSeats(targetRun.constraints.seats);
-          setBudgetCny(targetRun.constraints.monthly_budget_cny);
-          setBilling(targetRun.constraints.billing);
-          setRequireGuests(targetRun.constraints.required_features.includes('guests'));
-          if (targetRun.constraints.dimensions && targetRun.constraints.dimensions.length > 0) {
-            setDimensions(targetRun.constraints.dimensions);
-          }
-
           const evs = await window.intra.runs.events(targetRun.id, 0);
           setRunEvents(evs);
 
@@ -287,6 +457,56 @@ export function App() {
   );
 
   useEffect(() => {
+    if (!activeArtifact) {
+      setEvidenceMap({});
+      return;
+    }
+
+    const ids = new Set<string>();
+    if (activeArtifact.researchJson) {
+      for (const p of activeArtifact.researchJson.pages) {
+        p.overview_evidence_refs.forEach((id) => ids.add(id));
+        for (const f of p.findings) {
+          f.evidence_refs.forEach((id) => ids.add(id));
+        }
+      }
+    }
+    if (activeArtifact.summaryJson) {
+      activeArtifact.summaryJson.recommendation?.evidence_refs.forEach((id) => ids.add(id));
+      for (const c of activeArtifact.summaryJson.candidates) {
+        c.evidence_refs.forEach((id) => ids.add(id));
+      }
+    }
+
+    if (ids.size === 0) {
+      setEvidenceMap({});
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const settled = await Promise.allSettled(
+        [...ids].map(async (id) => {
+          const ev = await window.intra.evidence.get(id);
+          return [id, ev] as const;
+        }),
+      );
+      if (cancelled) return;
+      const nextMap: Record<string, Evidence> = {};
+      for (const item of settled) {
+        if (item.status === 'fulfilled') {
+          nextMap[item.value[0]] = item.value[1];
+        }
+      }
+      setEvidenceMap(nextMap);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeArtifact]);
+
+  useEffect(() => {
     void (async () => {
       const init = await window.intra.tabs.list();
       setTabs(init.tabs);
@@ -301,8 +521,13 @@ export function App() {
       setSettingsMode(s.mode);
       setSettingsBaseUrl(s.baseUrl);
       setSettingsModelId(s.modelId);
+      setSelectedPresetId(detectPresetId(s));
 
-      await refreshTasks();
+      const existing = await window.intra.tasks.list();
+      setTaskEntries(existing);
+
+      const cp = await window.intra.accessControl.getState();
+      setAccessControl(cp);
     })();
 
     const unsubTabs = window.intra.tabs.onUpdated(({ tabs: nextTabs, activeTabId }) => {
@@ -336,21 +561,27 @@ export function App() {
     });
 
     const unsubApproval = window.intra.externalIpc.onApprovalRequired((req) => {
-      setPendingApproval(req);
-      setShowWaypointRight(true);
-      showToast('收到外部 Agent (@intra/sdk) 委托请求，请在右侧 Waypoint 审批');
+      setExternalApproval({ request: req, decision: null });
+      setChatOpen(true);
+    });
+
+    const unsubControlPlane = window.intra.accessControl.onStateUpdated((nextState) => {
+      setAccessControl(nextState);
+      if (nextState.pendingPairings.length > 0 || nextState.waitingRequests.length > 0) {
+        setChatOpen(true);
+      }
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'j')) {
         e.preventDefault();
-        setCmdkOpen((v) => !v);
+        setChatOpen((v) => !v);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 't') {
         e.preventDefault();
         void window.intra.tabs.create();
       } else if (e.key === 'Escape') {
-        setCmdkOpen(false);
         setSettingsOpen(false);
+        setHistoryOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -359,9 +590,10 @@ export function App() {
       unsubTabs();
       unsubEvents();
       unsubApproval();
+      unsubControlPlane();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [refreshTasks, showToast]);
+  }, [refreshTasks]);
 
   const activeWebTab = useMemo(
     () => (surface?.kind === 'web' ? tabs.find((t) => t.id === surface.tabId) ?? null : null),
@@ -371,13 +603,11 @@ export function App() {
   const realWebTabs = useMemo(() => tabs.filter((t) => !t.isNewTab), [tabs]);
   const selectedTabs = useMemo(() => realWebTabs.filter((t) => t.selectedForTask), [realWebTabs]);
 
-  // Keep native WebContentsView geometry synced; hide whenever on Start Page, Task View, or Modal
   const syncWebViewBounds = useCallback(() => {
     const el = viewportRef.current;
     const isRealWebVisible =
       surface?.kind === 'web' &&
       Boolean(activeWebTab && !activeWebTab.isNewTab) &&
-      !cmdkOpen &&
       !settingsOpen &&
       Boolean(el);
 
@@ -400,7 +630,7 @@ export function App() {
       height: rect.height,
       visible: rect.width > 10 && rect.height > 10,
     });
-  }, [activeWebTab, cmdkOpen, settingsOpen, surface]);
+  }, [activeWebTab, settingsOpen, surface]);
 
   useEffect(() => {
     syncWebViewBounds();
@@ -413,10 +643,10 @@ export function App() {
       ro.disconnect();
       window.removeEventListener('resize', syncWebViewBounds);
     };
-  }, [syncWebViewBounds, showDispatchLeft, showWaypointRight]);
+  }, [syncWebViewBounds, chatOpen]);
 
   const currentTaskEntry = useMemo(
-    () => taskEntries.find((e) => e.task.id === activeTaskId) ?? null,
+    () => (activeTaskId ? (taskEntries.find((e) => e.task.id === activeTaskId) ?? null) : null),
     [activeTaskId, taskEntries],
   );
 
@@ -428,12 +658,220 @@ export function App() {
     [activeRunId, currentTaskEntry],
   );
 
-  const timelineSteps = useMemo(() => formatReadableTimeline(runEvents), [runEvents]);
+  const currentRunIndex = useMemo(() => {
+    if (!currentTaskEntry || !currentRun) return 0;
+    const idx = currentTaskEntry.runs.findIndex((r) => r.id === currentRun.id);
+    return idx >= 0 ? idx : currentTaskEntry.runs.length - 1;
+  }, [currentRun, currentTaskEntry]);
 
   const isRunning =
     currentRun?.status === 'running' ||
     currentRun?.status === 'planning' ||
     currentRun?.status === 'verifying';
+
+  useEffect(() => {
+    threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [activeTaskId, activeRunId, activeArtifact, externalApproval]);
+
+  useEffect(() => {
+    if (!currentRun) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const startMs = Date.parse(currentRun.createdAt) || Date.now();
+    const endMs = currentRun.finishedAt ? Date.parse(currentRun.finishedAt) : null;
+    const compute = () =>
+      Math.max(0, Math.floor(((endMs ?? Date.now()) - startMs) / 1000));
+
+    setElapsedSeconds(compute());
+    if (!isRunning) return;
+
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(compute());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [currentRun, isRunning]);
+
+  const toolCalls = useMemo(() => buildToolCallItems(runEvents), [runEvents]);
+
+  const researchProgressModel = useMemo(() => {
+    const taskSources = currentTaskEntry?.task.sources ?? [];
+    const dims = currentRun?.constraints.dimensions ?? [
+      '核心定位',
+      '关键能力与亮点',
+      '限制与注意事项',
+    ];
+    const sectionTitles =
+      currentTaskEntry?.task.template === 'web_research.v1'
+        ? dims
+        : ['采集候选页面快照', '提取价格与席位条款', '确定性规则核算与核验'];
+
+    const sectionIds = sectionTitles.map((_, i) => `sec_${i}`);
+    const sourceStatusMap = new Map<string, 'queued' | 'reading' | 'read' | 'skipped'>();
+    for (const s of taskSources) sourceStatusMap.set(s.sourceId, 'queued');
+
+    let summarizeStarted = false;
+    for (const ev of runEvents) {
+      const p = ev.payload ?? {};
+      const sid = p.sourceId ? String(p.sourceId) : undefined;
+      const kind = String(p.kind ?? '');
+      if (sid && sourceStatusMap.has(sid)) {
+        if (ev.type === 'step.started') sourceStatusMap.set(sid, 'reading');
+        else if (ev.type === 'step.succeeded' && kind === 'extract') sourceStatusMap.set(sid, 'read');
+        else if (ev.type === 'step.failed') sourceStatusMap.set(sid, 'skipped');
+      }
+      if (
+        (kind === 'summarize' || kind === 'calculate' || kind === 'verify') &&
+        ev.type === 'step.started'
+      ) {
+        summarizeStarted = true;
+      }
+    }
+
+    let hasReading = false;
+    const mappedSources: ResearchSource[] = taskSources.map((src) => {
+      let st = sourceStatusMap.get(src.sourceId) ?? 'queued';
+      if (st === 'reading') {
+        if (!hasReading && isRunning) hasReading = true;
+        else st = 'queued';
+      }
+      return {
+        id: src.sourceId,
+        title: src.title || parseSiteDomain(src.url, src.sourceId),
+        domain: parseSiteDomain(src.url, src.sourceId),
+        status: st,
+        sections: sectionIds,
+      };
+    });
+
+    const readSourceIds = mappedSources.filter((s) => s.status === 'read').map((s) => s.id);
+    const ratio = mappedSources.length > 0 ? readSourceIds.length / mappedSources.length : 0;
+    const activeSectionIdx = summarizeStarted
+      ? sectionTitles.length - 1
+      : Math.min(sectionTitles.length - 1, Math.floor(ratio * sectionTitles.length));
+
+    const mappedSections: ResearchSection[] = sectionTitles.map((title, idx) => {
+      let st: ResearchSection['status'] = 'queued';
+      if (currentRun?.status === 'succeeded' || currentRun?.status === 'partial') st = 'done';
+      else if (idx < activeSectionIdx) st = 'done';
+      else if (idx === activeSectionIdx && isRunning) st = 'writing';
+      return {
+        id: `sec_${idx}`,
+        title,
+        status: st,
+        cites: st !== 'queued' ? readSourceIds : undefined,
+      };
+    });
+
+    return { sources: mappedSources, sections: mappedSections };
+  }, [currentRun, currentTaskEntry, isRunning, runEvents]);
+
+  const citedDeliverable = useMemo<{
+    sources: CitedSource[];
+    segments: CitedSegment[];
+    pagesRead: number;
+  } | null>(() => {
+    if (!activeArtifact) return null;
+
+    if (activeArtifact.researchJson) {
+      const rj = activeArtifact.researchJson;
+      const sources: CitedSource[] = rj.pages.map((p) => {
+        const firstEvId =
+          p.overview_evidence_refs[0] ??
+          p.findings.find((f) => f.evidence_refs.length > 0)?.evidence_refs[0];
+        const ev = firstEvId ? evidenceMap[firstEvId] : undefined;
+        return {
+          id: p.source,
+          title: p.title,
+          site: parseSiteDomain(p.url, p.title),
+          url: p.url,
+          quote: ev?.quote ?? p.overview,
+          date: ev
+            ? new Date(ev.capturedAt).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })
+            : undefined,
+        };
+      });
+
+      const segments: CitedSegment[] = [
+        { text: `${rj.headline}。` },
+        ...rj.pages.map((p, idx) => ({
+          text: `${idx === 0 ? '' : ' '}${p.title}：${p.overview}`,
+          cite: [p.source],
+          paragraph: idx === 0,
+        })),
+      ];
+
+      return { sources, segments, pagesRead: rj.verified_sources.length };
+    }
+
+    const sj = activeArtifact.summaryJson;
+    const taskSources = currentTaskEntry?.task.sources ?? [];
+    const sources: CitedSource[] = sj.candidates.map((cand) => {
+      const srcMeta = taskSources.find((s) => s.sourceId === cand.source);
+      const firstEvId = cand.evidence_refs[0];
+      const ev = firstEvId ? evidenceMap[firstEvId] : undefined;
+      return {
+        id: cand.source,
+        title: cand.plan_name,
+        site: srcMeta ? parseSiteDomain(srcMeta.url, cand.plan_name) : cand.plan_name,
+        url: srcMeta?.url,
+        quote: ev?.quote,
+        date: ev
+          ? new Date(ev.capturedAt).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })
+          : undefined,
+      };
+    });
+
+    const segments: CitedSegment[] = [];
+    if (sj.recommendation) {
+      const recCand = sj.candidates.find((c) => c.source === sj.recommendation?.source);
+      segments.push({
+        text: `推荐选择「${recCand?.plan_name ?? sj.recommendation.source}」，月均成本 ¥${sj.recommendation.monthly_cny.toLocaleString()}（公式：${sj.recommendation.calculation}）。`,
+        cite: [sj.recommendation.source],
+      });
+    } else {
+      segments.push({
+        text: '在当前席位与预算条件下，暂无方案同时满足全部硬性要求。',
+      });
+    }
+
+    sj.candidates.forEach((cand, idx) => {
+      const costText =
+        cand.monthly_cny !== null
+          ? `¥${cand.monthly_cny.toLocaleString()}/月`
+          : cand.annual_cny !== null
+            ? `¥${cand.annual_cny.toLocaleString()}/年`
+            : '价格未公开';
+      segments.push({
+        text: `${idx === 0 ? '' : ' '}${cand.plan_name}（${costText}）：${cand.reason}。`,
+        cite: cand.evidence_refs.length > 0 ? [cand.source] : undefined,
+        paragraph: idx === 0,
+      });
+    });
+
+    return { sources, segments, pagesRead: sj.verified_sources.length };
+  }, [activeArtifact, currentTaskEntry?.task.sources, evidenceMap]);
+
+  const orderedChatModels: ChatModel[] = useMemo(() => {
+    const mapped: ChatModel[] = MODEL_PRESETS.map((p) => ({
+      id: p.id,
+      name:
+        p.id === 'custom' && settings?.mode === 'byok' && detectPresetId(settings) === 'custom'
+          ? settings.modelId
+          : p.name,
+      description: p.description,
+    }));
+    const activeIdx = mapped.findIndex((m) => m.id === selectedPresetId);
+    if (activeIdx <= 0) return mapped;
+    const chosen = mapped[activeIdx]!;
+    return [chosen, ...mapped.slice(0, activeIdx), ...mapped.slice(activeIdx + 1)];
+  }, [selectedPresetId, settings]);
 
   const switchToWebTab = async (tabId: string) => {
     setSurface({ kind: 'web', tabId });
@@ -445,124 +883,156 @@ export function App() {
   const switchToTaskTab = async (taskId: string, runId?: string) => {
     await window.intra.tabs.activate(null);
     setSurface({ kind: 'task', taskId });
-    setShowDispatchLeft(true);
-    setShowWaypointRight(true);
+    setChatOpen(true);
     await refreshTasks(taskId, runId);
   };
 
-  const navigateOrDispatchInput = async (rawText: string) => {
+  const handleNavigateUrl = async (rawText: string) => {
     const trimmed = rawText.trim();
     if (!trimmed) return;
-
-    const isExplicitUrl =
-      trimmed.startsWith('http://') ||
-      trimmed.startsWith('https://') ||
-      trimmed.startsWith('file://') ||
-      /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(\/.*)?$/.test(trimmed);
-
-    // If user has open webpages and types a natural-language task instruction, open task confirmation
-    const looksLikeTask = !isExplicitUrl && realWebTabs.length > 0 && trimmed.length >= 8 && /(对比|总结|分析|提取|挑选|调研|比较|梳理|查|帮我)/.test(trimmed);
-
-    if (looksLikeTask) {
-      setCmdkGoal(trimmed);
-      setCmdkOpen(true);
-      return;
-    }
-
-    if (surface?.kind === 'web') {
-      await window.intra.tabs.navigate(surface.tabId, trimmed);
+    if (surface?.kind === 'web' && activeWebTab) {
+      await window.intra.tabs.navigate(activeWebTab.id, trimmed);
     } else {
       const created = await window.intra.tabs.create(trimmed);
       setSurface({ kind: 'web', tabId: created.id });
     }
   };
 
-  const handleDispatchTask = async () => {
-    const candidateTabs =
-      selectedTabs.length > 0
-        ? selectedTabs
-        : activeWebTab && !activeWebTab.isNewTab
-          ? [activeWebTab]
-          : realWebTabs.slice(0, 5);
+  const handleChatSend = async (rawMessage: string, explicitTabIds?: string[]) => {
+    const text = rawMessage.trim();
+    if (!text || isRunning) return;
 
-    if (candidateTabs.length === 0) {
-      showToast('请先打开至少 1 个网页，再向 Intra 派发任务');
-      return;
+    setChatOpen(true);
+
+    if (
+      currentTaskEntry &&
+      currentRun &&
+      currentTaskEntry.task.template === 'compare_plans.v1' &&
+      !explicitTabIds
+    ) {
+      const patch = parseConversationalConstraintPatch(text, currentRun.constraints);
+      if (patch) {
+        const { runId } = await window.intra.tasks.rerun({
+          taskId: currentTaskEntry.task.id,
+          changes: patch,
+          reuseFacts: true,
+        });
+        setRunPromptLabels((prev) => ({ ...prev, [runId]: text }));
+        await refreshTasks(currentTaskEntry.task.id, runId);
+        return;
+      }
     }
 
-    const finalGoal =
-      cmdkGoal.trim() ||
-      (candidateTabs.length > 1
-        ? `横向对比这 ${candidateTabs.length} 个页面的核心定位、关键能力与注意事项`
-        : `提炼「${candidateTabs[0]?.title}」的核心要点与关键证据`);
+    let targetIds =
+      explicitTabIds ??
+      (selectedTabs.length > 0
+        ? selectedTabs.map((t) => t.id)
+        : activeWebTab && !activeWebTab.isNewTab
+          ? [activeWebTab.id]
+          : realWebTabs.slice(0, 5).map((t) => t.id));
+
+    if (targetIds.length === 0) {
+      if (/(12\s*人|预算|方案|定价)/.test(text)) {
+        const sampleTabs = await window.intra.tabs.openBenchmarkSample();
+        targetIds = sampleTabs.map((t) => t.id);
+        await new Promise((r) => window.setTimeout(r, 320));
+      } else {
+        toast.info('请先打开至少一个网页', {
+          description: '也可以点击「示例：3 页定价对比」直接体验',
+        });
+        return;
+      }
+    }
+
+    const seatMatch = text.match(/(\d+)\s*(?:个人|人|席)/);
+    const budgetMatch = text.match(/预算[^\d]*(\d+)/) ?? text.match(/(\d{3,6})\s*元/);
 
     const constraints: ComparePlansConstraints = {
-      seats,
-      monthly_budget_cny: budgetCny,
-      billing,
-      required_features: requireGuests ? ['guests'] : [],
-      dimensions,
+      seats: seatMatch?.[1] ? Math.max(1, Number(seatMatch[1])) : 12,
+      monthly_budget_cny: budgetMatch?.[1] ? Math.max(50, Number(budgetMatch[1])) : 1200,
+      billing: /(按年|年付)/.test(text) ? 'annual' : 'monthly',
+      required_features: /(不要访客|无需访客)/.test(text) ? [] : ['guests'],
+      dimensions: ['核心定位', '关键能力与亮点', '限制与注意事项'],
     };
 
     try {
-      setCmdkOpen(false);
-      setShowDispatchLeft(true);
-      setShowWaypointRight(true);
       setInspectedEvidence(null);
-
       const { taskId, runId } = await window.intra.tasks.createFromSelectedTabs({
-        goal: finalGoal,
-        template: cmdkTemplate === 'auto' ? undefined : cmdkTemplate,
-        tabIds: candidateTabs.map((t) => t.id),
+        goal: text,
+        tabIds: targetIds,
         constraints,
       });
-
-      await window.intra.tabs.activate(null);
-      setSurface({ kind: 'task', taskId });
+      setRunPromptLabels((prev) => ({ ...prev, [runId]: text }));
       await refreshTasks(taskId, runId);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '创建任务失败');
+      toast.error('发送失败', {
+        description: err instanceof Error ? err.message : String(err),
+      });
     }
   };
 
-  const handleRerun = async (reuseFacts: boolean) => {
-    if (!activeTaskId) return;
-    setInspectedEvidence(null);
-    const { runId } = await window.intra.tasks.rerun({
-      taskId: activeTaskId,
-      changes: {
-        seats,
-        monthly_budget_cny: budgetCny,
-        billing,
-        required_features: requireGuests ? ['guests'] : [],
-        dimensions,
-      },
-      reuseFacts,
-    });
-    await switchToTaskTab(activeTaskId, runId);
-    showToast(reuseFacts ? '已基于现有事实快速更新版本（0 模型调用）' : '已重新读取网页并生成新版本');
+  // Smart Unified Start Bar submit: URL/Search opens webpage; Task instruction wakes Chat & runs!
+  const handleStartUnifiedSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = startInput.trim();
+    if (!trimmed) return;
+
+    const intent = classifyStartInput(trimmed, realWebTabs.length);
+    setStartInput('');
+
+    if (intent === 'agent') {
+      await handleChatSend(trimmed);
+    } else {
+      await handleNavigateUrl(trimmed);
+    }
   };
 
-  const handleInspectEvidence = async (evidenceIds: string[], contextNote?: string) => {
-    const firstId = evidenceIds[0];
-    if (!firstId) {
-      showToast('该条目暂无原文引文锚点');
+  const handleQuickModelSelect = async (presetId: string) => {
+    const preset = MODEL_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+
+    setSelectedPresetId(preset.id);
+
+    if (preset.mode === 'fixture') {
+      const updated = await window.intra.settings.update({
+        mode: 'fixture',
+        baseUrl: settingsBaseUrl,
+        modelId: settingsModelId,
+      });
+      setSettings(updated);
+      setSettingsMode('fixture');
+      toast.success('已切换至离线演示引擎');
       return;
     }
-    try {
-      const ev = await window.intra.evidence.get(firstId);
-      setInspectedEvidence({ evidence: ev, contextNote });
-    } catch {
-      showToast('读取证据摘录失败');
-    }
-  };
 
-  const handleJumpToQuote = async () => {
-    if (!inspectedEvidence) return;
-    const { sourceId, locator } = inspectedEvidence.evidence;
-    setSurface({ kind: 'web', tabId: sourceId });
-    const found = await window.intra.tabs.focusQuote(sourceId, locator.exactText);
-    showToast(found ? '已在原网页中定位并高亮证据段落' : '已切换至来源标签页');
+    setSettingsMode('byok');
+    setSettingsBaseUrl(preset.baseUrl);
+    if (preset.modelId) setSettingsModelId(preset.modelId);
+
+    if (!preset.requiresKey) {
+      const updated = await window.intra.settings.update({
+        mode: 'byok',
+        baseUrl: preset.baseUrl,
+        modelId: preset.modelId,
+      });
+      setSettings(updated);
+      toast.success(`已切换至 ${preset.name}`);
+      return;
+    }
+
+    if (settings?.hasApiKey && preset.id !== 'custom') {
+      const updated = await window.intra.settings.update({
+        mode: 'byok',
+        baseUrl: preset.baseUrl,
+        modelId: preset.modelId,
+      });
+      setSettings(updated);
+      toast.success(`已切换至 ${preset.name}`);
+      return;
+    }
+
+    setSettingsTab('model');
+    setSettingsOpen(true);
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
@@ -574,12 +1044,52 @@ export function App() {
       apiKey: settingsApiKey || undefined,
     });
     setSettings(updated);
+    setSelectedPresetId(detectPresetId(updated));
     setSettingsApiKey('');
     setSettingsOpen(false);
-    showToast(
-      updated.mode === 'byok' ? `已启用模型：${updated.modelId}` : '已切换为本地离线提取引擎',
+    toast.success(
+      updated.mode === 'byok' ? `已启用模型：${updated.modelId}` : '已切换为离线演示引擎',
     );
   };
+
+  const handleInspectEvidence = async (evidenceIds: string[], contextNote?: string) => {
+    const firstId = evidenceIds[0];
+    if (!firstId) return;
+    try {
+      const ev = evidenceMap[firstId] ?? (await window.intra.evidence.get(firstId));
+      setInspectedEvidence({ evidence: ev, contextNote });
+    } catch {
+      toast.error('读取证据摘录失败');
+    }
+  };
+
+  const jumpToSourceQuote = async (sourceId: string, exactText?: string) => {
+    const tabExists = tabs.some((t) => t.id === sourceId);
+    if (!tabExists) {
+      toast.info('原网页标签已关闭，当前展示的是保存的快照引文');
+      return;
+    }
+    setSurface({ kind: 'web', tabId: sourceId });
+    const found = await window.intra.tabs.focusQuote(sourceId, exactText);
+    toast.success(found ? '已在左侧网页定位并高亮该句原文' : '已切换至对应网页');
+  };
+
+  const externalPreviewItems = useMemo(() => {
+    if (!externalApproval) return [];
+    return externalApproval.request.sourceIds.map((sid) => {
+      const matchedTab = tabs.find((t) => t.id === sid);
+      return {
+        id: sid,
+        label: matchedTab?.title || `标签页 ${sid}`,
+        meta: matchedTab
+          ? parseSiteDomain(matchedTab.sanitizedUrl || matchedTab.url, '只读快照')
+          : '只读快照',
+      };
+    });
+  }, [externalApproval, tabs]);
+
+  const hasPendingApproval = Boolean(externalApproval && externalApproval.decision === null);
+  const startIntent = classifyStartInput(startInput, realWebTabs.length);
 
   return (
     <div className="app-shell">
@@ -587,14 +1097,24 @@ export function App() {
       <div className="tab-bar">
         {tabs.map((tab) => {
           const isActive = surface?.kind === 'web' && surface.tabId === tab.id;
+          const handleTabKey = (e: React.KeyboardEvent) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              void switchToWebTab(tab.id);
+            }
+          };
           return (
             <div
               key={tab.id}
+              role="tab"
+              tabIndex={0}
+              aria-selected={isActive}
+              onKeyDown={handleTabKey}
               className={`tab-pill ${isActive ? 'active' : ''}`}
               onClick={() => void switchToWebTab(tab.id)}
             >
               {tab.isLoading ? (
-                <Loader2 size={13} className="spin" style={{ flexShrink: 0, color: 'var(--brand)' }} />
+                <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
               ) : tab.isNewTab ? (
                 <Compass size={13} style={{ flexShrink: 0, opacity: 0.7 }} />
               ) : tab.faviconUrl ? (
@@ -605,11 +1125,10 @@ export function App() {
 
               <span className="tab-label">{tab.title || '新标签页'}</span>
 
-              {tab.selectedForTask && (
-                <span className="tab-context-dot" title="已加入任务上下文" />
-              )}
+              {tab.selectedForTask && <span className="tab-context-dot" title="已关联至对话" />}
 
               <button
+                type="button"
                 className="tab-close-btn"
                 title="关闭标签页"
                 onClick={(e) => {
@@ -624,6 +1143,7 @@ export function App() {
         })}
 
         <button
+          type="button"
           className="icon-btn"
           style={{ width: 28, height: 28, flexShrink: 0 }}
           title="新建标签页 (⌘T)"
@@ -633,7 +1153,8 @@ export function App() {
         </button>
 
         {currentTaskEntry && (
-          <div
+          <button
+            type="button"
             className={`tab-pill task-pill ${
               surface?.kind === 'task' && surface.taskId === currentTaskEntry.task.id
                 ? 'active'
@@ -641,21 +1162,19 @@ export function App() {
             }`}
             onClick={() => void switchToTaskTab(currentTaskEntry.task.id)}
           >
-            <Sparkles size={13} style={{ flexShrink: 0 }} />
+            <FileText size={13} style={{ flexShrink: 0 }} />
             <span className="tab-label" style={{ maxWidth: 160 }}>
-              {currentTaskEntry.task.goal}
+              对比表 · {currentTaskEntry.task.goal}
             </span>
-            {currentRun && (
-              <span style={{ fontSize: 11, opacity: 0.8 }}>v{currentRun.version}</span>
-            )}
-          </div>
+          </button>
         )}
       </div>
 
-      {/* 2. Unified Browser Toolbar */}
+      {/* 2. Browser Address Toolbar */}
       <div className="toolbar">
         <div className="nav-group">
           <button
+            type="button"
             className="icon-btn"
             disabled={!activeWebTab?.canGoBack}
             onClick={() => activeWebTab && void window.intra.tabs.goBack(activeWebTab.id)}
@@ -664,6 +1183,7 @@ export function App() {
             <ArrowLeft size={15} />
           </button>
           <button
+            type="button"
             className="icon-btn"
             disabled={!activeWebTab?.canGoForward}
             onClick={() => activeWebTab && void window.intra.tabs.goForward(activeWebTab.id)}
@@ -672,10 +1192,11 @@ export function App() {
             <ArrowRight size={15} />
           </button>
           <button
+            type="button"
             className="icon-btn"
             disabled={!activeWebTab || activeWebTab.isNewTab}
             onClick={() => activeWebTab && void window.intra.tabs.reload(activeWebTab.id)}
-            title="刷新当前页"
+            title="刷新"
           >
             <RotateCw size={14} className={activeWebTab?.isLoading ? 'spin' : ''} />
           </button>
@@ -685,566 +1206,186 @@ export function App() {
           className="omnibox"
           onSubmit={(e) => {
             e.preventDefault();
-            void navigateOrDispatchInput(addressInput);
+            void handleNavigateUrl(addressInput);
           }}
         >
           {surface?.kind === 'task' ? (
-            <Sparkles size={14} style={{ color: 'var(--brand-strong)', flexShrink: 0 }} />
+            <FileText size={13.5} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
           ) : activeWebTab?.isNewTab ? (
-            <Search size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+            <Search size={13.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
           ) : activeWebTab?.url.startsWith('https://') ? (
             <Lock size={13} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
           ) : (
-            <Globe size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+            <Globe size={13.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
           )}
 
           <input
             className="omnibox-input"
             value={
               surface?.kind === 'task'
-                ? `${currentTaskEntry?.task.goal ?? '任务工作区'}`
+                ? `对比详情表：${currentTaskEntry?.task.goal ?? ''}`
                 : addressInput
             }
             readOnly={surface?.kind === 'task'}
             onChange={(e) => setAddressInput(e.target.value)}
-            placeholder="搜索或输入网址，或按 ⌘K 把打开的网页交给 Intra…"
+            placeholder="输入网址或搜索词…"
           />
 
-          {/* In-omnibox 1-click "Include current webpage in task" button */}
           {surface?.kind === 'web' && activeWebTab && !activeWebTab.isNewTab && (
             <button
               type="button"
               className={`context-chip ${activeWebTab.selectedForTask ? 'selected' : ''}`}
               onClick={() => void window.intra.tabs.toggleSelected(activeWebTab.id)}
-              title="将此标签页加入/移出跨网页任务上下文"
             >
-              {activeWebTab.selectedForTask ? (
-                <>
-                  <Check size={12} />
-                  <span>已选入任务</span>
-                </>
-              ) : (
-                <>
-                  <Plus size={12} />
-                  <span>选入任务</span>
-                </>
-              )}
+              {activeWebTab.selectedForTask ? <Check size={11} /> : <Plus size={11} />}
+              <span>{activeWebTab.selectedForTask ? '已加入对话' : '加入对话'}</span>
             </button>
           )}
         </form>
 
-        {/* Primary Task Dispatch Button */}
         <button
-          className={`dispatch-trigger ${selectedTabs.length > 0 ? 'has-selection' : ''}`}
-          onClick={() => setCmdkOpen(true)}
-          title="向 Intra 派发跨网页任务 (⌘K)"
+          type="button"
+          className={`agent-toggle-btn ${chatOpen ? 'open' : ''}`}
+          onClick={() => setChatOpen((v) => !v)}
+          title="展开或收起右侧对话 (⌘K)"
         >
-          <Sparkles size={13.5} style={{ color: 'var(--brand-strong)' }} />
-          <span>{selectedTabs.length > 0 ? `派活 (${selectedTabs.length} 页)` : '派活'}</span>
-          <span className="kbd">⌘K</span>
+          <MessageSquare size={13.5} />
+          <span>对话</span>
+          {hasPendingApproval && <Badge tone="warning" dot>待审批</Badge>}
+          <Kbd keys={['mod', 'K']} />
         </button>
-
-        {/* Clean Dual-Panel & Settings Icons */}
-        <div className="nav-group">
-          <button
-            className={`icon-btn ${showDispatchLeft ? 'active' : ''}`}
-            onClick={() => setShowDispatchLeft((v) => !v)}
-            title="切换左侧调度台"
-          >
-            <PanelLeft size={16} />
-          </button>
-          <button
-            className={`icon-btn ${showWaypointRight ? 'active' : ''}`}
-            onClick={() => setShowWaypointRight((v) => !v)}
-            title="切换右侧 Waypoint 运行轨迹与介入面板"
-            style={{ position: 'relative' }}
-          >
-            <PanelRight size={16} />
-            {(isRunning || pendingApproval) && (
-              <span
-                className="pulse-dot"
-                style={{
-                  position: 'absolute',
-                  top: 5,
-                  right: 5,
-                  width: 7,
-                  height: 7,
-                  borderRadius: '50%',
-                  background: pendingApproval ? 'var(--warning)' : 'var(--brand)',
-                }}
-              />
-            )}
-          </button>
-          <button
-            className="icon-btn"
-            onClick={() => setSettingsOpen(true)}
-            title="模型配置 (BYOK) 与设置"
-          >
-            <SlidersHorizontal size={15} />
-          </button>
-        </div>
 
         {activeWebTab?.isLoading && <div className="loading-line" />}
       </div>
 
-      {/* 3. Main Workspace Body */}
+      {/* 3. Main Body */}
       <div className="workspace-body">
-        {/* LEFT COLUMN: 调度台 (Adaptive General Task Dispatch) */}
-        {showDispatchLeft && (
-          <aside className="side-panel side-left">
-            <div className="panel-header">
-              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Layers size={13} />
-                <span>调度台</span>
-              </span>
-              <button
-                className="icon-btn"
-                style={{ width: 24, height: 24 }}
-                onClick={() => setShowDispatchLeft(false)}
-              >
-                <X size={14} />
-              </button>
-            </div>
-
-            {/* Context Webpages */}
-            <div className="panel-section">
-              <div className="section-label">
-                <span>上下文网页 ({selectedTabs.length || realWebTabs.length})</span>
-                <button
-                  className="context-chip selected"
-                  onClick={() => setCmdkOpen(true)}
+        <main className="center-stage">
+          {surface?.kind === 'web' &&
+            !activeWebTab?.isNewTab &&
+            currentTaskEntry &&
+            activeArtifact && (
+              <div className="return-task-banner">
+                <span>正在浏览原网页 · 可随时切回完整对比表</span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  iconRight={<ArrowUpRight size={13} />}
+                  onClick={() => void switchToTaskTab(currentTaskEntry.task.id)}
                 >
-                  <Sparkles size={11} />
-                  <span>新任务</span>
-                </button>
-              </div>
-              {realWebTabs.length === 0 ? (
-                <p className="muted">打开任意网页后，即可在这里勾选并交给 Intra 并行查证。</p>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {realWebTabs.map((t) => (
-                    <div
-                      key={t.id}
-                      onClick={() => void window.intra.tabs.toggleSelected(t.id)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                        padding: '6px 8px',
-                        borderRadius: 7,
-                        background: t.selectedForTask ? 'var(--brand-soft)' : 'var(--surface-subtle)',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={t.selectedForTask}
-                        onChange={() => {}}
-                        style={{ accentColor: 'var(--brand-strong)' }}
-                      />
-                      {t.faviconUrl ? (
-                        <img src={t.faviconUrl} alt="" className="tab-favicon" />
-                      ) : (
-                        <Globe size={13} style={{ flexShrink: 0, opacity: 0.6 }} />
-                      )}
-                      <span
-                        style={{
-                          flex: 1,
-                          fontSize: 12,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {t.title}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Adaptive Parameters: Dynamic Dimensions for Web Research OR Rules Calculator for Plan Comparison */}
-            {currentTaskEntry && currentRun && (
-              <div className="panel-section">
-                {currentTaskEntry.task.template === 'web_research.v1' ? (
-                  <>
-                    <div className="section-label">
-                      <span>调研对比维度</span>
-                      <span className="badge badge-neutral">跨页调研</span>
-                    </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                      {dimensions.map((dim) => (
-                        <span
-                          key={dim}
-                          className="badge badge-ok"
-                          style={{ padding: '3px 8px', gap: 5 }}
-                        >
-                          <span>{dim}</span>
-                          {dimensions.length > 1 && (
-                            <X
-                              size={11}
-                              style={{ cursor: 'pointer' }}
-                              onClick={() =>
-                                setDimensions((prev) => prev.filter((d) => d !== dim))
-                              }
-                            />
-                          )}
-                        </span>
-                      ))}
-                    </div>
-                    <form
-                      style={{ display: 'flex', gap: 6 }}
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const val = newDimInput.trim();
-                        if (val && !dimensions.includes(val)) {
-                          setDimensions((prev) => [...prev, val]);
-                          setNewDimInput('');
-                        }
-                      }}
-                    >
-                      <input
-                        className="input-box"
-                        style={{ flex: 1 }}
-                        value={newDimInput}
-                        onChange={(e) => setNewDimInput(e.target.value)}
-                        placeholder="添加关注维度…"
-                      />
-                      <button type="submit" className="btn" style={{ padding: '0 9px' }}>
-                        添加
-                      </button>
-                    </form>
-                    <button
-                      className="btn btn-primary"
-                      style={{ width: '100%' }}
-                      onClick={() => void handleRerun(false)}
-                    >
-                      按当前维度重新提炼
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <div className="section-label">
-                      <span>方案测算约束</span>
-                      {currentRun.usage.modelCalls === 0 && (
-                        <span className="badge badge-ok">0 模型调用</span>
-                      )}
-                    </div>
-                    <div className="field-row">
-                      <span className="muted">团队席位</span>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <button
-                          className="btn"
-                          style={{ width: 26, height: 26, padding: 0 }}
-                          onClick={() => setSeats((s) => Math.max(1, s - 1))}
-                        >
-                          -
-                        </button>
-                        <input
-                          type="number"
-                          className="input-box"
-                          style={{ width: 52, textAlign: 'center' }}
-                          value={seats}
-                          min={1}
-                          onChange={(e) => setSeats(Math.max(1, Number(e.target.value) || 1))}
-                        />
-                        <button
-                          className="btn"
-                          style={{ width: 26, height: 26, padding: 0 }}
-                          onClick={() => setSeats((s) => s + 1)}
-                        >
-                          +
-                        </button>
-                      </div>
-                    </div>
-                    <div className="field-row">
-                      <span className="muted">月预算 (元)</span>
-                      <input
-                        type="number"
-                        className="input-box"
-                        style={{ width: 92, textAlign: 'right' }}
-                        value={budgetCny}
-                        step={50}
-                        onChange={(e) => setBudgetCny(Math.max(50, Number(e.target.value) || 50))}
-                      />
-                    </div>
-                    <div className="field-row">
-                      <span className="muted">付款周期</span>
-                      <select
-                        className="input-box"
-                        value={billing}
-                        onChange={(e) =>
-                          setBilling(e.target.value as 'monthly' | 'annual' | 'any')
-                        }
-                      >
-                        <option value="monthly">必须月付</option>
-                        <option value="annual">按年付费</option>
-                        <option value="any">周期不限</option>
-                      </select>
-                    </div>
-                    <div className="field-row">
-                      <span className="muted">必备：支持访客</span>
-                      <input
-                        type="checkbox"
-                        checked={requireGuests}
-                        onChange={(e) => setRequireGuests(e.target.checked)}
-                        style={{ accentColor: 'var(--brand-strong)' }}
-                      />
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                      <button className="btn btn-primary" onClick={() => void handleRerun(true)}>
-                        复用事实重算
-                      </button>
-                      <button className="btn" onClick={() => void handleRerun(false)}>
-                        重读网页
-                      </button>
-                    </div>
-                  </>
-                )}
+                  查看完整对比表
+                </Button>
               </div>
             )}
 
-            {/* Saved Tasks History */}
-            <div className="panel-section">
-              <div className="section-label">
-                <span>最近任务</span>
-                <span className="muted">{taskEntries.length}</span>
-              </div>
-              {taskEntries.length === 0 ? (
-                <p className="muted">尚无任务记录。</p>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {taskEntries.map((entry) => (
-                    <div
-                      key={entry.task.id}
-                      style={{
-                        padding: '8px 9px',
-                        borderRadius: 8,
-                        background:
-                          entry.task.id === activeTaskId
-                            ? 'var(--brand-soft)'
-                            : 'var(--surface-subtle)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 6,
-                      }}
+          {/* Minimalist Browser-First Start Page: Wordmark + ONE Smart Unified Bar + Quiet Pills */}
+          {surface?.kind === 'web' && activeWebTab?.isNewTab && (
+            <div className="start-page">
+              <div className="start-minimal-wrap">
+                <div className="start-wordmark">Intra</div>
+
+                <form className="start-unified-bar" onSubmit={(e) => void handleStartUnifiedSubmit(e)}>
+                  {startIntent === 'agent' ? (
+                    <Sparkles size={16} style={{ color: 'var(--text)', flexShrink: 0 }} />
+                  ) : startIntent === 'url' ? (
+                    <Globe size={16} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+                  ) : (
+                    <Search size={16} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                  )}
+
+                  <input
+                    autoFocus
+                    className="start-unified-input"
+                    value={startInput}
+                    onChange={(e) => setStartInput(e.target.value)}
+                    placeholder={
+                      realWebTabs.length > 0
+                        ? `输入网址搜索，或直接针对已开的 ${realWebTabs.length} 个网页提问…`
+                        : '输入网址、搜索词，或直接描述你想对比的方案…'
+                    }
+                  />
+
+                  {startInput.trim().length > 0 && (
+                    <button type="submit" className="start-submit-btn">
+                      <span>
+                        {startIntent === 'agent'
+                          ? '问 Intra'
+                          : startIntent === 'url'
+                            ? '前往'
+                            : '搜索'}
+                      </span>
+                      <CornerDownLeft size={12} />
+                    </button>
+                  )}
+                </form>
+
+                <div className="start-pill-row">
+                  {QUICK_SITES.map((site) => (
+                    <button
+                      key={site.url}
+                      type="button"
+                      className="start-site-pill"
+                      onClick={() =>
+                        activeWebTab && void window.intra.tabs.navigate(activeWebTab.id, site.url)
+                      }
                     >
-                      <div
-                        style={{ minWidth: 0, flex: 1, cursor: 'pointer' }}
-                        onClick={() => void switchToTaskTab(entry.task.id)}
+                      {site.name}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="start-site-pill demo-pill"
+                    onClick={() =>
+                      void handleChatSend(
+                        '给 12 人团队挑一个支持访客且可以按月付款的方案，月预算 1200 元',
+                      )
+                    }
+                  >
+                    <Sparkles size={11.5} />
+                    <span>示例：3 页定价对比</span>
+                  </button>
+                </div>
+
+                {/* Returning-user value: quiet 1-line resume list ONLY when past tasks exist */}
+                {taskEntries.length > 0 && (
+                  <div className="start-recent-list">
+                    <div
+                      className="muted"
+                      style={{ fontSize: 11, padding: '0 10px 4px', fontWeight: 500 }}
+                    >
+                      最近查证
+                    </div>
+                    {taskEntries.slice(0, 3).map((entry) => (
+                      <button
+                        key={entry.task.id}
+                        type="button"
+                        className="start-recent-item"
+                        onClick={() => {
+                          setChatOpen(true);
+                          void refreshTasks(entry.task.id);
+                        }}
                       >
-                        <div
+                        <span
                           style={{
-                            fontWeight: 500,
-                            fontSize: 12,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
                             whiteSpace: 'nowrap',
                           }}
                         >
                           {entry.task.goal}
-                        </div>
-                        <div className="muted" style={{ fontSize: 11 }}>
-                          {entry.task.sources.length} 页 · {entry.runs.length} 个版本
-                        </div>
-                      </div>
-                      <button
-                        className="icon-btn"
-                        style={{ width: 24, height: 24, flexShrink: 0 }}
-                        title="删除任务与本地快照"
-                        onClick={async () => {
-                          await window.intra.tasks.delete(entry.task.id);
-                          await refreshTasks();
-                          if (surface?.kind === 'task' && surface.taskId === entry.task.id) {
-                            const firstTab = tabs[0];
-                            if (firstTab) await switchToWebTab(firstTab.id);
-                          }
-                          showToast('已删除任务并清理本地快照');
-                        }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </aside>
-        )}
-
-        {/* CENTER STAGE: Start Page OR Live WebContentsView OR Task Deliverable */}
-        <main className="center-stage">
-          {surface?.kind === 'web' && !activeWebTab?.isNewTab && currentTaskEntry && (
-            <div className="return-task-banner">
-              <span>正在浏览来源网页 · 任何跳转都会自动更新文档版本并保护授权边界</span>
-              <button
-                className="btn btn-primary"
-                style={{ height: 26, padding: '0 10px' }}
-                onClick={() => void switchToTaskTab(currentTaskEntry.task.id)}
-              >
-                <span>返回任务报告</span>
-                <ArrowUpRight size={13} />
-              </button>
-            </div>
-          )}
-
-          {/* CASE A: Intra Start Page (intra://newtab) */}
-          {surface?.kind === 'web' && activeWebTab?.isNewTab && (
-            <div className="start-page">
-              <div className="start-container">
-                <div className="start-brand">
-                  <div className="brand-logo">
-                    <Sparkles size={20} />
-                  </div>
-                  <h1 style={{ fontSize: 24, fontWeight: 700, letterSpacing: '-0.02em' }}>
-                    Intra
-                  </h1>
-                  <p style={{ color: 'var(--text-secondary)', fontSize: 13.5 }}>
-                    正常浏览网页，随时按 <span className="kbd">⌘K</span> 把打开的标签页交给 Agent 并行查证与溯源
-                  </p>
-                </div>
-
-                {/* Unified Start Omnibox */}
-                <form
-                  className="start-composer"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void navigateOrDispatchInput(startComposerInput);
-                    setStartComposerInput('');
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <Search size={17} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-                    <input
-                      autoFocus
-                      className="start-input"
-                      value={startComposerInput}
-                      onChange={(e) => setStartComposerInput(e.target.value)}
-                      placeholder={
-                        realWebTabs.length > 0
-                          ? `输入网址搜索，或直接向已打开的 ${realWebTabs.length} 个网页下达任务…`
-                          : '输入网址或搜索词开始上网（例如 github.com、linear.app）…'
-                      }
-                    />
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      marginTop: 12,
-                      paddingTop: 10,
-                      borderTop: '1px solid var(--border)',
-                    }}
-                  >
-                    <span className="muted" style={{ fontSize: 11.5 }}>
-                      {settings?.mode === 'byok'
-                        ? `当前模型：${settings.modelId}`
-                        : '本地运行时就绪 · 可在右上角设置接入任意 OpenAI / Gemini / Ollama 模型'}
-                    </span>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      {realWebTabs.length > 0 && (
-                        <button
-                          type="button"
-                          className="context-chip selected"
-                          onClick={() => {
-                            if (startComposerInput.trim()) setCmdkGoal(startComposerInput.trim());
-                            setCmdkOpen(true);
-                          }}
-                        >
-                          <Sparkles size={11.5} />
-                          <span>对已开网页派活</span>
-                        </button>
-                      )}
-                      <button type="submit" className="btn btn-primary" style={{ height: 27 }}>
-                        前往
-                      </button>
-                    </div>
-                  </div>
-                </form>
-
-                {/* Quick Real Sites */}
-                <div>
-                  <div
-                    className="muted"
-                    style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 10 }}
-                  >
-                    快速访问
-                  </div>
-                  <div className="quick-grid">
-                    {QUICK_SITES.map((site) => (
-                      <button
-                        key={site.url}
-                        className="quick-card"
-                        onClick={() =>
-                          activeWebTab && void window.intra.tabs.navigate(activeWebTab.id, site.url)
-                        }
-                      >
-                        <div className="quick-icon">{site.icon}</div>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 600, fontSize: 13 }}>{site.name}</div>
-                          <div
-                            className="muted"
-                            style={{
-                              fontSize: 11,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {site.domain}
-                          </div>
-                        </div>
+                        </span>
+                        <span className="muted" style={{ fontSize: 11, flexShrink: 0 }}>
+                          {entry.task.sources.length} 页 · v{entry.runs.length}
+                        </span>
                       </button>
                     ))}
-                  </div>
-                </div>
-
-                {/* Recent Tasks on Start Page */}
-                {taskEntries.length > 0 && (
-                  <div>
-                    <div
-                      className="muted"
-                      style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 10 }}
-                    >
-                      继续之前的工作
-                    </div>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      {taskEntries.slice(0, 3).map((entry) => (
-                        <button
-                          key={entry.task.id}
-                          className="quick-card"
-                          style={{ justifyContent: 'space-between' }}
-                          onClick={() => void switchToTaskTab(entry.task.id)}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                            <Sparkles size={15} style={{ color: 'var(--brand-strong)', flexShrink: 0 }} />
-                            <span
-                              style={{
-                                fontWeight: 500,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {entry.task.goal}
-                            </span>
-                          </div>
-                          <span className="badge badge-neutral" style={{ flexShrink: 0 }}>
-                            {entry.task.sources.length} 页 · v{entry.runs.length}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
                   </div>
                 )}
               </div>
             </div>
           )}
 
-          {/* CASE B: Live WebContentsView Mount Slot */}
+          {/* Native Electron WebContentsView */}
           <div
             ref={viewportRef}
             className="web-viewport-slot"
@@ -1256,765 +1397,656 @@ export function App() {
             }}
           />
 
-          {/* CASE C: Task Deliverable Stage */}
+          {/* Full-Width Comparison Matrix View */}
           {surface?.kind === 'task' && currentTaskEntry && (
             <div className="task-stage">
               <div className="task-stage-inner">
-                {/* Deliverable Header */}
-                <div
-                  style={{
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    alignItems: 'flex-start',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                  }}
-                >
+                <div className="field-row" style={{ flexWrap: 'wrap', gap: 12 }}>
                   <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <h2 style={{ fontSize: 20, fontWeight: 700, letterSpacing: '-0.01em' }}>
-                        {currentTaskEntry.task.goal}
-                      </h2>
-                      {currentTaskEntry.runs.map((r) => (
-                        <button
-                          key={r.id}
-                          className={`context-chip ${r.id === currentRun?.id ? 'selected' : ''}`}
-                          onClick={() => void refreshTasks(currentTaskEntry.task.id, r.id)}
-                        >
-                          v{r.version}
-                          {r.usage.modelCalls === 0 ? ' · 0调用' : ''}
-                        </button>
-                      ))}
-                    </div>
+                    <h2 style={{ fontSize: 19, fontWeight: 700 }}>{currentTaskEntry.task.goal}</h2>
                     {currentRun && (
-                      <p className="muted" style={{ marginTop: 6 }}>
-                        已核对 {currentTaskEntry.task.sources.length} 个网页快照 · 本次模型调用{' '}
-                        {currentRun.usage.modelCalls} 次
+                      <p className="muted" style={{ marginTop: 4 }}>
+                        版本 v{currentRun.version} · 已核对 {currentTaskEntry.task.sources.length} 个网页 ·
+                        可在右侧对话框继续追问（如“改成 13 人试试”）
                       </p>
                     )}
                   </div>
 
                   {activeArtifact && (
                     <div style={{ display: 'flex', gap: 8 }}>
-                      <button
-                        className="btn"
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<Copy size={13} />}
                         onClick={() => {
                           void navigator.clipboard.writeText(activeArtifact.markdown);
-                          showToast('已复制 Markdown 报告');
+                          toast.success('已复制 Markdown');
                         }}
                       >
-                        <Copy size={13.5} />
-                        <span>复制报告</span>
-                      </button>
-                      <button
-                        className="btn btn-primary"
+                        复制
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Download size={13} />}
                         onClick={async () => {
-                          const res = await window.intra.artifacts.exportMarkdown(activeArtifact.id);
-                          if (res.saved) showToast(`已导出至 ${res.filePath}`);
+                          const res = await window.intra.artifacts.exportMarkdown(
+                            activeArtifact.id,
+                          );
+                          if (res.saved) {
+                            toast.success('已导出 Markdown', { description: res.filePath });
+                          }
                         }}
                       >
-                        <Download size={13.5} />
-                        <span>导出 Markdown</span>
-                      </button>
+                        导出报告
+                      </Button>
                     </div>
                   )}
                 </div>
 
-                {/* Inline Evidence Drawer (pinned prominently when inspecting a quote) */}
                 {inspectedEvidence && (
-                  <div
-                    className="panel-section"
-                    style={{
-                      borderColor: 'var(--brand)',
-                      background: 'var(--brand-soft)',
-                      padding: 14,
-                    }}
-                  >
+                  <div className="panel-section" style={{ background: 'var(--surface-subtle)' }}>
                     <div className="field-row">
-                      <span
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          fontWeight: 600,
-                          color: 'var(--brand-text)',
-                        }}
-                      >
-                        <Quote size={14} />
-                        <span>原文证据摘录</span>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                        <Quote size={13.5} />
+                        <span>网页原文依据</span>
                       </span>
                       <div style={{ display: 'flex', gap: 6 }}>
-                        <button className="btn btn-primary" onClick={() => void handleJumpToQuote()}>
-                          <span>跳回原网页高亮定位</span>
-                          <ExternalLink size={12.5} />
-                        </button>
-                        <button className="btn" onClick={() => setInspectedEvidence(null)}>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          iconRight={<ExternalLink size={12} />}
+                          onClick={() =>
+                            void jumpToSourceQuote(
+                              inspectedEvidence.evidence.sourceId,
+                              inspectedEvidence.evidence.locator.exactText,
+                            )
+                          }
+                        >
+                          在原网页高亮定位
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setInspectedEvidence(null)}
+                        >
                           收起
-                        </button>
+                        </Button>
                       </div>
                     </div>
                     <blockquote
                       style={{
                         paddingLeft: 10,
-                        borderLeft: '3px solid var(--brand-strong)',
-                        color: 'var(--text)',
+                        borderLeft: '2.5px solid var(--accent)',
                         fontSize: 13,
                       }}
                     >
                       “{inspectedEvidence.evidence.quote}”
                     </blockquote>
-                    {inspectedEvidence.contextNote && (
-                      <div className="muted">{inspectedEvidence.contextNote}</div>
-                    )}
                   </div>
                 )}
 
                 {!activeArtifact ? (
-                  <div className="panel-section" style={{ padding: 28, alignItems: 'center' }}>
-                    <Loader2
-                      size={22}
-                      className={isRunning ? 'spin' : ''}
-                      style={{ color: 'var(--brand-strong)' }}
-                    />
-                    <strong>
-                      {isRunning
-                        ? '正在并行读取网页与提炼证据…'
-                        : `当前状态：${currentRun?.status ?? '等待执行'}`}
-                    </strong>
-                    <p className="muted">右侧 Waypoint 面板可实时观察每一步进展或随时暂停接管。</p>
-                  </div>
+                  <DeepResearchProgress
+                    question={currentTaskEntry.task.goal}
+                    agent={{
+                      id: 'intra-agent',
+                      name: 'Intra',
+                      model:
+                        currentRun?.modelId ||
+                        (settings?.mode === 'byok' ? settings.modelId : '离线引擎'),
+                    }}
+                    sources={researchProgressModel.sources}
+                    sections={researchProgressModel.sections}
+                    elapsed={elapsedSeconds}
+                    status={isRunning ? 'running' : 'done'}
+                  />
                 ) : activeArtifact.researchJson ? (
-                  /* ===== RENDERER 1: GENERAL CROSS-WEBPAGE RESEARCH (`web_research.v1`) ===== */
-                  <>
-                    <div className="panel-section" style={{ padding: 16 }}>
-                      <div className="field-row">
-                        <span style={{ fontWeight: 600, fontSize: 14.5 }}>
-                          {activeArtifact.researchJson.headline}
-                        </span>
-                        <span className="badge badge-ok">
-                          {activeArtifact.researchJson.verified_sources.length} 页已取证
-                        </span>
-                      </div>
-                      <div
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-                          gap: 10,
-                          marginTop: 4,
-                        }}
-                      >
-                        {activeArtifact.researchJson.pages.map((p) => (
-                          <div
-                            key={p.source}
-                            style={{
-                              padding: 12,
-                              borderRadius: 9,
-                              background: 'var(--surface-subtle)',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: 6,
-                            }}
-                          >
-                            <div style={{ fontWeight: 600, fontSize: 13 }}>{p.title}</div>
-                            <p style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                              {p.overview}
-                            </p>
-                            {p.overview_evidence_refs.length > 0 && (
-                              <div>
+                  <div className="matrix-card">
+                    <table className="matrix-table">
+                      <thead>
+                        <tr>
+                          <th style={{ width: 140 }}>对比维度</th>
+                          {activeArtifact.researchJson.pages.map((p) => (
+                            <th key={p.source}>{p.title}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeArtifact.researchJson.dimensions.map((dim) => (
+                          <tr key={dim}>
+                            <td style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>{dim}</td>
+                            {activeArtifact.researchJson!.pages.map((p) => {
+                              const f = p.findings.find((x) => x.dimension === dim);
+                              return (
+                                <td key={p.source}>
+                                  <div>{f?.summary ?? '—'}</div>
+                                  {f && f.evidence_refs.length > 0 && (
+                                    <button
+                                      type="button"
+                                      className="evidence-trigger"
+                                      onClick={() =>
+                                        void handleInspectEvidence(f.evidence_refs, p.title)
+                                      }
+                                    >
+                                      <Quote size={10.5} />
+                                      <span>原文定位</span>
+                                    </button>
+                                  )}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="matrix-card">
+                    <table className="matrix-table">
+                      <thead>
+                        <tr>
+                          <th>候选方案</th>
+                          <th>计费席位</th>
+                          <th>归一化成本</th>
+                          <th>计费周期</th>
+                          <th>访客权限</th>
+                          <th>判断结论</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeArtifact.summaryJson.candidates.map((cand) => (
+                          <tr key={cand.source}>
+                            <td style={{ fontWeight: 600 }}>{cand.plan_name}</td>
+                            <td>{cand.effective_seats} 席</td>
+                            <td>
+                              <div style={{ fontWeight: 600 }}>
+                                {cand.monthly_cny !== null
+                                  ? `¥${cand.monthly_cny.toLocaleString()} / 月`
+                                  : cand.annual_cny !== null
+                                    ? `¥${cand.annual_cny.toLocaleString()} / 年`
+                                    : '未公开'}
+                              </div>
+                              {cand.evidence_refs.length > 0 && (
                                 <button
+                                  type="button"
                                   className="evidence-trigger"
                                   onClick={() =>
-                                    void handleInspectEvidence(p.overview_evidence_refs, p.url)
+                                    void handleInspectEvidence(
+                                      cand.evidence_refs,
+                                      `公式：${cand.calculation}`,
+                                    )
                                   }
                                 >
                                   <Quote size={10.5} />
-                                  <span>查看原文依据</span>
+                                  <span>核对原文</span>
                                 </button>
-                              </div>
-                            )}
-                          </div>
+                              )}
+                            </td>
+                            <td>
+                              {cand.billing_supported === 'annual_only'
+                                ? '仅年付'
+                                : cand.billing_supported === 'unknown'
+                                  ? '未知'
+                                  : '支持月付'}
+                            </td>
+                            <td>
+                              {cand.supports_guests === true ? (
+                                <Badge tone="neutral">支持</Badge>
+                              ) : cand.supports_guests === false ? (
+                                <Badge tone="danger">不支持</Badge>
+                              ) : (
+                                <Badge tone="warning">未写明</Badge>
+                              )}
+                            </td>
+                            <td>
+                              <Badge
+                                tone={
+                                  cand.verdict === 'eligible'
+                                    ? 'info'
+                                    : cand.verdict === 'unknown'
+                                      ? 'warning'
+                                      : 'neutral'
+                                }
+                              >
+                                {cand.reason}
+                              </Badge>
+                            </td>
+                          </tr>
                         ))}
-                      </div>
-                    </div>
-
-                    {/* Dynamic Multi-Dimension Matrix */}
-                    <div className="matrix-card">
-                      <table className="matrix-table">
-                        <thead>
-                          <tr>
-                            <th style={{ width: 150 }}>对比维度</th>
-                            {activeArtifact.researchJson.pages.map((p) => (
-                              <th key={p.source}>{p.title}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activeArtifact.researchJson.dimensions.map((dim) => (
-                            <tr key={dim}>
-                              <td style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
-                                {dim}
-                              </td>
-                              {activeArtifact.researchJson!.pages.map((p) => {
-                                const f = p.findings.find((x) => x.dimension === dim);
-                                return (
-                                  <td key={p.source}>
-                                    <div>{f?.summary ?? '—'}</div>
-                                    {f && f.evidence_refs.length > 0 && (
-                                      <button
-                                        className="evidence-trigger"
-                                        onClick={() =>
-                                          void handleInspectEvidence(
-                                            f.evidence_refs,
-                                            `来源：${p.title} · 维度：${dim}`,
-                                          )
-                                        }
-                                      >
-                                        <Quote size={10.5} />
-                                        <span>原文定位</span>
-                                      </button>
-                                    )}
-                                  </td>
-                                );
-                              })}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    {activeArtifact.researchJson.unresolved.length > 0 && (
-                      <div className="panel-section">
-                        <div className="section-label">待进一步核实的问题</div>
-                        <ul style={{ paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                          {activeArtifact.researchJson.unresolved.map((u, i) => (
-                            <li key={i}>{u}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  /* ===== RENDERER 2: DETERMINISTIC PLAN COMPARISON (`compare_plans.v1`) ===== */
-                  <>
-                    <div
-                      className="panel-section"
-                      style={{
-                        padding: 16,
-                        borderColor: activeArtifact.summaryJson.recommendation
-                          ? 'var(--brand-border)'
-                          : 'var(--border)',
-                        background: activeArtifact.summaryJson.recommendation
-                          ? 'var(--brand-soft)'
-                          : 'var(--surface)',
-                      }}
-                    >
-                      {activeArtifact.summaryJson.recommendation ? (
-                        <div className="field-row">
-                          <span style={{ fontSize: 15.5, fontWeight: 700, color: 'var(--brand-text)' }}>
-                            推荐方案：{activeArtifact.summaryJson.recommendation.source} · ¥
-                            {activeArtifact.summaryJson.recommendation.monthly_cny.toLocaleString()} / 月
-                          </span>
-                          <span className="badge badge-ok">
-                            计算公式：{activeArtifact.summaryJson.recommendation.calculation}
-                          </span>
-                        </div>
-                      ) : (
-                        <div>
-                          <div style={{ fontSize: 14.5, fontWeight: 700, color: 'var(--warning)' }}>
-                            暂无同时满足全部约束的候选方案
-                          </div>
-                          <p className="muted" style={{ marginTop: 4 }}>
-                            可在左侧调度台调整席位或预算后点击「复用事实重算」（无需重新请求大模型）。
-                          </p>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="matrix-card">
-                      <table className="matrix-table">
-                        <thead>
-                          <tr>
-                            <th>候选方案</th>
-                            <th>计费席位</th>
-                            <th>归一化成本</th>
-                            <th>计费周期</th>
-                            <th>访客权限</th>
-                            <th>判断结论</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activeArtifact.summaryJson.candidates.map((cand) => (
-                            <tr key={cand.source}>
-                              <td style={{ fontWeight: 600 }}>{cand.plan_name}</td>
-                              <td>{cand.effective_seats} 席</td>
-                              <td>
-                                <div style={{ fontWeight: 600 }}>
-                                  {cand.monthly_cny !== null
-                                    ? `¥${cand.monthly_cny.toLocaleString()} / 月`
-                                    : cand.annual_cny !== null
-                                      ? `¥${cand.annual_cny.toLocaleString()} / 年`
-                                      : '未公开'}
-                                </div>
-                                {cand.evidence_refs.length > 0 && (
-                                  <button
-                                    className="evidence-trigger"
-                                    onClick={() =>
-                                      void handleInspectEvidence(
-                                        cand.evidence_refs,
-                                        `确定性公式：${cand.calculation}`,
-                                      )
-                                    }
-                                  >
-                                    <Quote size={10.5} />
-                                    <span>核对原文</span>
-                                  </button>
-                                )}
-                              </td>
-                              <td>
-                                {cand.billing_supported === 'annual_only'
-                                  ? '仅年付'
-                                  : cand.billing_supported === 'unknown'
-                                    ? '未知'
-                                    : '支持月付'}
-                              </td>
-                              <td>
-                                {cand.supports_guests === true ? (
-                                  <span className="badge badge-ok">支持</span>
-                                ) : cand.supports_guests === false ? (
-                                  <span className="badge badge-err">不支持</span>
-                                ) : (
-                                  <span className="badge badge-warn">未写明</span>
-                                )}
-                              </td>
-                              <td>
-                                <span
-                                  className={`badge ${
-                                    cand.verdict === 'eligible'
-                                      ? 'badge-ok'
-                                      : cand.verdict === 'unknown'
-                                        ? 'badge-warn'
-                                        : 'badge-neutral'
-                                  }`}
-                                >
-                                  {cand.reason}
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    {activeArtifact.summaryJson.unresolved.length > 0 && (
-                      <div className="panel-section">
-                        <div className="section-label">待确认问题清单</div>
-                        <ul style={{ paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                          {activeArtifact.summaryJson.unresolved.map((q, idx) => (
-                            <li key={idx}>{q}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                  </>
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </div>
             </div>
           )}
         </main>
 
-        {/* RIGHT COLUMN: WAYPOINT (Human-Readable Timeline & Intervention) */}
-        {showWaypointRight && (
-          <aside className="side-panel side-right">
-            <div className="panel-header">
-              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Activity size={13} />
-                <span>WAYPOINT · 运行观测</span>
-              </span>
-              <button
-                className="icon-btn"
-                style={{ width: 24, height: 24 }}
-                onClick={() => setShowWaypointRight(false)}
-              >
-                <X size={14} />
-              </button>
+        {/* RIGHT SIDEBAR: PURE SINGLE CHAT DIALOG (on-demand) */}
+        {chatOpen && (
+          <aside className="chat-sidebar" aria-label="Intra 对话">
+            <div className="chat-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                <span style={{ fontWeight: 600, fontSize: 13 }}>Intra</span>
+                {taskEntries.length > 0 && (
+                  <button
+                    type="button"
+                    className={`icon-btn ${historyOpen ? 'active' : ''}`}
+                    style={{ width: 'auto', padding: '0 7px', gap: 4, fontSize: 11.5 }}
+                    onClick={() => setHistoryOpen((v) => !v)}
+                    title="历史对话"
+                  >
+                    <History size={12.5} />
+                    <span>{taskEntries.length}</span>
+                  </button>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <button
+                  type="button"
+                  className="chat-suggestion-pill"
+                  style={{
+                    padding: '3px 8px',
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    width: 'auto',
+                  }}
+                  title="MCP 客户端配对与单次交付记录"
+                  onClick={async () => {
+                    const cp = await window.intra.accessControl.getState();
+                    setAccessControl(cp);
+                    setSettingsTab('dev');
+                    setSettingsOpen(true);
+                  }}
+                >
+                  <span>
+                    MCP 管控
+                    {accessControl.waitingRequests.length > 0
+                      ? ` · 待审(${accessControl.waitingRequests.length})`
+                      : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="新对话"
+                  aria-label="开启新对话"
+                  onClick={() => {
+                    setHistoryOpen(false);
+                    setActiveTaskId(null);
+                    setActiveRunId(null);
+                    setActiveArtifact(null);
+                    setRunEvents([]);
+                  }}
+                >
+                  <Plus size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="API 密钥与设置"
+                  aria-label="打开模型与密钥设置"
+                  onClick={() => {
+                    setSettingsTab('model');
+                    setSettingsOpen(true);
+                  }}
+                >
+                  <Settings size={14.5} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="收起对话栏"
+                  aria-label="收起对话栏"
+                  onClick={() => setChatOpen(false)}
+                >
+                  <X size={14.5} />
+                </button>
+              </div>
             </div>
 
-            {/* External SDK Approval Card */}
-            {pendingApproval && (
-              <div
-                className="panel-section"
-                style={{ borderColor: 'var(--warning)', background: 'var(--warning-soft)' }}
-              >
-                <div className="section-label" style={{ color: 'var(--warning)' }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                    <ShieldAlert size={14} />
-                    <span>外部 Agent 请求只读委托</span>
-                  </span>
-                </div>
-                <p style={{ fontSize: 12 }}>
-                  <strong>{pendingApproval.agentLabel || pendingApproval.agentId}</strong>{' '}
-                  请求读取当前已选网页并取回结构化摘要：
-                </p>
-                <p className="muted">“{pendingApproval.goal}”</p>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    className="btn btn-primary"
-                    style={{ flex: 1 }}
-                    onClick={async () => {
-                      const id = pendingApproval.approvalId;
-                      setPendingApproval(null);
-                      await window.intra.externalIpc.respondApproval(id, true);
-                      setTimeout(() => void refreshTasks(), 300);
-                      showToast('已批准外部 Agent 本次只读访问');
-                    }}
+            {historyOpen && taskEntries.length > 0 && (
+              <div className="chat-history-drawer">
+                {taskEntries.map((entry) => (
+                  <div
+                    key={entry.task.id}
+                    className={`chat-history-row ${entry.task.id === activeTaskId ? 'active' : ''}`}
                   >
-                    批准本次只读
-                  </button>
-                  <button
-                    className="btn"
-                    onClick={async () => {
-                      const id = pendingApproval.approvalId;
-                      setPendingApproval(null);
-                      await window.intra.externalIpc.respondApproval(id, false);
-                      showToast('已拒绝外部 Agent 请求');
-                    }}
-                  >
-                    拒绝
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        border: 'none',
+                        background: 'none',
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                        fontSize: 12,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                      onClick={() => {
+                        setHistoryOpen(false);
+                        void refreshTasks(entry.task.id);
+                      }}
+                    >
+                      {entry.task.goal}
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: 22, height: 22 }}
+                      aria-label={`删除 ${entry.task.goal}`}
+                      onClick={async () => {
+                        await window.intra.tasks.delete(entry.task.id);
+                        await refreshTasks(entry.task.id === activeTaskId ? null : activeTaskId);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
 
-            {/* Status & Human Intervention Controls */}
-            <div className="panel-section">
-              <div className="section-label">
-                <span>执行状态与介入</span>
-                <span
-                  className={`badge ${
-                    currentRun?.status === 'succeeded'
-                      ? 'badge-ok'
-                      : currentRun?.status === 'partial' || currentRun?.status === 'paused'
-                        ? 'badge-warn'
-                        : currentRun?.status === 'cancelled' || currentRun?.status === 'failed'
-                          ? 'badge-err'
-                          : 'badge-neutral'
-                  }`}
-                >
-                  {currentRun?.status === 'succeeded'
-                    ? '已完成'
-                    : currentRun?.status === 'running'
-                      ? '并行执行中'
-                      : currentRun?.status === 'paused'
-                        ? '已暂停'
-                        : currentRun?.status === 'cancelled'
-                          ? '已终止'
-                          : currentRun?.status === 'partial'
-                            ? '部分完成'
-                            : '空闲'}
-                </span>
-              </div>
+            <div className="chat-thread">
+              <ApprovalPreviewDrawer
+                state={accessControl}
+                tabs={tabs}
+                activeTabId={activeWebTab?.id ?? null}
+              />
 
-              {currentRun ? (
-                <>
-                  <div className="field-row">
-                    <span className="muted">模型调用额度</span>
-                    <span>
-                      {currentRun.usage.modelCalls} / {currentRun.budget.maxModelCalls}
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      height: 5,
-                      borderRadius: 999,
-                      background: 'var(--surface-subtle)',
-                      overflow: 'hidden',
-                    }}
-                  >
-                    <div
-                      style={{
-                        height: '100%',
-                        width: `${Math.min(
-                          100,
-                          (currentRun.usage.modelCalls / currentRun.budget.maxModelCalls) * 100,
-                        )}%`,
-                        background: 'var(--brand)',
-                      }}
-                    />
-                  </div>
-
-                  <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
-                    {currentRun.status === 'paused' ? (
-                      <button
-                        className="btn btn-primary"
-                        style={{ flex: 1 }}
-                        onClick={async () => {
-                          await window.intra.runs.resume(currentRun.id);
-                          await refreshTasks(currentRun.taskId, currentRun.id);
-                        }}
-                      >
-                        <Play size={12.5} />
-                        <span>继续</span>
-                      </button>
-                    ) : (
-                      <button
-                        className="btn"
-                        style={{ flex: 1 }}
-                        disabled={!isRunning}
-                        onClick={async () => {
-                          await window.intra.runs.pause(currentRun.id);
-                          await refreshTasks(currentRun.taskId, currentRun.id);
-                        }}
-                      >
-                        <Pause size={12.5} />
-                        <span>暂停</span>
-                      </button>
-                    )}
-                    <button
-                      className="btn"
-                      style={{ flex: 1, color: 'var(--danger)' }}
-                      disabled={!isRunning && currentRun.status !== 'paused'}
-                      onClick={async () => {
-                        await window.intra.runs.cancel(currentRun.id);
-                        await refreshTasks(currentRun.taskId, currentRun.id);
-                        showToast('已终止当前运行');
-                      }}
-                    >
-                      <Square size={11.5} />
-                      <span>终止</span>
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <p className="muted">当前没有运行中的任务。</p>
+              {externalApproval && (
+                <PermissionRequest
+                  agent={{
+                    name:
+                      externalApproval.request.agentLabel || externalApproval.request.agentId,
+                    model: '@intra/sdk',
+                  }}
+                  action="只读访问当前网页并取回摘要"
+                  target={`${externalPreviewItems.length} 个网页标签`}
+                  toolIcon={<ShieldAlert size={14} />}
+                  risk="risky"
+                  reason={externalApproval.request.goal}
+                  previewTitle="网页范围"
+                  preview={externalPreviewItems}
+                  scopes={['once']}
+                  decision={externalApproval.decision}
+                  onDecisionChange={async (next) => {
+                    if (next !== null) {
+                      const req = externalApproval.request;
+                      setExternalApproval({ request: req, decision: next });
+                      await window.intra.externalIpc.respondApproval(req.approvalId, next.allow);
+                      setTimeout(() => setExternalApproval(null), 500);
+                      if (next.allow) {
+                        setTimeout(async () => {
+                          const latest = await window.intra.tasks.list();
+                          setTaskEntries(latest);
+                          if (latest[0]) await refreshTasks(latest[0].task.id);
+                        }, 300);
+                      }
+                    } else {
+                      setExternalApproval(null);
+                    }
+                  }}
+                />
               )}
-            </div>
 
-            {/* Clean Human-Readable Step Timeline */}
-            <div className="panel-section" style={{ flex: 1 }}>
-              <div className="section-label">
-                <span>协作轨迹</span>
-                <span className="muted">{timelineSteps.length} 步</span>
-              </div>
-
-              {timelineSteps.length === 0 ? (
-                <p className="muted">派发任务后，这里将实时呈现拆解、页面读取与核验轨迹。</p>
-              ) : (
-                <div className="timeline">
-                  {timelineSteps.map((step) => (
-                    <div key={step.key} className="timeline-item">
-                      <div
-                        className={`timeline-dot ${
-                          step.tone === 'ok'
-                            ? 'ok'
-                            : step.tone === 'warn'
-                              ? 'warn'
-                              : step.tone === 'err'
-                                ? 'err'
-                                : ''
-                        }`}
-                      >
-                        {step.tone === 'running' ? (
-                          <Loader2 size={12} className="spin" />
-                        ) : step.tone === 'ok' ? (
-                          <CheckCircle2 size={12.5} />
-                        ) : (
-                          <AlertTriangle size={12} />
-                        )}
-                      </div>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div className="field-row">
-                          <span style={{ fontWeight: 600, fontSize: 12.5 }}>{step.title}</span>
-                          <span className="muted" style={{ fontSize: 10.5 }}>
-                            {step.time}
-                          </span>
-                        </div>
-                        <div
-                          className="muted"
-                          style={{
-                            fontSize: 11.5,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {step.subtitle}
-                        </div>
-                      </div>
+              {!currentTaskEntry ? (
+                !externalApproval && (
+                  <div className="chat-welcome">
+                    <div style={{ fontSize: 15.5, fontWeight: 600, letterSpacing: '-0.01em' }}>
+                      有什么想让我帮你查证？
                     </div>
-                  ))}
-                </div>
-              )}
-
-              {runEvents.length > 0 && (
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8, marginTop: 'auto' }}>
-                  <button
-                    className="muted"
-                    style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 11 }}
-                    onClick={() => setShowRawEvents((v) => !v)}
-                  >
-                    {showRawEvents ? '▾ 收起底层协议事件' : '▸ 查看底层协议事件 (Dev)'}
-                  </button>
-                  {showRawEvents && (
-                    <div
-                      style={{
-                        marginTop: 6,
-                        maxHeight: 150,
-                        overflowY: 'auto',
-                        fontSize: 11,
-                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                        color: 'var(--text-secondary)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 4,
-                      }}
-                    >
-                      {runEvents.map((ev) => (
-                        <div key={ev.seq}>
-                          #{ev.seq} {ev.type}
-                        </div>
+                    <p className="muted" style={{ lineHeight: 1.55 }}>
+                      直接提问即可。我会读取已关联网页并附上可回跳核对的原文引文。
+                    </p>
+                    <div className="chat-suggestion-list">
+                      {STARTER_PROMPTS.map((prompt) => (
+                        <button
+                          key={prompt}
+                          type="button"
+                          className="chat-suggestion-pill"
+                          onClick={() => void handleChatSend(prompt)}
+                        >
+                          <span>{prompt}</span>
+                          <ArrowUpRight size={13} style={{ flexShrink: 0, opacity: 0.5 }} />
+                        </button>
                       ))}
                     </div>
-                  )}
-                </div>
+                  </div>
+                )
+              ) : (
+                <>
+                  <div className="chat-user-row">
+                    <div className="chat-user-bubble">
+                      {currentRun
+                        ? describeRunPrompt(
+                            currentTaskEntry.task.goal,
+                            currentRun,
+                            currentRunIndex,
+                            runPromptLabels[currentRun.id],
+                          )
+                        : currentTaskEntry.task.goal}
+                    </div>
+                  </div>
+
+                  <div className="chat-assistant-turn" data-ui-message>
+                    {isRunning && toolCalls.length === 0 && (
+                      <ThinkingLoader
+                        size="sm"
+                        phases={['正在读取网页快照', '提炼事实与原文引文', '交叉核验结论']}
+                      />
+                    )}
+
+                    {toolCalls.length > 0 && (
+                      <ToolCallGroup
+                        label={
+                          currentRun?.usage.modelCalls === 0
+                            ? '已复用本地事实完成重算（0 模型调用）'
+                            : `已执行 ${toolCalls.length} 步网页读取与核验`
+                        }
+                        runningLabel="正在读取网页并提取引文…"
+                      >
+                        {toolCalls.map((call) => (
+                          <ToolCallCard
+                            key={call.id}
+                            name={call.name}
+                            summary={call.summary}
+                            status={call.status}
+                            startedAt={call.startedAt}
+                            duration={call.duration}
+                            args={call.args}
+                            result={call.result}
+                            error={call.error}
+                          />
+                        ))}
+                      </ToolCallGroup>
+                    )}
+
+                    {citedDeliverable && (
+                      <CitedAnswer
+                        segments={citedDeliverable.segments}
+                        sources={citedDeliverable.sources}
+                        pagesRead={citedDeliverable.pagesRead}
+                        onOpenSource={(src) => void jumpToSourceQuote(src.id, src.quote)}
+                      />
+                    )}
+
+                    {activeArtifact && (
+                      <>
+                        <div className="chat-followup-row">
+                          <button
+                            type="button"
+                            className="chat-followup-chip"
+                            onClick={() => {
+                              if (surface?.kind === 'task') {
+                                const firstWeb = realWebTabs[0] ?? tabs[0];
+                                if (firstWeb) void switchToWebTab(firstWeb.id);
+                              } else {
+                                void switchToTaskTab(currentTaskEntry.task.id);
+                              }
+                            }}
+                          >
+                            <FileText size={11.5} />
+                            <span>
+                              {surface?.kind === 'task'
+                                ? '切回浏览原网页'
+                                : '在左侧展开完整对比表'}
+                            </span>
+                          </button>
+
+                          {currentTaskEntry.task.template === 'compare_plans.v1' &&
+                            currentRun &&
+                            currentRun.constraints.seats === 12 && (
+                              <button
+                                type="button"
+                                className="chat-followup-chip"
+                                onClick={() => void handleChatSend('改成 13 人试试')}
+                              >
+                                <span>改成 13 人试试</span>
+                              </button>
+                            )}
+
+                          {currentTaskEntry.task.template === 'compare_plans.v1' &&
+                            currentRun &&
+                            currentRun.constraints.monthly_budget_cny <= 1200 && (
+                              <button
+                                type="button"
+                                className="chat-followup-chip"
+                                onClick={() => void handleChatSend('预算放宽到 1500 元')}
+                              >
+                                <span>预算放宽到 1500 元</span>
+                              </button>
+                            )}
+                        </div>
+
+                        <MessageActions
+                          text={activeArtifact.markdown}
+                          actions={['copy', 'regenerate']}
+                          versions={currentTaskEntry.runs.length}
+                          version={currentRunIndex}
+                          onVersionChange={(idx) => {
+                            const target = currentTaskEntry.runs[idx];
+                            if (target) void refreshTasks(currentTaskEntry.task.id, target.id);
+                          }}
+                          regenerating={isRunning}
+                          onRegenerate={() => {
+                            if (!currentRun) return;
+                            void window.intra.tasks
+                              .rerun({
+                                taskId: currentTaskEntry.task.id,
+                                changes: currentRun.constraints,
+                                reuseFacts: false,
+                              })
+                              .then(({ runId }) => refreshTasks(currentTaskEntry.task.id, runId));
+                          }}
+                        />
+                      </>
+                    )}
+                  </div>
+                </>
               )}
+              <div ref={threadEndRef} />
+            </div>
+
+            <div className="chat-composer-wrap">
+              <ChatComposer
+                key={selectedPresetId}
+                placeholder="输入问题，按 Enter 发送…"
+                models={orderedChatModels}
+                onModelChange={(m) => void handleQuickModelSelect(m.id)}
+                onSend={(msg) => void handleChatSend(msg)}
+                folders={[]}
+                apps={[]}
+                tray={true}
+                foot={
+                  <div className="composer-foot-strip">
+                    {realWebTabs.length === 0 ? (
+                      <>
+                        <span>尚未打开网页</span>
+                        <button
+                          type="button"
+                          className="foot-link-btn"
+                          onClick={async () => {
+                            await window.intra.tabs.openBenchmarkSample();
+                            toast.success('已打开 3 张示例定价页');
+                          }}
+                        >
+                          + 加载 3 张示例页
+                        </button>
+                      </>
+                    ) : (
+                      <div className="composer-foot-tabs">
+                        <span style={{ flexShrink: 0 }}>网页：</span>
+                        {realWebTabs.map((t) => (
+                          <button
+                            key={t.id}
+                            type="button"
+                            className={`context-chip ${t.selectedForTask ? 'selected' : ''}`}
+                            onClick={() => void window.intra.tabs.toggleSelected(t.id)}
+                            title={t.url}
+                          >
+                            {t.selectedForTask ? <Check size={10} /> : <Plus size={10} />}
+                            <span
+                              style={{
+                                maxWidth: 96,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {t.title}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                }
+              />
             </div>
           </aside>
         )}
       </div>
 
-      {/* ⌘K Task Composer Modal */}
-      {cmdkOpen && (
-        <div className="modal-backdrop" onClick={() => setCmdkOpen(false)}>
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
-            <div style={{ padding: '16px 18px', borderBottom: '1px solid var(--border)' }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  marginBottom: 10,
-                }}
-              >
-                <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
-                  <Sparkles size={15} style={{ color: 'var(--brand-strong)' }} />
-                  <span>把打开的网页交给 Intra 协作完成</span>
-                </span>
-                <select
-                  className="input-box"
-                  style={{ height: 26, fontSize: 11.5 }}
-                  value={cmdkTemplate}
-                  onChange={(e) =>
-                    setCmdkTemplate(e.target.value as 'auto' | TaskTemplate)
-                  }
-                >
-                  <option value="auto">自动识别任务模式</option>
-                  <option value="web_research.v1">通用跨网页调研对比</option>
-                  <option value="compare_plans.v1">方案与预算规则测算</option>
-                </select>
-              </div>
-              <input
-                autoFocus
-                className="input-box"
-                style={{ width: '100%', height: 38, fontSize: 13.5 }}
-                value={cmdkGoal}
-                onChange={(e) => setCmdkGoal(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleDispatchTask();
-                  }
-                }}
-                placeholder="例如：对比这几个项目的定位、核心架构与适用场景…"
-              />
-            </div>
-
-            <div
-              style={{
-                padding: '14px 18px',
-                background: 'var(--surface-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 12,
-              }}
-            >
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-                  选择允许本次任务只读访问的网页：
-                </div>
-                {realWebTabs.length === 0 ? (
-                  <p className="muted">当前还没有打开的网页，请先打开 1–5 个网页标签。</p>
-                ) : (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {realWebTabs.map((t) => (
-                      <button
-                        key={t.id}
-                        type="button"
-                        className={`context-chip ${t.selectedForTask ? 'selected' : ''}`}
-                        onClick={() => void window.intra.tabs.toggleSelected(t.id)}
-                      >
-                        {t.selectedForTask ? <Check size={11.5} /> : <Plus size={11.5} />}
-                        <span style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {t.title}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="field-row" style={{ paddingTop: 4 }}>
-                <span className="muted" style={{ fontSize: 11.5 }}>
-                  仅读取已选页面可见正文，自动剥离输入框与敏感参数
-                </span>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button className="btn" onClick={() => setCmdkOpen(false)}>
-                    取消
-                  </button>
-                  <button
-                    className="btn btn-primary"
-                    disabled={realWebTabs.length === 0}
-                    onClick={() => void handleDispatchTask()}
-                  >
-                    开始执行
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Settings & Developer Tools Modal */}
+      {/* Lightweight API Key & SDK Settings Dialog */}
       {settingsOpen && (
-        <div className="modal-backdrop" onClick={() => setSettingsOpen(false)}>
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setSettingsOpen(false);
+          }}
+        >
+          <div className="modal-box" role="dialog" aria-modal="true" aria-label="模型与密钥设置">
             <div
               style={{
-                padding: '13px 18px',
+                padding: '12px 16px',
                 borderBottom: '1px solid var(--border)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
               }}
             >
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  className={`context-chip ${settingsTab === 'model' ? 'selected' : ''}`}
-                  onClick={() => setSettingsTab('model')}
-                >
-                  模型与隐私 (BYOK)
-                </button>
-                <button
-                  className={`context-chip ${settingsTab === 'dev' ? 'selected' : ''}`}
-                  onClick={() => setSettingsTab('dev')}
-                >
-                  开发者与评测
-                </button>
-              </div>
+              <SegmentedControl
+                aria-label="设置分区"
+                kind="tabs"
+                size="sm"
+                variant="tray"
+                value={settingsTab}
+                onChange={(v) => setSettingsTab(v as 'model' | 'dev')}
+                options={[
+                  { value: 'model', label: '大模型与 API Key' },
+                  { value: 'dev', label: 'MCP 接入与安全审计' },
+                ]}
+              />
               <button
+                type="button"
                 className="icon-btn"
-                style={{ width: 26, height: 26 }}
                 onClick={() => setSettingsOpen(false)}
+                aria-label="关闭设置"
               >
                 <X size={14} />
               </button>
@@ -2022,103 +2054,294 @@ export function App() {
 
             {settingsTab === 'model' ? (
               <form
-                style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 13 }}
+                style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 13 }}
                 onSubmit={(e) => void handleSaveSettings(e)}
               >
-                <div className="field-row">
-                  <span>推理引擎模式</span>
-                  <select
-                    className="input-box"
-                    style={{ width: 270 }}
-                    value={settingsMode}
-                    onChange={(e) => setSettingsMode(e.target.value as 'fixture' | 'byok')}
-                  >
-                    <option value="fixture">本地离线提取引擎（无需 API Key）</option>
-                    <option value="byok">自定义大模型 API (OpenAI / Gemini / Ollama)</option>
-                  </select>
-                </div>
+                <SegmentedControl
+                  aria-label="推理引擎模式"
+                  size="sm"
+                  variant="tray"
+                  fullWidth
+                  value={settingsMode}
+                  onChange={(v) => {
+                    const nextMode = v as 'fixture' | 'byok';
+                    setSettingsMode(nextMode);
+                    if (nextMode === 'fixture') setSelectedPresetId('fixture');
+                  }}
+                  options={[
+                    { value: 'fixture', label: '离线演示引擎（免密钥）' },
+                    { value: 'byok', label: '接入大模型 API (BYOK)' },
+                  ]}
+                />
 
                 {settingsMode === 'byok' && (
                   <>
-                    <div className="field-row">
-                      <span>API Base URL</span>
-                      <input
-                        className="input-box"
-                        style={{ width: 320 }}
-                        value={settingsBaseUrl}
-                        onChange={(e) => setSettingsBaseUrl(e.target.value)}
-                        placeholder="https://api.openai.com/v1"
-                      />
-                    </div>
-                    <div className="field-row">
-                      <span>模型 ID</span>
-                      <input
-                        className="input-box"
-                        style={{ width: 320 }}
-                        value={settingsModelId}
-                        onChange={(e) => setSettingsModelId(e.target.value)}
-                        placeholder="gpt-4o-mini / gemini-2.5-flash / deepseek-chat"
-                      />
-                    </div>
-                    <div className="field-row">
-                      <span>API Key（macOS 钥匙串加密）</span>
-                      <input
-                        type="password"
-                        className="input-box"
-                        style={{ width: 320 }}
-                        value={settingsApiKey}
-                        onChange={(e) => setSettingsApiKey(e.target.value)}
-                        placeholder={settings?.hasApiKey ? '已安全保存（留空保持不变）' : 'sk-...'}
-                      />
-                    </div>
+                    <Select
+                      label="服务商预设"
+                      value={selectedPresetId === 'fixture' ? 'openai' : selectedPresetId}
+                      options={MODEL_PRESETS.filter((p) => p.mode === 'byok').map((p) => ({
+                        value: p.id,
+                        label: p.name,
+                        description: p.baseUrl,
+                      }))}
+                      onChange={(id) => {
+                        setSelectedPresetId(id);
+                        const found = MODEL_PRESETS.find((p) => p.id === id);
+                        if (found) {
+                          setSettingsBaseUrl(found.baseUrl);
+                          if (found.modelId) setSettingsModelId(found.modelId);
+                        }
+                      }}
+                    />
+                    <TextField
+                      label="API Base URL"
+                      value={settingsBaseUrl}
+                      onChange={(e) => setSettingsBaseUrl(e.target.value)}
+                      placeholder="https://api.openai.com/v1"
+                    />
+                    <TextField
+                      label="Model ID"
+                      value={settingsModelId}
+                      onChange={(e) => setSettingsModelId(e.target.value)}
+                      placeholder="gpt-4o-mini / gemini-2.5-flash / deepseek-chat"
+                    />
+                    <TextField
+                      label="API Key（通过 macOS 系统钥匙串加密保存）"
+                      type="password"
+                      value={settingsApiKey}
+                      onChange={(e) => setSettingsApiKey(e.target.value)}
+                      placeholder={
+                        settings?.hasApiKey
+                          ? '已保存密钥（留空保持不变）'
+                          : '粘贴 API Key（本地 Ollama 可留空）…'
+                      }
+                    />
                   </>
                 )}
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
-                  <button type="button" className="btn" onClick={() => setSettingsOpen(false)}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+                  <Button type="button" variant="secondary" onClick={() => setSettingsOpen(false)}>
                     取消
-                  </button>
-                  <button type="submit" className="btn btn-primary">
-                    保存设置
-                  </button>
+                  </Button>
+                  <Button type="submit" variant="primary">
+                    保存
+                  </Button>
                 </div>
               </form>
             ) : (
-              <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div className="panel-section" style={{ background: 'var(--surface-subtle)' }}>
-                  <div style={{ fontWeight: 600 }}>本机外部 Agent 接入 Socket (`@intra/sdk`)</div>
-                  <code className="muted" style={{ wordBreak: 'break-all' }}>
-                    {settings?.ipcSocketPath}
-                  </code>
-                  <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                    <button
-                      className="btn"
-                      onClick={async () => {
-                        setSettingsOpen(false);
-                        await window.intra.externalIpc.triggerDemoCall();
-                      }}
-                    >
-                      模拟外部 SDK 委托请求
-                    </button>
-                    <button
-                      className="btn"
-                      onClick={async () => {
-                        setSettingsOpen(false);
-                        await window.intra.tabs.openBenchmarkSample();
-                        showToast('已打开三张离线基准选型样例页');
-                      }}
-                    >
-                      加载三页基准选型样例
-                    </button>
+              <div
+                style={{
+                  padding: 16,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 12,
+                  maxHeight: '72vh',
+                  overflowY: 'auto',
+                }}
+              >
+                <div style={{ fontSize: 12.5, lineHeight: 1.5, color: 'var(--text-secondary)' }}>
+                  客户端首次连接需在 Intra 弹窗点击「确认配对」，仅支持白名单字段提取预览与「仅允许本次」单次快照交付（零正文落盘）。
+                </div>
+                <TextField
+                  label="交互式配对 Claude Code（终端运行后在 Intra 点确认）"
+                  value={settings?.pairClaudeCmd ?? accessControl.pairClaudeCmd}
+                  readOnly
+                  copyable
+                />
+                <TextField
+                  label="交互式配对 Cursor（终端运行后在 Intra 点确认）"
+                  value={settings?.pairCursorCmd ?? accessControl.pairCursorCmd}
+                  readOnly
+                  copyable
+                />
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={async () => {
+                      await window.intra.tabs.openErrorConsoleSample();
+                      setSettingsOpen(false);
+                      toast.success('已打开模拟内部监控台（记录 E-1842 / E-1843）');
+                    }}
+                  >
+                    1. 打开模拟内部报错后台
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={async () => {
+                      setSettingsOpen(false);
+                      await window.intra.accessControl.triggerSimulatedRead();
+                      setChatOpen(true);
+                    }}
+                  >
+                    2. 模拟 Claude Code 请求读取单条报错
+                  </Button>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>
+                    已配对客户端 ({accessControl.pairedClients.length})
+                  </span>
+                  {accessControl.pairedClients.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      暂无已配对客户端。
+                    </div>
+                  ) : (
+                    accessControl.pairedClients.map((c) => (
+                      <div
+                        key={c.clientId}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          padding: '6px 10px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border)',
+                          fontSize: 12,
+                        }}
+                      >
+                        <span>
+                          <strong>{c.label}</strong> ({c.tokenPreview})
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={async () => {
+                            await window.intra.accessControl.revokeClient(c.clientId);
+                            toast.success(`已吊销客户端 ${c.label} 凭据并清空待交付请求`);
+                          }}
+                        >
+                          吊销凭据
+                        </Button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>
+                      本地交付审计元数据（零原始正文 · {accessControl.deliveryAudits.length}）
+                    </span>
+                    {accessControl.deliveryAudits.length > 0 && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={async () => {
+                          await window.intra.accessControl.clearLocalRecords();
+                          toast.success('已清空本地交付记录与证据引用');
+                        }}
+                      >
+                        清空记录
+                      </Button>
+                    )}
+                  </div>
+                  <div
+                    style={{
+                      maxHeight: 140,
+                      overflowY: 'auto',
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      padding: '6px 10px',
+                      fontSize: 11.5,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
+                    }}
+                  >
+                    {accessControl.deliveryAudits.length === 0 ? (
+                      <span className="muted">暂无交付记录</span>
+                    ) : (
+                      accessControl.deliveryAudits.slice(0, 12).map((a) => (
+                        <div
+                          key={a.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <span>
+                            [{a.decision}] <strong>{a.clientLabel}</strong> ·{' '}
+                            {a.fieldCategories.length > 0
+                              ? a.fieldCategories.join('/')
+                              : a.sourceAnchorRef}
+                          </span>
+                          {a.decision === 'delivered_once' && a.sourceAnchorRef.startsWith('E') && (
+                            <button
+                              type="button"
+                              style={{
+                                border: 'none',
+                                background: 'none',
+                                color: '#0284c7',
+                                fontSize: 11,
+                                cursor: 'pointer',
+                                flexShrink: 0,
+                              }}
+                              onClick={async () => {
+                                const loc = await window.intra.accessControl.locateEvidence(
+                                  a.sourceAnchorRef,
+                                );
+                                setSettingsOpen(false);
+                                toast(loc.message);
+                              }}
+                            >
+                              回查 {a.sourceAnchorRef}
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )}
                   </div>
                 </div>
+
+                {accessControl.funnelMetrics && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1px solid var(--border)',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <span>
+                      纯数字内测计数：已交付{' '}
+                      <strong>{accessControl.funnelMetrics.counters.deliveredOnceCount}</strong> 次 ·
+                      拒绝/取消{' '}
+                      <strong>
+                        {accessControl.funnelMetrics.counters.rejectedCount +
+                          accessControl.funnelMetrics.counters.cancelledCount}
+                      </strong>{' '}
+                      次 · 变更阻断{' '}
+                      <strong>{accessControl.funnelMetrics.counters.staleBlockedCount}</strong> 次
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={async () => {
+                        const res = await window.intra.accessControl.exportDiagnostics();
+                        if (res.saved) {
+                          toast.success('已导出纯数字脱敏统计指标');
+                        }
+                      }}
+                    >
+                      导出计数 JSON
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {toastMsg && <div className="toast">{toastMsg}</div>}
+      <Toaster position="bottom-right" />
     </div>
   );
 }

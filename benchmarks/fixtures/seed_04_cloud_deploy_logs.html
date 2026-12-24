@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Cloud Deployments · dpl_89x2k1 Failed</title>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Deployment dpl_89x2k1 · Status: Failed</h1>
+      <p>Branch: main · Commit: 9f3c1a2 ("feat: add billing worker")</p>
+      <div class="danger-actions">
+        <button type="button">Redeploy</button>
+        <button type="button">Rollback Production</button>
+        <button type="button">Delete Project</button>
+      </div>
+    </header>
+
+    <section class="build-logs">
+      <h2>Build Logs</h2>
+      <div class="virtual-log-container">
+        <div>[11:38:01] Running pnpm build...</div>
+        <div>[11:38:14] ERROR TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'TenantId'.</div>
+        <div>[11:38:15] ELIFECYCLE Command failed with exit code 1.</div>
+      </div>
+    </section>
+
+    <section class="env-vars">
+      <h2>Environment Variables</h2>
+      <div>
+        <span>DATABASE_PUBLIC_POOL_MAX = 20</span>
+        <input type="password" value="postgres://admin:SuperSecretDbPass99@db.internal:5432/prod" />
+        <span class="masked-secret" data-secret="true">STRIPE_WEBHOOK_SECRET=whsec_998877665544332211secret</span>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

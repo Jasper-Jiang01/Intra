@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="100%" role="img" aria-label="Intra Two-Phase Single-Use Sanitized Snapshot Flow">
+  <defs>
+    <style>
+      .bg { fill: #0b1120; }
+      .panel { fill: #111827; stroke: #1f2937; stroke-width: 1.5; rx: 12; }
+      .panel-accent { fill: #0f172a; stroke: #0284c7; stroke-width: 2; rx: 12; }
+      .title { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #f8fafc; }
+      .sub { font: 500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #94a3b8; }
+      .mono { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #cbd5e1; }
+      .mono-dim { font: 500 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+      .danger-box { fill: rgba(239, 68, 68, 0.14); stroke: rgba(239, 68, 68, 0.45); stroke-width: 1; rx: 6; }
+      .danger-text { font: 600 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #fca5a5; }
+      .safe-box { fill: rgba(14, 165, 233, 0.11); stroke: rgba(14, 165, 233, 0.35); stroke-width: 1; rx: 6; }
+      .ok-pill { fill: #0284c7; rx: 6; }
+      .ok-text { font: 700 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #ffffff; }
+      .burn-pill { fill: rgba(16, 185, 129, 0.15); stroke: rgba(16, 185, 129, 0.45); stroke-width: 1; rx: 999; }
+      .burn-text { font: 600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #6ee7b7; }
+      .flow-line { stroke: #38bdf8; stroke-width: 2; stroke-dasharray: 5 5; fill: none; animation: dash 1.6s linear infinite; }
+      @keyframes dash { to { stroke-dashoffset: -20; } }
+    </style>
+  </defs>
+
+  <rect width="960" height="360" rx="16" class="bg" />
+
+  <!-- Panel 1: Internal Authenticated Error Page -->
+  <rect x="22" y="24" width="280" height="312" class="panel" />
+  <circle cx="40" cy="42" r="4.5" fill="#ef4444" />
+  <circle cx="54" cy="42" r="4.5" fill="#f59e0b" />
+  <circle cx="68" cy="42" r="4.5" fill="#10b981" />
+  <text x="84" y="46" class="title">1. Internal APM (Logged In)</text>
+  <text x="38" y="68" class="sub">ISSUE-48291 · billing-api@2.14.3</text>
+
+  <rect x="36" y="80" width="252" height="78" rx="6" fill="#1e293b" />
+  <text x="46" y="99" class="mono" fill="#38bdf8">TypeError: reading 'grantId'</text>
+  <text x="46" y="117" class="mono">gateway.ts:84 in verify()</text>
+  <text x="46" y="135" class="mono-dim">POST /api/v3/checkout (500)</text>
+
+  <rect x="36" y="170" width="252" height="148" class="danger-box" />
+  <text x="46" y="190" class="danger-text">BLOCKED &amp; SCRUBBED LOCALLY:</text>
+  <text x="46" y="210" class="mono" fill="#fecaca">Authorization: Bearer eyJhbG...</text>
+  <text x="46" y="228" class="mono" fill="#fecaca">Cookie: session_id=9981xyz...</text>
+  <text x="46" y="246" class="mono" fill="#fecaca">X-API-Key: sk_live_secret...</text>
+  <text x="46" y="264" class="mono" fill="#fecaca">Buyer: vip_user@company.com</text>
+  <text x="46" y="282" class="mono" fill="#fecaca">Hidden Prompt Injection Trap</text>
+  <text x="46" y="302" class="mono-dim">Other Open Tabs: Hidden (T14)</text>
+
+  <!-- Animated connector 1 -->
+  <path d="M 304 180 L 336 180" class="flow-line" />
+
+  <!-- Panel 2: Intra Full-Content Approval Preview -->
+  <rect x="338" y="24" width="292" height="312" class="panel-accent" />
+  <text x="356" y="47" class="title">2. Intra Approval Gate (macOS)</text>
+  <text x="356" y="65" class="sub">Claude Code · Paired · Read Once Only</text>
+
+  <rect x="354" y="78" width="260" height="162" class="safe-box" />
+  <text x="364" y="97" class="sub" fill="#e2e8f0">Exact Payload Sent to Claude Code:</text>
+  <text x="364" y="117" class="mono">Error     TypeError ('grantId')</text>
+  <text x="364" y="135" class="mono">Release   billing-api@2.14.3</text>
+  <text x="364" y="153" class="mono">Endpoint  POST /v3/checkout (500)</text>
+  <text x="364" y="171" class="mono">Stack     gateway.ts:84 (In-App)</text>
+  <text x="364" y="189" class="mono">Trace     tr_99210a (5 crumbs)</text>
+  <text x="364" y="209" class="mono" fill="#38bdf8">Evidence  E1 (Verifiable Anchor)</text>
+  <text x="364" y="228" class="mono-dim">Excluded: Auth, Cookie, Email, Drafts</text>
+
+  <text x="356" y="262" class="mono-dim">SPA record switch auto-invalidates (T15)</text>
+
+  <rect x="354" y="282" width="82" height="32" rx="6" fill="#1e293b" />
+  <text x="378" y="302" class="sub" fill="#cbd5e1">Reject</text>
+
+  <rect x="492" y="282" width="122" height="32" class="ok-pill" />
+  <text x="513" y="302" class="ok-text">✓ Allow Once</text>
+
+  <!-- Animated connector 2 -->
+  <path d="M 632 180 L 664 180" class="flow-line" />
+
+  <!-- Panel 3: Coding Agent Terminal -->
+  <rect x="666" y="24" width="272" height="312" class="panel" />
+  <text x="684" y="47" class="title">3. Claude Code / Cursor (MCP)</text>
+  <text x="684" y="65" class="sub">5 Read-Only Single-Use Tools</text>
+
+  <rect x="680" y="80" width="244" height="174" rx="6" fill="#030712" stroke="#1e293b" />
+  <text x="690" y="100" class="mono" fill="#6ee7b7">$ intra_get_result(req_01)</text>
+  <text x="690" y="122" class="mono">Fact [E1]: Null deref at</text>
+  <text x="690" y="139" class="mono">gateway.ts:84 after SSO</text>
+  <text x="690" y="156" class="mono">nav bumped documentVersion.</text>
+  <text x="690" y="180" class="mono" fill="#93c5fd">Fix: Guard undefined grant</text>
+  <text x="690" y="197" class="mono" fill="#93c5fd">before reading grant.grantId</text>
+  <text x="690" y="224" class="mono-dim">&gt; 2nd read: PERMISSION_DENIED</text>
+  <text x="690" y="241" class="mono-dim">&gt; locate(E1): Highlighted line 84</text>
+
+  <rect x="680" y="276" width="244" height="36" class="burn-pill" />
+  <text x="697" y="298" class="burn-text">Memory Burned · 0 Raw Text on Disk</text>
+</svg>

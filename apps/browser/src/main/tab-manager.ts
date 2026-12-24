@@ -2,12 +2,19 @@ import { createHash } from 'node:crypto';
 import { BrowserWindow, session, WebContentsView } from 'electron';
 import {
   buildDomCaptureScript,
+  buildDomErrorExtractScript,
   buildDomHighlightQuoteScript,
+  DEFAULT_ERROR_EXTRACTOR_PROFILE,
+  finalizeErrorRecordExtraction,
   locateQuoteInText,
   sanitizeUrl,
   type BrowserEngine,
   type CapturedPage,
+  type ControlledTabSummary,
+  type ErrorExtractorProfile,
+  type ErrorRecordExtractionResult,
   type QuoteMatch,
+  type RawDomErrorCandidate,
 } from '@intra/browser-engine';
 import type { BrowserTabInfo, ViewportBounds } from '../shared/ipc-types.ts';
 
@@ -21,6 +28,7 @@ interface ManagedTab {
   faviconUrl?: string;
   docSeq: number;
   selectedForTask: boolean;
+  leasedByAgents: Set<string>;
 }
 
 const BROWSING_PARTITION = 'persist:intra-browsing';
@@ -77,6 +85,7 @@ export class ElectronTabManager implements BrowserEngine {
       url: isStartNewTab ? NEWTAB_URL : initialUrl,
       docSeq: 1,
       selectedForTask: options?.selected ?? false,
+      leasedByAgents: new Set<string>(),
     };
     this.tabs.set(id, managed);
 
@@ -129,7 +138,7 @@ export class ElectronTabManager implements BrowserEngine {
       this.onChange();
     });
 
-    // Increment documentVersion on every navigation so old page read Grants auto-expire (T06)
+    // Increment documentVersion on every navigation AND SPA in-page pushState/hash switch (T06 & T15)
     wc.on('did-navigate', (_e, navUrl) => {
       if (navUrl === 'about:blank') return;
       if (managed.url && managed.url !== navUrl) {
@@ -138,6 +147,15 @@ export class ElectronTabManager implements BrowserEngine {
       managed.url = navUrl;
       this.syncLayout();
       this.onChange();
+    });
+
+    wc.on('did-navigate-in-page', (_e, navUrl) => {
+      if (navUrl === 'about:blank') return;
+      if (managed.url && managed.url !== navUrl) {
+        managed.docSeq += 1;
+        managed.url = navUrl;
+        this.onChange();
+      }
     });
 
     if (!isStartNewTab) {
@@ -256,20 +274,25 @@ export class ElectronTabManager implements BrowserEngine {
     return t ? this.toTabInfo(t) : undefined;
   }
 
+  /**
+   * Keeps active tab visible in the main viewport while keeping background Agent-leased tabs
+   * attached off-screen with background throttling disabled so concurrent SPA DOM captures never stall.
+   */
   private syncLayout(): void {
     if (this.win.isDestroyed()) return;
     const children = this.win.contentView.children;
 
     for (const [id, managed] of this.tabs.entries()) {
       const isNewTab = managed.url === NEWTAB_URL;
-      const shouldShow =
+      const isForeground =
         !isNewTab &&
         this.bounds.visible &&
         this.activeTabId === id &&
         this.bounds.width > 10 &&
         this.bounds.height > 10;
+      const isLeasedOffscreen = !isNewTab && !isForeground && managed.leasedByAgents.size > 0;
 
-      if (shouldShow) {
+      if (isForeground) {
         if (!children.includes(managed.view)) {
           this.win.contentView.addChildView(managed.view);
         }
@@ -278,6 +301,17 @@ export class ElectronTabManager implements BrowserEngine {
           y: Math.round(this.bounds.y),
           width: Math.round(this.bounds.width),
           height: Math.round(this.bounds.height),
+        });
+        managed.view.setVisible(true);
+      } else if (isLeasedOffscreen) {
+        if (!children.includes(managed.view)) {
+          this.win.contentView.addChildView(managed.view);
+        }
+        managed.view.setBounds({
+          x: -20000,
+          y: 0,
+          width: Math.max(1024, Math.round(this.bounds.width)),
+          height: Math.max(720, Math.round(this.bounds.height)),
         });
         managed.view.setVisible(true);
       } else {
@@ -325,10 +359,59 @@ export class ElectronTabManager implements BrowserEngine {
       canGoBack: !isNewTab && !wc.isDestroyed() && wc.navigationHistory.canGoBack(),
       canGoForward: !isNewTab && !wc.isDestroyed() && wc.navigationHistory.canGoForward(),
       selectedForTask: isNewTab ? false : managed.selectedForTask,
+      leasedByAgents: [...managed.leasedByAgents],
     };
   }
 
-  // ===== BrowserEngine implementation =====
+  // ===== BrowserEngine & Controlled Container implementation =====
+
+  listControlledTabs(): ControlledTabSummary[] {
+    return this.listTabs()
+      .filter((t) => !t.isNewTab)
+      .map((t) => ({
+        tabId: t.id,
+        title: t.title,
+        sanitizedUrl: t.sanitizedUrl,
+        documentVersion: t.documentVersion,
+        isActive: this.activeTabId === t.id,
+        isLeasedByAgent: (t.leasedByAgents?.length ?? 0) > 0,
+      }));
+  }
+
+  openControlledTab(url: string, options?: { activate?: boolean }): ControlledTabSummary {
+    if (!url.startsWith('https://') && !url.startsWith('http://')) {
+      throw new Error('Only http:// and https:// URLs are permitted.');
+    }
+    const created = this.createTab(url, { activate: options?.activate !== false });
+    return {
+      tabId: created.id,
+      title: created.title,
+      sanitizedUrl: created.sanitizedUrl,
+      documentVersion: created.documentVersion,
+      isActive: this.activeTabId === created.id,
+      isLeasedByAgent: false,
+    };
+  }
+
+  acquireTabLease(sourceId: string, agentId: string): void {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed()) return;
+    managed.leasedByAgents.add(agentId);
+    managed.view.webContents.setBackgroundThrottling(false);
+    this.syncLayout();
+    this.onChange();
+  }
+
+  releaseTabLease(sourceId: string, agentId: string): void {
+    const managed = this.tabs.get(sourceId);
+    if (!managed) return;
+    managed.leasedByAgents.delete(agentId);
+    if (managed.leasedByAgents.size === 0 && !managed.view.webContents.isDestroyed()) {
+      managed.view.webContents.setBackgroundThrottling(true);
+    }
+    this.syncLayout();
+    this.onChange();
+  }
 
   async captureVisibleText(sourceId: string, signal?: AbortSignal): Promise<CapturedPage> {
     const managed = this.tabs.get(sourceId);
@@ -353,6 +436,7 @@ export class ElectronTabManager implements BrowserEngine {
     const extracted = (await wc.executeJavaScript(buildDomCaptureScript(), true)) as {
       title: string;
       visibleText: string;
+      authWallDetected?: boolean;
     };
 
     const info = this.toTabInfo(managed);
@@ -369,6 +453,7 @@ export class ElectronTabManager implements BrowserEngine {
       visibleText: extracted.visibleText,
       contentHash,
       capturedAt: new Date().toISOString(),
+      authWallDetected: Boolean(extracted.authWallDetected),
     };
   }
 
@@ -394,5 +479,42 @@ export class ElectronTabManager implements BrowserEngine {
       }
     }
     return true;
+  }
+
+  async extractErrorRecord(
+    sourceId: string,
+    profile: ErrorExtractorProfile = DEFAULT_ERROR_EXTRACTOR_PROFILE,
+  ): Promise<ErrorRecordExtractionResult> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return {
+        ok: false,
+        errorCode: 'TAB_UNAVAILABLE',
+        message: '请先在 Intra 中选择或打开一个内部报错详情标签页。',
+      };
+    }
+
+    const wc = managed.view.webContents;
+    if (wc.isLoading()) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3500);
+        wc.once('did-stop-loading', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
+    const raw = (await wc.executeJavaScript(
+      buildDomErrorExtractScript(profile),
+      true,
+    )) as RawDomErrorCandidate;
+    const info = this.toTabInfo(managed);
+    return finalizeErrorRecordExtraction({
+      raw,
+      url: info.url,
+      documentVersion: info.documentVersion,
+      profile,
+    });
   }
 }
