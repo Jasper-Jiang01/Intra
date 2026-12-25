@@ -25,7 +25,7 @@ for (const rel of [
   assert(existsSync(path.join(rootDir, rel)), `Missing required release file: ${rel}`);
 }
 
-// 2. Verify zero plaintext key/token fallback in Electron main & MCP server
+// 2. Verify zero plaintext key/token fallback & isolated world hardening in Electron main
 const mainSrc = readFileSync(path.join(rootDir, 'apps/browser/src/main/index.ts'), 'utf8');
 assert(
   !mainSrc.includes('plainApiKeyFallback'),
@@ -34,6 +34,27 @@ assert(
 assert(
   !mainSrc.includes('mcp-pairing.json'),
   'Legacy unencrypted mcp-pairing.json detected in apps/browser/src/main/index.ts',
+);
+assert(
+  mainSrc.includes('wipeUnapprovedCandidates()'),
+  'Window hide must call wipeUnapprovedCandidates() in apps/browser/src/main/index.ts',
+);
+
+const tabManagerSrc = readFileSync(
+  path.join(rootDir, 'apps/browser/src/main/tab-manager.ts'),
+  'utf8',
+);
+assert(
+  tabManagerSrc.includes('executeJavaScriptInIsolatedWorld'),
+  'tab-manager.ts must execute DOM scripts via executeJavaScriptInIsolatedWorld',
+);
+assert(
+  !tabManagerSrc.includes('.executeJavaScript('),
+  'Direct main-world .executeJavaScript( call detected in tab-manager.ts',
+);
+assert(
+  tabManagerSrc.includes('onHeadersReceived'),
+  'tab-manager.ts must hook onHeadersReceived for response-side Set-Cookie taint capture',
 );
 
 const mcpSrc = readFileSync(path.join(rootDir, 'packages/mcp-server/src/index.ts'), 'utf8');

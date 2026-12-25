@@ -10,19 +10,26 @@ import {
   Download,
   ExternalLink,
   FileText,
+  FlaskConical,
   Globe,
   History,
+  KeyRound,
   Loader2,
   Lock,
   MessageSquare,
+  PanelLeft,
   Plus,
   Quote,
   RotateCw,
   Search,
+  Server,
   Settings,
   ShieldAlert,
+  ShieldOff,
   Sparkles,
+  Square,
   Trash2,
+  User,
   X,
 } from 'lucide-react';
 import type {
@@ -39,6 +46,7 @@ import type {
   PendingExternalApproval,
   TaskListEntry,
 } from '../shared/ipc-types.ts';
+import { AgentActivityTimeline } from '@/components/AgentActivityTimeline';
 import { ApprovalPreviewDrawer } from '@/components/ApprovalPreviewDrawer';
 
 import { Badge } from '@/components/ui/badge-clean';
@@ -160,11 +168,11 @@ const MODEL_PRESETS: ModelPreset[] = [
 ];
 
 const QUICK_SITES = [
-  { name: 'GitHub', url: 'https://github.com/trending' },
-  { name: 'Hacker News', url: 'https://news.ycombinator.com' },
-  { name: 'Product Hunt', url: 'https://www.producthunt.com' },
-  { name: 'Wikipedia', url: 'https://zh.wikipedia.org' },
-  { name: 'MDN', url: 'https://developer.mozilla.org' },
+  { name: '飞书文档', url: 'https://www.feishu.cn' },
+  { name: 'Notion', url: 'https://www.notion.so' },
+  { name: 'GitHub', url: 'https://github.com' },
+  { name: 'Sentry', url: 'https://sentry.io' },
+  { name: 'Jira', url: 'https://www.atlassian.com/software/jira' },
 ];
 
 const STARTER_PROMPTS = [
@@ -373,8 +381,11 @@ export function App() {
   const [addressInput, setAddressInput] = useState('');
   const [startInput, setStartInput] = useState('');
 
-  // Browser-first: clean full-width New Tab on cold launch; Chat sidebar opens on demand (⌘K / task / button)
-  const [chatOpen, setChatOpen] = useState(false);
+  // Airlock-first: open Zero-Trust Airlock sidebar by default; keep local compare-plans lab secondary
+  const [chatOpen, setChatOpen] = useState(true);
+  const [leftSidebarCollapsed, setLeftSidebarCollapsed] = useState(false);
+  const [sidebarMode, setSidebarMode] = useState<'airlock' | 'lab'>('airlock');
+  const [activePartition, setActivePartition] = useState<'browsing' | 'prod' | 'staging'>('browsing');
   const [historyOpen, setHistoryOpen] = useState(false);
 
   // Tasks & Runs
@@ -391,9 +402,9 @@ export function App() {
     contextNote?: string;
   } | null>(null);
 
-  // Model & API Key Settings modal
+  // Model & API Key Settings modal (defaults to MCP & enterprise policy tab)
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'model' | 'dev'>('model');
+  const [settingsTab, setSettingsTab] = useState<'model' | 'dev'>('dev');
   const [settings, setSettings] = useState<ModelSettingsView | null>(null);
   const [selectedPresetId, setSelectedPresetId] = useState<string>('fixture');
   const [settingsMode, setSettingsMode] = useState<'fixture' | 'byok'>('fixture');
@@ -410,6 +421,7 @@ export function App() {
     lockedRequests: [],
     activePreview: null,
     deliveryAudits: [],
+    activityFeed: [],
     pairClaudeCmd: '',
     pairCursorCmd: '',
   });
@@ -568,6 +580,7 @@ export function App() {
     const unsubControlPlane = window.intra.accessControl.onStateUpdated((nextState) => {
       setAccessControl(nextState);
       if (nextState.pendingPairings.length > 0 || nextState.waitingRequests.length > 0) {
+        setSidebarMode('airlock');
         setChatOpen(true);
       }
     });
@@ -578,7 +591,12 @@ export function App() {
         setChatOpen((v) => !v);
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 't') {
         e.preventDefault();
-        void window.intra.tabs.create();
+        void window.intra.tabs.create(undefined, activePartition);
+      } else if (e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        const order: Array<'browsing' | 'prod' | 'staging'> = ['browsing', 'prod', 'staging'];
+        const nextKey = order[(order.indexOf(activePartition) + 1) % order.length]!;
+        void switchSpace(nextKey);
       } else if (e.key === 'Escape') {
         setSettingsOpen(false);
         setHistoryOpen(false);
@@ -593,7 +611,7 @@ export function App() {
       unsubControlPlane();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [refreshTasks]);
+  }, [refreshTasks, activePartition, tabs]);
 
   const activeWebTab = useMemo(
     () => (surface?.kind === 'web' ? tabs.find((t) => t.id === surface.tabId) ?? null : null),
@@ -643,7 +661,15 @@ export function App() {
       ro.disconnect();
       window.removeEventListener('resize', syncWebViewBounds);
     };
-  }, [syncWebViewBounds, chatOpen]);
+  }, [
+    syncWebViewBounds,
+    chatOpen,
+    leftSidebarCollapsed,
+    activePartition,
+    accessControl.frozen,
+    accessControl.waitingRequests.length,
+    accessControl.lockedRequests.length,
+  ]);
 
   const currentTaskEntry = useMemo(
     () => (activeTaskId ? (taskEntries.find((e) => e.task.id === activeTaskId) ?? null) : null),
@@ -938,7 +964,7 @@ export function App() {
         await new Promise((r) => window.setTimeout(r, 320));
       } else {
         toast.info('请先打开至少一个网页', {
-          description: '也可以点击「示例：3 页定价对比」直接体验',
+          description: '在地址栏或上方快捷站点打开网页后再发起提问',
         });
         return;
       }
@@ -1088,90 +1114,82 @@ export function App() {
     });
   }, [externalApproval, tabs]);
 
+  const getTabSpaceKey = (tab: BrowserTabInfo): 'browsing' | 'prod' | 'staging' => {
+    if (tab.partition === 'persist:intra-prod') return 'prod';
+    if (tab.partition === 'persist:intra-staging') return 'staging';
+    return 'browsing';
+  };
+
+  const SPACES: Array<{
+    key: 'browsing' | 'prod' | 'staging';
+    label: string;
+    shortLabel: string;
+    dotColor: string;
+  }> = [
+    { key: 'browsing', label: '日常', shortLabel: '日常', dotColor: '#71717a' },
+    { key: 'prod', label: '工作账号', shortLabel: '工作', dotColor: '#f97316' },
+    { key: 'staging', label: '测试账号', shortLabel: '测试', dotColor: '#0ea5e9' },
+  ];
+
+  const activeSpaceMeta = SPACES.find((s) => s.key === activePartition) ?? SPACES[0]!;
+  const visibleTabs = tabs.filter((t) => getTabSpaceKey(t) === activePartition);
+  const aiTargetTabId =
+    accessControl.activePreview?.tabId ??
+    accessControl.waitingRequests[0]?.selectedTabId ??
+    accessControl.lockedRequests[0]?.selectedTabId ??
+    null;
+  const aiTargetTab = aiTargetTabId ? tabs.find((t) => t.id === aiTargetTabId) ?? null : null;
+  const activeAiSpaceKey = aiTargetTab ? getTabSpaceKey(aiTargetTab) : null;
+
+  const switchSpace = async (spaceKey: 'browsing' | 'prod' | 'staging') => {
+    setActivePartition(spaceKey);
+    const spaceTabs = tabs.filter((t) => getTabSpaceKey(t) === spaceKey);
+    if (spaceTabs.length > 0) {
+      await switchToWebTab(spaceTabs[spaceTabs.length - 1]!.id);
+    } else {
+      const created = await window.intra.tabs.create(undefined, spaceKey);
+      setSurface({ kind: 'web', tabId: created.id });
+    }
+  };
+
+  const handleToggleKillSwitch = async () => {
+    const nextFrozen = !accessControl.frozen;
+    const res = await window.intra.accessControl.setFrozen(nextFrozen);
+    if (nextFrozen) {
+      toast(`已暂停所有 AI 访问（清除了 ${res.wipedRequests} 条待确认内容）`);
+    } else {
+      toast.success('已恢复 AI 访问');
+    }
+  };
+
+  const handleLocateEvidenceFromTimeline = async (evidenceId: string) => {
+    const loc = await window.intra.accessControl.locateEvidence(evidenceId);
+    if (loc.located) {
+      toast.success(loc.message);
+    } else {
+      toast(loc.message);
+    }
+  };
+
   const hasPendingApproval = Boolean(externalApproval && externalApproval.decision === null);
   const startIntent = classifyStartInput(startInput, realWebTabs.length);
+  const currentWaitingReq = accessControl.waitingRequests[0] ?? null;
+  const currentLockedReq = accessControl.lockedRequests[0] ?? null;
 
   return (
     <div className="app-shell">
-      {/* 1. Top macOS Tab Strip */}
-      <div className="tab-bar">
-        {tabs.map((tab) => {
-          const isActive = surface?.kind === 'web' && surface.tabId === tab.id;
-          const handleTabKey = (e: React.KeyboardEvent) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              void switchToWebTab(tab.id);
-            }
-          };
-          return (
-            <div
-              key={tab.id}
-              role="tab"
-              tabIndex={0}
-              aria-selected={isActive}
-              onKeyDown={handleTabKey}
-              className={`tab-pill ${isActive ? 'active' : ''}`}
-              onClick={() => void switchToWebTab(tab.id)}
-            >
-              {tab.isLoading ? (
-                <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
-              ) : tab.isNewTab ? (
-                <Compass size={13} style={{ flexShrink: 0, opacity: 0.7 }} />
-              ) : tab.faviconUrl ? (
-                <img src={tab.faviconUrl} alt="" className="tab-favicon" />
-              ) : (
-                <Globe size={13} style={{ flexShrink: 0, opacity: 0.65 }} />
-              )}
-
-              <span className="tab-label">{tab.title || '新标签页'}</span>
-
-              {tab.selectedForTask && <span className="tab-context-dot" title="已关联至对话" />}
-
-              <button
-                type="button"
-                className="tab-close-btn"
-                title="关闭标签页"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void window.intra.tabs.close(tab.id);
-                }}
-              >
-                <X size={12} />
-              </button>
-            </div>
-          );
-        })}
-
+      {/* 1. Unified ego-lite-inspired Top Toolbar (macOS traffic-light safe) */}
+      <div className="ego-topbar">
         <button
           type="button"
-          className="icon-btn"
-          style={{ width: 28, height: 28, flexShrink: 0 }}
-          title="新建标签页 (⌘T)"
-          onClick={() => void window.intra.tabs.create()}
+          className={`icon-btn ${!leftSidebarCollapsed ? 'active' : ''}`}
+          title={leftSidebarCollapsed ? '展开空间与标签栏' : '折叠空间与标签栏'}
+          aria-label="切换左侧空间栏"
+          onClick={() => setLeftSidebarCollapsed((v) => !v)}
         >
-          <Plus size={15} />
+          <PanelLeft size={15} />
         </button>
 
-        {currentTaskEntry && (
-          <button
-            type="button"
-            className={`tab-pill task-pill ${
-              surface?.kind === 'task' && surface.taskId === currentTaskEntry.task.id
-                ? 'active'
-                : ''
-            }`}
-            onClick={() => void switchToTaskTab(currentTaskEntry.task.id)}
-          >
-            <FileText size={13} style={{ flexShrink: 0 }} />
-            <span className="tab-label" style={{ maxWidth: 160 }}>
-              对比表 · {currentTaskEntry.task.goal}
-            </span>
-          </button>
-        )}
-      </div>
-
-      {/* 2. Browser Address Toolbar */}
-      <div className="toolbar">
         <div className="nav-group">
           <button
             type="button"
@@ -1209,6 +1227,17 @@ export function App() {
             void handleNavigateUrl(addressInput);
           }}
         >
+          <span
+            className={`ego-space-badge ${activePartition !== 'browsing' ? activePartition : ''}`}
+            title="当前账号工作区，不同工作区的登录状态互不影响 (⌥S 切换)"
+          >
+            <span
+              className="ego-space-dot"
+              style={{ background: activeSpaceMeta.dotColor }}
+            />
+            <span>{activeSpaceMeta.shortLabel}</span>
+          </span>
+
           {surface?.kind === 'task' ? (
             <FileText size={13.5} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
           ) : activeWebTab?.isNewTab ? (
@@ -1228,7 +1257,7 @@ export function App() {
             }
             readOnly={surface?.kind === 'task'}
             onChange={(e) => setAddressInput(e.target.value)}
-            placeholder="输入网址或搜索词…"
+            placeholder="输入网址或搜索（例如公司后台、飞书文档、监控页面）…"
           />
 
           {surface?.kind === 'web' && activeWebTab && !activeWebTab.isNewTab && (
@@ -1247,20 +1276,296 @@ export function App() {
           type="button"
           className={`agent-toggle-btn ${chatOpen ? 'open' : ''}`}
           onClick={() => setChatOpen((v) => !v)}
-          title="展开或收起右侧对话 (⌘K)"
+          title="展开或收起右侧 AI 动态面板 (⌘K)"
         >
-          <MessageSquare size={13.5} />
-          <span>对话</span>
-          {hasPendingApproval && <Badge tone="warning" dot>待审批</Badge>}
+          <Lock size={13} />
+          <span>AI 动态</span>
+          {accessControl.frozen ? (
+            <Badge tone="warning" dot>已暂停</Badge>
+          ) : accessControl.waitingRequests.length > 0 || hasPendingApproval ? (
+            <Badge tone="warning" dot>
+              待确认({accessControl.waitingRequests.length || 1})
+            </Badge>
+          ) : null}
           <Kbd keys={['mod', 'K']} />
         </button>
 
         {activeWebTab?.isLoading && <div className="loading-line" />}
       </div>
 
-      {/* 3. Main Body */}
+      {/* 2. Main Body: Left Vertical Spaces & Tabs + Center Stage + Right Airlock & Activity Timeline */}
       <div className="workspace-body">
+        <aside
+          className={`ego-sidebar ${leftSidebarCollapsed ? 'collapsed' : ''}`}
+          aria-label="隔离空间与标签页"
+        >
+          <div className="ego-spaces-section">
+            {!leftSidebarCollapsed && (
+              <div className="ego-section-label">
+                <span>工作区</span>
+                <span>⌥S</span>
+              </div>
+            )}
+            {SPACES.map((space) => {
+              const count = tabs.filter(
+                (t) => getTabSpaceKey(t) === space.key && !t.isNewTab,
+              ).length;
+              const isSelected = activePartition === space.key;
+              const hasAiActivity = activeAiSpaceKey === space.key;
+              const Icon =
+                space.key === 'prod'
+                  ? Server
+                  : space.key === 'staging'
+                    ? FlaskConical
+                    : User;
+              return (
+                <button
+                  key={space.key}
+                  type="button"
+                  className={`ego-space-btn ${isSelected ? 'active' : ''}`}
+                  title={`${space.label}${hasAiActivity ? '（AI 正在请求查看此工作区网页）' : '（登录状态独立保存）'}`}
+                  onClick={() => void switchSpace(space.key)}
+                >
+                  <Icon size={14} style={{ color: space.dotColor, flexShrink: 0 }} />
+                  {!leftSidebarCollapsed && (
+                    <>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {space.label}
+                      </span>
+                      {hasAiActivity ? (
+                        <span className="ego-space-ai-pulse" style={{ marginLeft: 'auto' }} />
+                      ) : count > 0 ? (
+                        <span className="ego-space-count">{count}</span>
+                      ) : null}
+                    </>
+                  )}
+                  {leftSidebarCollapsed && hasAiActivity && (
+                    <span className="ego-space-ai-pulse" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="ego-tabs-section" role="tablist" aria-label="当前空间标签页">
+            {!leftSidebarCollapsed && (
+              <div className="ego-section-label">
+                <span>标签页</span>
+                <span>{visibleTabs.length}</span>
+              </div>
+            )}
+            {visibleTabs.map((tab) => {
+              const isActive = surface?.kind === 'web' && surface.tabId === tab.id;
+              const isAiTarget = aiTargetTabId === tab.id;
+              return (
+                <div
+                  key={tab.id}
+                  role="tab"
+                  tabIndex={0}
+                  aria-selected={isActive}
+                  title={tab.title || '新标签页'}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void switchToWebTab(tab.id);
+                    }
+                  }}
+                  className={`ego-tab-item ${isActive ? 'active' : ''}`}
+                  onClick={() => void switchToWebTab(tab.id)}
+                >
+                  {tab.isLoading ? (
+                    <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
+                  ) : tab.isNewTab ? (
+                    <Compass size={13} style={{ flexShrink: 0, opacity: 0.7 }} />
+                  ) : tab.faviconUrl ? (
+                    <img src={tab.faviconUrl} alt="" className="tab-favicon" />
+                  ) : (
+                    <Globe size={13} style={{ flexShrink: 0, opacity: 0.65 }} />
+                  )}
+
+                  {!leftSidebarCollapsed && (
+                    <>
+                      <span className="tab-label">{tab.title || '新标签页'}</span>
+                      {isAiTarget && <span className="ego-space-ai-pulse" title="Agent 当前目标页" />}
+                      <button
+                        type="button"
+                        className="tab-close-btn"
+                        title="关闭标签页"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void window.intra.tabs.close(tab.id);
+                        }}
+                      >
+                        <X size={12} />
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+
+            <button
+              type="button"
+              className="ego-new-tab-btn"
+              title="新建隔离标签页 (⌘T)"
+              onClick={() => void window.intra.tabs.create(undefined, activePartition)}
+            >
+              <Plus size={14} style={{ flexShrink: 0 }} />
+              {!leftSidebarCollapsed && <span>新建标签页</span>}
+            </button>
+
+            {currentTaskEntry && !leftSidebarCollapsed && (
+              <button
+                type="button"
+                className={`ego-tab-item ${
+                  surface?.kind === 'task' && surface.taskId === currentTaskEntry.task.id
+                    ? 'active'
+                    : ''
+                }`}
+                onClick={() => void switchToTaskTab(currentTaskEntry.task.id)}
+              >
+                <FileText size={13} style={{ flexShrink: 0 }} />
+                <span className="tab-label">对比表 · {currentTaskEntry.task.goal}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="ego-sidebar-footer">
+            <button
+              type="button"
+              className={`ego-footer-btn ${accessControl.frozen ? 'frozen' : ''}`}
+              title="一键暂停所有 AI 访问并清除待确认内容"
+              onClick={() => void handleToggleKillSwitch()}
+            >
+              {accessControl.frozen ? (
+                <ShieldOff size={14} style={{ flexShrink: 0 }} />
+              ) : (
+                <ShieldAlert size={14} style={{ flexShrink: 0 }} />
+              )}
+              {!leftSidebarCollapsed && (
+                <span>{accessControl.frozen ? '已暂停 · 点击恢复' : '暂停 AI 访问'}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="ego-footer-btn"
+              title="连接 AI 工具与安全设置"
+              onClick={async () => {
+                const cp = await window.intra.accessControl.getState();
+                setAccessControl(cp);
+                setSettingsTab('dev');
+                setSettingsOpen(true);
+              }}
+            >
+              <Settings size={14} style={{ flexShrink: 0 }} />
+              {!leftSidebarCollapsed && <span>连接与设置</span>}
+            </button>
+          </div>
+        </aside>
+
         <main className="center-stage">
+          {/* ego-lite-inspired Task-Space Live Control Bar */}
+          {accessControl.frozen ? (
+            <div className="agent-live-bar live-frozen">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
+                <ShieldOff size={14} />
+                <span>已暂停所有 AI 访问 · 不会发送任何页面内容</span>
+              </div>
+              <div className="agent-live-actions">
+                <Button size="sm" variant="secondary" onClick={() => void handleToggleKillSwitch()}>
+                  恢复
+                </Button>
+              </div>
+            </div>
+          ) : currentWaitingReq ? (
+            <div className="agent-live-bar live-scanning">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  minWidth: 0,
+                  overflow: 'hidden',
+                }}
+              >
+                <span className="activity-live-dot" aria-hidden="true" />
+                <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                  {currentWaitingReq.clientLabel}
+                </span>
+                <span
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  正在查看{aiTargetTab ? `「${aiTargetTab.title}」` : '当前页面'} · 经你确认后才会发送
+                </span>
+              </div>
+              <div className="agent-live-actions">
+                {activeAiSpaceKey && activeAiSpaceKey !== activePartition && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void switchSpace(activeAiSpaceKey)}
+                  >
+                    切到该页面
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={async () => {
+                    await window.intra.accessControl.pauseForLogin(currentWaitingReq.requestId);
+                    toast('已暂停读取，请在左侧自行操作');
+                  }}
+                >
+                  <KeyRound size={11.5} />
+                  <span>我来操作</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={async () => {
+                    await window.intra.accessControl.rejectOrStop(
+                      currentWaitingReq.requestId,
+                      'cancelled',
+                    );
+                    toast('已停止本次查看，未发送任何内容');
+                  }}
+                >
+                  <Square size={10.5} />
+                  <span>停止</span>
+                </Button>
+              </div>
+            </div>
+          ) : currentLockedReq ? (
+            <div className="agent-live-bar live-locked">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
+                <Check size={13.5} />
+                <span>
+                  已同意本次发送 · 等待 {currentLockedReq.clientLabel} 读取完成后自动清除
+                </span>
+              </div>
+              <div className="agent-live-actions">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={async () => {
+                    await window.intra.accessControl.rejectOrStop(
+                      currentLockedReq.requestId,
+                      'cancelled',
+                    );
+                    toast('已撤销本次发送');
+                  }}
+                >
+                  <Square size={10.5} />
+                  <span>停止</span>
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
           {surface?.kind === 'web' &&
             !activeWebTab?.isNewTab &&
             currentTaskEntry &&
@@ -1281,8 +1586,13 @@ export function App() {
           {/* Minimalist Browser-First Start Page: Wordmark + ONE Smart Unified Bar + Quiet Pills */}
           {surface?.kind === 'web' && activeWebTab?.isNewTab && (
             <div className="start-page">
-              <div className="start-minimal-wrap">
-                <div className="start-wordmark">Intra</div>
+              <div className="start-minimal-wrap start-home-wrap">
+                <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div className="start-wordmark">Intra</div>
+                  <div className="start-subtitle">
+                    让 AI 安全查看你已登录的网页 · 账号密码不外泄，每一步都经你确认
+                  </div>
+                </div>
 
                 <form className="start-unified-bar" onSubmit={(e) => void handleStartUnifiedSubmit(e)}>
                   {startIntent === 'agent' ? (
@@ -1298,18 +1608,14 @@ export function App() {
                     className="start-unified-input"
                     value={startInput}
                     onChange={(e) => setStartInput(e.target.value)}
-                    placeholder={
-                      realWebTabs.length > 0
-                        ? `输入网址搜索，或直接针对已开的 ${realWebTabs.length} 个网页提问…`
-                        : '输入网址、搜索词，或直接描述你想对比的方案…'
-                    }
+                    placeholder="输入你想打开的网页地址，例如飞书、Notion、公司内网…"
                   />
 
                   {startInput.trim().length > 0 && (
                     <button type="submit" className="start-submit-btn">
                       <span>
                         {startIntent === 'agent'
-                          ? '问 Intra'
+                          ? '打开'
                           : startIntent === 'url'
                             ? '前往'
                             : '搜索'}
@@ -1332,55 +1638,86 @@ export function App() {
                       {site.name}
                     </button>
                   ))}
-                  <button
-                    type="button"
-                    className="start-site-pill demo-pill"
-                    onClick={() =>
-                      void handleChatSend(
-                        '给 12 人团队挑一个支持访客且可以按月付款的方案，月预算 1200 元',
-                      )
-                    }
-                  >
-                    <Sparkles size={11.5} />
-                    <span>示例：3 页定价对比</span>
-                  </button>
                 </div>
 
-                {/* Returning-user value: quiet 1-line resume list ONLY when past tasks exist */}
-                {taskEntries.length > 0 && (
-                  <div className="start-recent-list">
-                    <div
-                      className="muted"
-                      style={{ fontSize: 11, padding: '0 10px 4px', fontWeight: 500 }}
-                    >
-                      最近查证
+                <div className="start-guide-grid" aria-label="三步开始使用">
+                  <div className="start-guide-card">
+                    <div className="start-guide-title">① 打开需要登录的网页</div>
+                    <div className="start-guide-desc">
+                      像平时一样登录你的工作网页，登录状态独立保存在本地。
                     </div>
-                    {taskEntries.slice(0, 3).map((entry) => (
-                      <button
-                        key={entry.task.id}
-                        type="button"
-                        className="start-recent-item"
-                        onClick={() => {
-                          setChatOpen(true);
-                          void refreshTasks(entry.task.id);
+                    <div className="start-guide-actions">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={async () => {
+                          await window.intra.tabs.openErrorConsoleSample();
+                          toast.success('已打开示例监控页');
                         }}
                       >
-                        <span
-                          style={{
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {entry.task.goal}
-                        </span>
-                        <span className="muted" style={{ fontSize: 11, flexShrink: 0 }}>
-                          {entry.task.sources.length} 页 · v{entry.runs.length}
-                        </span>
-                      </button>
-                    ))}
+                        打开示例报错页
+                      </Button>
+                    </div>
                   </div>
-                )}
+
+                  <div className="start-guide-card">
+                    <div className="start-guide-title">② 连接你的 AI 工具</div>
+                    <div className="start-guide-desc">
+                      {accessControl.pairedClients.length > 0
+                        ? `✓ 已连接 ${accessControl.pairedClients.length} 个 AI 工具，可随时发起查看请求。`
+                        : '无需填写 API Key，一键复制命令连接 Claude Code 或 Cursor。'}
+                    </div>
+                    <div className="start-guide-actions">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(
+                            settings?.pairClaudeCmd ?? accessControl.pairClaudeCmd,
+                          );
+                          toast.success('已复制 Claude Code 连接命令');
+                        }}
+                      >
+                        <Copy size={11.5} />
+                        <span>Claude Code</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(
+                            settings?.pairCursorCmd ?? accessControl.pairCursorCmd,
+                          );
+                          toast.success('已复制 Cursor 连接命令');
+                        }}
+                      >
+                        <Copy size={11.5} />
+                        <span>Cursor</span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="start-guide-card">
+                    <div className="start-guide-title">③ 每次查看由你确认</div>
+                    <div className="start-guide-desc">
+                      AI 提出请求时先展示脱敏预览，同意后只发这一次。
+                    </div>
+                    <div className="start-guide-actions">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={Boolean(accessControl.frozen)}
+                        onClick={async () => {
+                          setSidebarMode('airlock');
+                          setChatOpen(true);
+                          await window.intra.accessControl.triggerSimulatedRead();
+                        }}
+                      >
+                        体验一次 AI 读取
+                      </Button>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -1623,13 +1960,24 @@ export function App() {
           )}
         </main>
 
-        {/* RIGHT SIDEBAR: PURE SINGLE CHAT DIALOG (on-demand) */}
+        {/* RIGHT SIDEBAR: AIRLOCK-FIRST CONTROL PLANE + SECONDARY COMPARE LAB */}
         {chatOpen && (
-          <aside className="chat-sidebar" aria-label="Intra 对话">
+          <aside className="chat-sidebar" aria-label="Intra 零信任气闸">
             <div className="chat-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                <span style={{ fontWeight: 600, fontSize: 13 }}>Intra</span>
-                {taskEntries.length > 0 && (
+              <SegmentedControl
+                aria-label="侧栏视图"
+                size="sm"
+                variant="tray"
+                value={sidebarMode}
+                onChange={(v) => setSidebarMode(v as 'airlock' | 'lab')}
+                options={[
+                  { value: 'airlock', label: 'AI 动态' },
+                  { value: 'lab', label: '网页对比' },
+                ]}
+              />
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                {sidebarMode === 'lab' && taskEntries.length > 0 && (
                   <button
                     type="button"
                     className={`icon-btn ${historyOpen ? 'active' : ''}`}
@@ -1641,55 +1989,15 @@ export function App() {
                     <span>{taskEntries.length}</span>
                   </button>
                 )}
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                 <button
                   type="button"
-                  className="chat-suggestion-pill"
-                  style={{
-                    padding: '3px 8px',
-                    fontSize: 11.5,
-                    fontWeight: 600,
-                    width: 'auto',
-                  }}
-                  title="MCP 客户端配对与单次交付记录"
+                  className="icon-btn"
+                  title="连接 AI 工具与安全设置"
+                  aria-label="打开连接与设置"
                   onClick={async () => {
                     const cp = await window.intra.accessControl.getState();
                     setAccessControl(cp);
-                    setSettingsTab('dev');
-                    setSettingsOpen(true);
-                  }}
-                >
-                  <span>
-                    MCP 管控
-                    {accessControl.waitingRequests.length > 0
-                      ? ` · 待审(${accessControl.waitingRequests.length})`
-                      : ''}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title="新对话"
-                  aria-label="开启新对话"
-                  onClick={() => {
-                    setHistoryOpen(false);
-                    setActiveTaskId(null);
-                    setActiveRunId(null);
-                    setActiveArtifact(null);
-                    setRunEvents([]);
-                  }}
-                >
-                  <Plus size={15} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title="API 密钥与设置"
-                  aria-label="打开模型与密钥设置"
-                  onClick={() => {
-                    setSettingsTab('model');
+                    setSettingsTab(sidebarMode === 'airlock' ? 'dev' : 'model');
                     setSettingsOpen(true);
                   }}
                 >
@@ -1698,8 +2006,8 @@ export function App() {
                 <button
                   type="button"
                   className="icon-btn"
-                  title="收起对话栏"
-                  aria-label="收起对话栏"
+                  title="收起右侧面板"
+                  aria-label="收起右侧面板"
                   onClick={() => setChatOpen(false)}
                 >
                   <X size={14.5} />
@@ -1707,7 +2015,7 @@ export function App() {
               </div>
             </div>
 
-            {historyOpen && taskEntries.length > 0 && (
+            {sidebarMode === 'lab' && historyOpen && taskEntries.length > 0 && (
               <div className="chat-history-drawer">
                 {taskEntries.map((entry) => (
                   <div
@@ -1753,13 +2061,248 @@ export function App() {
             )}
 
             <div className="chat-thread">
-              <ApprovalPreviewDrawer
-                state={accessControl}
-                tabs={tabs}
-                activeTabId={activeWebTab?.id ?? null}
-              />
+              {sidebarMode === 'airlock' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <ApprovalPreviewDrawer
+                    state={accessControl}
+                    tabs={tabs}
+                    activeTabId={activeWebTab?.id ?? null}
+                  />
 
-              {externalApproval && (
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 9,
+                      border: '1px solid var(--border)',
+                      background: 'rgba(16, 185, 129, 0.06)',
+                      color: '#065f46',
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                    }}
+                  >
+                    ✓ 安全保护已开启 · 自动隐藏密码、账号凭证与侧边栏
+                  </div>
+
+                  <AgentActivityTimeline
+                    steps={accessControl.activityFeed ?? []}
+                    onLocateEvidence={(evId) => void handleLocateEvidenceFromTimeline(evId)}
+                  />
+
+                  {accessControl.pendingPairings.length === 0 &&
+                    accessControl.waitingRequests.length === 0 && (
+                      <>
+                        <div
+                          style={{
+                            padding: 12,
+                            borderRadius: 11,
+                            border: '1px solid var(--border)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 12.5, fontWeight: 700 }}>
+                            暂无待确认请求
+                          </div>
+                          <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                            当 AI 工具请求查看网页时，这里会展示预览内容，你可以随时勾选删减或一键拒绝。
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={async () => {
+                                await window.intra.tabs.openErrorConsoleSample();
+                                toast.success('已打开示例监控页');
+                              }}
+                            >
+                              打开示例页
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={Boolean(accessControl.frozen)}
+                              onClick={async () => {
+                                await window.intra.accessControl.triggerSimulatedRead();
+                              }}
+                            >
+                              体验 AI 读取
+                            </Button>
+                          </div>
+                        </div>
+
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                            }}
+                          >
+                            <span style={{ fontSize: 12, fontWeight: 600 }}>
+                              已连接的 AI 工具 ({accessControl.pairedClients.length})
+                            </span>
+                            <button
+                              type="button"
+                              style={{
+                                border: 'none',
+                                background: 'none',
+                                color: '#0284c7',
+                                fontSize: 11.5,
+                                cursor: 'pointer',
+                              }}
+                              onClick={() => {
+                                setSettingsTab('dev');
+                                setSettingsOpen(true);
+                              }}
+                            >
+                              管理连接
+                            </button>
+                          </div>
+
+                          {accessControl.pairedClients.length === 0 ? (
+                            <div
+                              style={{
+                                padding: 10,
+                                borderRadius: 9,
+                                border: '1px dashed var(--border)',
+                                fontSize: 11.5,
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 6,
+                              }}
+                            >
+                              <span className="muted">
+                                尚未连接 AI 工具，复制以下命令到终端执行即可：
+                              </span>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() => {
+                                    void navigator.clipboard.writeText(
+                                      settings?.pairClaudeCmd ?? accessControl.pairClaudeCmd,
+                                    );
+                                    toast.success('已复制 Claude Code 配对命令');
+                                  }}
+                                >
+                                  <Copy size={11.5} />
+                                  <span>Claude Code</span>
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() => {
+                                    void navigator.clipboard.writeText(
+                                      settings?.pairCursorCmd ?? accessControl.pairCursorCmd,
+                                    );
+                                    toast.success('已复制 Cursor 配对命令');
+                                  }}
+                                >
+                                  <Copy size={11.5} />
+                                  <span>Cursor</span>
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            accessControl.pairedClients.map((c) => (
+                              <div
+                                key={c.clientId}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  padding: '6px 10px',
+                                  borderRadius: 8,
+                                  border: '1px solid var(--border)',
+                                  fontSize: 11.5,
+                                }}
+                              >
+                                <span>
+                                  <strong>{c.label}</strong>
+                                </span>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={async () => {
+                                    await window.intra.accessControl.revokeClient(c.clientId);
+                                    toast.success(`已吊销 ${c.label} 凭据`);
+                                  }}
+                                >
+                                  吊销
+                                </Button>
+                              </div>
+                            ))
+                          )}
+                        </div>
+
+                        {accessControl.deliveryAudits.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                            <span style={{ fontSize: 12, fontWeight: 600 }}>
+                              最近零正文交付审计
+                            </span>
+                            {accessControl.deliveryAudits.slice(0, 5).map((a) => (
+                              <div
+                                key={a.id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                  padding: '5px 8px',
+                                  borderRadius: 7,
+                                  border: '1px solid var(--border)',
+                                  fontSize: 11,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  [{a.decision}] {a.clientLabel}
+                                </span>
+                                {a.decision === 'delivered_once' &&
+                                  a.sourceAnchorRef.startsWith('E') && (
+                                    <button
+                                      type="button"
+                                      style={{
+                                        border: 'none',
+                                        background: 'none',
+                                        color: '#0284c7',
+                                        fontSize: 11,
+                                        cursor: 'pointer',
+                                        flexShrink: 0,
+                                      }}
+                                      onClick={async () => {
+                                        const loc =
+                                          await window.intra.accessControl.locateEvidence(
+                                            a.sourceAnchorRef,
+                                          );
+                                        toast(loc.message);
+                                      }}
+                                    >
+                                      回查 {a.sourceAnchorRef}
+                                    </button>
+                                  )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                </div>
+              ) : (
+                <>
+                  {externalApproval && (
                 <PermissionRequest
                   agent={{
                     name:
@@ -1951,9 +2494,12 @@ export function App() {
                 </>
               )}
               <div ref={threadEndRef} />
+                </>
+              )}
             </div>
 
-            <div className="chat-composer-wrap">
+            {sidebarMode === 'lab' && (
+              <div className="chat-composer-wrap">
               <ChatComposer
                 key={selectedPresetId}
                 placeholder="输入问题，按 Enter 发送…"
@@ -2007,7 +2553,8 @@ export function App() {
                   </div>
                 }
               />
-            </div>
+              </div>
+            )}
           </aside>
         )}
       </div>
@@ -2142,6 +2689,20 @@ export function App() {
                 <div style={{ fontSize: 12.5, lineHeight: 1.5, color: 'var(--text-secondary)' }}>
                   客户端首次连接需在 Intra 弹窗点击「确认配对」，仅支持白名单字段提取预览与「仅允许本次」单次快照交付（零正文落盘）。
                 </div>
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    fontSize: 11.5,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  企业策略规则：<strong>{accessControl.policyRuleCount ?? 0}</strong> 条（来自{' '}
+                  <code>policy-rules.json</code>） · 已注册站点 Profile：
+                  <strong>{accessControl.registeredProfileCount ?? 5}</strong> 套 · SIEM 审计流：
+                  <code>audit-stream.jsonl</code>（0o600 零正文）
+                </div>
                 <TextField
                   label="交互式配对 Claude Code（终端运行后在 Intra 点确认）"
                   value={settings?.pairClaudeCmd ?? accessControl.pairClaudeCmd}
@@ -2173,6 +2734,7 @@ export function App() {
                     onClick={async () => {
                       setSettingsOpen(false);
                       await window.intra.accessControl.triggerSimulatedRead();
+                      setSidebarMode('airlock');
                       setChatOpen(true);
                     }}
                   >

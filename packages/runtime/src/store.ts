@@ -40,7 +40,10 @@ export interface DeliveryAuditRecord {
     | 'denied_unauthorized'
     | 'denied_stale_or_switched'
     | 'denied_egress_leak_blocked'
-    | 'prompt_injection_flagged';
+    | 'denied_policy_blocked'
+    | 'prompt_injection_flagged'
+    | 'kill_switch_frozen'
+    | 'kill_switch_resumed';
   sourceAnchorRef: string;
 }
 

@@ -7,6 +7,7 @@ import {
   type ErrorExtractorProfile,
   type ErrorRecordExtractionResult,
 } from './error-extractor.ts';
+import { extractSemanticLandmarkFromHtml } from './profile-registry.ts';
 
 export interface CapturedPage {
   sourceId: string;
@@ -52,6 +53,7 @@ export interface BrowserEngine {
     sourceId: string,
     profile?: ErrorExtractorProfile,
   ): Promise<ErrorRecordExtractionResult>;
+  extractSemanticLandmark?(sourceId: string): Promise<ErrorRecordExtractionResult>;
   getSessionTaints?(sourceId: string): Promise<string[]> | string[];
 }
 
@@ -413,10 +415,30 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
       url: page.url,
       documentVersion: page.documentVersion,
       profile,
-      sessionTaints: this.getSessionTaints(sourceId),
+      sessionTaints: await this.getSessionTaints(sourceId),
+    });
+  }
+
+  async extractSemanticLandmark(sourceId: string): Promise<ErrorRecordExtractionResult> {
+    const page = this.pages.get(sourceId);
+    if (!page) {
+      return {
+        ok: false,
+        errorCode: 'TAB_UNAVAILABLE',
+        message: `目标页面不存在或已关闭 (${sourceId})`,
+      };
+    }
+    return extractSemanticLandmarkFromHtml({
+      html: page.html,
+      url: page.url,
+      documentVersion: page.documentVersion,
+      sessionTaints: await this.getSessionTaints(sourceId),
     });
   }
 }
 
 export * from './dom-scripts.ts';
 export * from './error-extractor.ts';
+export * from './profile-registry.ts';
+export * from './element-resolver.ts';
+export * from './page-ref-registry.ts';

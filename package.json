@@ -18,8 +18,10 @@
     "demo:client": "node --experimental-strip-types examples/local-agent-client/src/index.ts",
     "demo:triage": "node --experimental-strip-types examples/triage-drill/src/index.ts",
     "verify:security": "node --experimental-strip-types scripts/verify-release-security.ts",
+    "test:e2e:electron": "pnpm --filter @intra/browser exec electron ../../scripts/e2e-electron-security.mjs",
     "mcp:serve": "node --experimental-strip-types packages/mcp-server/src/cli.ts serve",
     "mcp:pair": "node --experimental-strip-types packages/mcp-server/src/cli.ts pair --target claude",
+    "mcp:skill": "node --experimental-strip-types packages/mcp-server/src/cli.ts skill",
     "mcp:config": "node --experimental-strip-types packages/mcp-server/src/cli.ts print-config"
   },
   "devDependencies": {

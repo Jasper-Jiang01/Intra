@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { INTRA_TOOL_SCHEMA } from './schema.ts';
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -72,107 +73,14 @@ export function discoverIntraSocketPath(env: NodeJS.ProcessEnv = process.env): s
 }
 
 /**
- * Converged v0.1 5-tool read-only single-use MCP surface.
+ * Converged v0.1 5-tool read-only single-use MCP surface derived from `INTRA_TOOL_SCHEMA`.
  * Deliberately excludes tab enumeration (`list_tabs`) and external navigation (`open_tab`) (`T14`).
  */
-export const INTRA_MCP_TOOLS: McpToolDefinition[] = [
-  {
-    name: 'intra_request_read',
-    description:
-      'Request one-time read of allowlisted diagnostic fields from the error record selected by the developer in Intra. Pops open Intra for full-content preview and "Allow Once" confirmation. Returns { requestId, status }. When status is "approved_ready", immediately call intra_get_result(requestId) once to consume the snapshot.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        purpose: {
-          type: 'string',
-          description:
-            'Concise diagnostic goal shown to the developer in Intra (e.g. "排查支付失败调用路径").',
-        },
-        requestedFields: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'Optional subset of allowlisted field keys/labels (e.g. ["errorType", "occurredAt", "releaseVersion", "stackSummary", "traceId"]).',
-        },
-        waitTimeoutMs: {
-          type: 'number',
-          description:
-            'Long-poll wait window in milliseconds before returning waiting_user (default 25000, max 45000 to avoid IDE tool timeouts).',
-        },
-      },
-      required: ['purpose'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'intra_get_status',
-    description:
-      'Check the approval/login progress of a pending read request (waiting_user, approved_ready, consumed, rejected, or cancelled).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        requestId: {
-          type: 'string',
-          description: 'The requestId returned by intra_request_read.',
-        },
-        waitTimeoutMs: {
-          type: 'number',
-          description: 'Optional wait window in ms (0–45000) if status is still waiting_user.',
-        },
-      },
-      required: ['requestId'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'intra_get_result',
-    description:
-      'Consume and retrieve the developer-approved single-use diagnostic payload for requestId. Strict single-use: the snapshot is permanently wiped from Intra memory immediately upon retrieval, and any second call will be rejected.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        requestId: {
-          type: 'string',
-          description: 'The approved requestId belonging to this paired client.',
-        },
-      },
-      required: ['requestId'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'intra_cancel_request',
-    description:
-      'Cancel a pending or unconsumed read request and immediately purge any candidate snapshot in Intra memory.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        requestId: {
-          type: 'string',
-          description: 'The requestId to cancel.',
-        },
-      },
-      required: ['requestId'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'intra_locate_evidence',
-    description:
-      'Highlight and jump back to the original error record in Intra using the local evidence identifier (e.g. "E1"). Returns an explicit staleness notice if the original tab was closed or switched to a different record.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        evidenceId: {
-          type: 'string',
-          description: 'Local evidence reference from the approved payload (e.g. "E1").',
-        },
-      },
-      required: ['evidenceId'],
-      additionalProperties: false,
-    },
-  },
-];
+export const INTRA_MCP_TOOLS: McpToolDefinition[] = INTRA_TOOL_SCHEMA.map(
+  ({ name, description, inputSchema }) => ({ name, description, inputSchema }),
+);
+
+export * from './schema.ts';
 
 export function sendRawUnixSocketRpc(socketPath: string, jsonLine: string): Promise<string> {
   return new Promise<string>((resolve, reject) => {

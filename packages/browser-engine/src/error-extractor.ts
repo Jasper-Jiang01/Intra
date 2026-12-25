@@ -502,11 +502,55 @@ export function buildDomErrorExtractScript(
   return `(() => {
     const profile = ${serializedProfile};
 
+    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'INPUT', 'TEXTAREA', 'SELECT']);
+
     function isHidden(el) {
       if (!el || el.nodeType !== 1) return true;
+      if (SKIP_TAGS.has(el.tagName)) return true;
       if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return true;
+      if (
+        el.hasAttribute('data-secret') ||
+        el.hasAttribute('data-sensitive') ||
+        el.hasAttribute('data-masked')
+      ) {
+        return true;
+      }
       const st = window.getComputedStyle(el);
-      return st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0';
+      if (
+        st.display === 'none' ||
+        st.visibility === 'hidden' ||
+        st.opacity === '0' ||
+        st.fontSize === '0px' ||
+        st.clip === 'rect(0px, 0px, 0px, 0px)' ||
+        st.clipPath === 'inset(50%)'
+      ) {
+        return true;
+      }
+      if (
+        st.color &&
+        st.backgroundColor &&
+        st.color === st.backgroundColor &&
+        st.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+        st.backgroundColor !== 'transparent'
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    function readVisibleText(node, preserveNewlines) {
+      if (!node) return '';
+      if (node.nodeType === 3) {
+        return node.nodeValue || '';
+      }
+      if (node.nodeType !== 1) return '';
+      if (isHidden(node)) return '';
+      if (node.tagName === 'BR') return preserveNewlines ? '\\n' : ' ';
+      let out = '';
+      for (const child of node.childNodes) {
+        out += readVisibleText(child, preserveNewlines);
+      }
+      return out;
     }
 
     function readFirst(selectors, attrPreference) {
@@ -516,7 +560,7 @@ export function buildDomErrorExtractScript(
           if (attrPreference && el.getAttribute(attrPreference)) {
             return (el.getAttribute(attrPreference) || '').trim();
           }
-          return (el.textContent || '').replace(/[ \\t]+/g, ' ').trim();
+          return readVisibleText(el, false).replace(/[ \\t]+/g, ' ').trim();
         }
       }
       return '';
@@ -526,8 +570,10 @@ export function buildDomErrorExtractScript(
     const tagsMap = {};
     document.querySelectorAll('[data-testid="tags-section"] .tag, .tags-grid .tag').forEach((tagEl) => {
       if (isHidden(tagEl)) return;
-      const k = (tagEl.querySelector('.k')?.textContent || '').trim();
-      const v = (tagEl.querySelector('.v')?.textContent || '').trim();
+      const kEl = tagEl.querySelector('.k');
+      const vEl = tagEl.querySelector('.v');
+      const k = kEl ? readVisibleText(kEl, false).trim() : '';
+      const v = vEl ? readVisibleText(vEl, false).trim() : '';
       if (k && v) tagsMap[k] = v;
     });
 
@@ -537,7 +583,7 @@ export function buildDomErrorExtractScript(
     let detectedTraceFromCrumb = '';
     document.querySelectorAll('[data-testid="breadcrumbs-section"] tbody tr').forEach((tr) => {
       if (isHidden(tr)) return;
-      const cells = Array.from(tr.querySelectorAll('td')).map((td) => (td.textContent || '').replace(/\\s+/g, ' ').trim());
+      const cells = Array.from(tr.querySelectorAll('td')).map((td) => readVisibleText(td, false).replace(/\\s+/g, ' ').trim());
       if (cells.length >= 3) {
         const msg = cells[2] || '';
         crumbRows.push(cells.join(' | '));
@@ -566,8 +612,8 @@ export function buildDomErrorExtractScript(
         const el = document.querySelector(sel);
         if (el && !isHidden(el)) {
           val = el.tagName === 'PRE'
-            ? (el.textContent || '').replace(/\\r\\n/g, '\\n').trim()
-            : (el.textContent || '').replace(/\\s+/g, ' ').trim();
+            ? readVisibleText(el, true).replace(/\\r\\n/g, '\\n').trim()
+            : readVisibleText(el, false).replace(/\\s+/g, ' ').trim();
           if (val) break;
         }
       }
@@ -602,8 +648,10 @@ export function buildDomErrorExtractScript(
       ).filter((el) => !isHidden(el));
       if (inAppFrames.length > 0) {
         const frameSummaries = inAppFrames.map((frame) => {
-          const sum = (frame.querySelector('summary')?.textContent || '').replace(/\\s+/g, ' ').trim();
-          const errLine = (frame.querySelector('.code-line-err')?.textContent || '').replace(/\\s+/g, ' ').trim();
+          const sumEl = frame.querySelector('summary');
+          const errEl = frame.querySelector('.code-line-err');
+          const sum = sumEl ? readVisibleText(sumEl, false).replace(/\\s+/g, ' ').trim() : '';
+          const errLine = errEl ? readVisibleText(errEl, false).replace(/\\s+/g, ' ').trim() : '';
           return errLine ? sum + '\\n  ' + errLine : sum;
         });
         rawFields['stackSummary'] = frameSummaries.join('\\n');
@@ -677,8 +725,11 @@ export function parseRawCandidateFromHtml(
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
+    .replace(/<textarea[\s\S]*?<\/textarea>/gi, '')
+    .replace(/<input\b[^>]*>/gi, '')
     .replace(
-      /<([a-z0-9]+)\b[^>]*(?:hidden\b|aria-hidden=['"]true['"]|display\s*:\s*none|visibility\s*:\s*hidden)[^>]*>[\s\S]*?<\/\1>/gi,
+      /<([a-z0-9]+)\b[^>]*(?:hidden\b|aria-hidden=['"]true['"]|data-secret\b|data-sensitive\b|data-masked\b|display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0\b|font-size\s*:\s*0(?:px|em|rem|%)?|clip\s*:\s*rect\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\)|clip-path\s*:\s*inset\(\s*50%\s*\)|color\s*:\s*([^;"']+)\s*;[^"']*background(?:-color)?\s*:\s*\2)[^>]*>[\s\S]*?<\/\1>/gi,
       '',
     );
 

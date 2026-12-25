@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -13,7 +20,13 @@ import {
 } from 'electron';
 import { buildMcpClientConfigSnippet } from '@intra/mcp';
 import { FixtureModelAdapter, OpenAICompatibleModelAdapter, type ModelAdapter } from '@intra/models';
-import { PermissionGateway, type Principal } from '@intra/permissions';
+import {
+  DeclarativePolicyEngine,
+  JsonLinesAuditExporter,
+  PermissionGateway,
+  type DeclarativePolicyRule,
+  type Principal,
+} from '@intra/permissions';
 import {
   inferTemplateAndDimensions,
   LocalIpcServer,
@@ -145,6 +158,16 @@ function saveEncryptedPairedClients(filePath: string, clients: StoredPairedClien
   writeFileSync(filePath, JSON.stringify({ encryptedBase64 }, null, 2), 'utf8');
 }
 
+function loadEnterprisePolicyRules(filePath: string): DeclarativePolicyRule[] {
+  if (!existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+    return Array.isArray(parsed) ? (parsed as DeclarativePolicyRule[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function buildModelAdapter(settings: PersistedSettingsFile): ModelAdapter {
   const apiKey = decryptApiKey(settings);
   if (settings.mode === 'byok' && settings.baseUrl && settings.modelId) {
@@ -232,6 +255,8 @@ async function createMainWindow(): Promise<void> {
   const userDataDir = app.getPath('userData');
   const settingsPath = path.join(userDataDir, 'model-settings.json');
   const pairedClientsPath = path.join(userDataDir, 'paired-clients.enc.json');
+  const policyRulesPath = path.join(userDataDir, 'policy-rules.json');
+  const auditStreamPath = path.join(userDataDir, 'audit-stream.jsonl');
   const socketPath = path.join(userDataDir, 'intra-runtime.sock');
   const mcpCliScriptPath = resolveMcpCliScriptPath();
   const quotedCli = JSON.stringify(mcpCliScriptPath);
@@ -240,7 +265,17 @@ async function createMainWindow(): Promise<void> {
 
   let currentSettings = loadSettings(settingsPath);
   const store = await createPersistentStore(userDataDir);
-  const permissions = new PermissionGateway();
+  const policyEngine = new DeclarativePolicyEngine(loadEnterprisePolicyRules(policyRulesPath));
+  const auditExporter = new JsonLinesAuditExporter((jsonLine) => {
+    try {
+      mkdirSync(path.dirname(auditStreamPath), { recursive: true });
+      appendFileSync(auditStreamPath, `${jsonLine}\n`, 'utf8');
+      chmodSync(auditStreamPath, 0o600);
+    } catch {
+      // Best-effort local JSONL SIEM stream; never crashes approval path
+    }
+  });
+  const permissions = new PermissionGateway({ policyEngine, auditExporter });
 
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -266,6 +301,7 @@ async function createMainWindow(): Promise<void> {
     if (!isQuitting && process.platform === 'darwin') {
       e.preventDefault();
       // Wipe any unapproved ephemeral candidate previews on window hide
+      ipcServer?.broker.wipeUnapprovedCandidates();
       mainWindow?.hide();
     }
   });
@@ -283,7 +319,11 @@ async function createMainWindow(): Promise<void> {
       lockedRequests,
       activePreview: firstWaiting ? broker!.getCandidatePreview(firstWaiting.requestId) : null,
       deliveryAudits: broker?.listDeliveryAudits().slice(0, 30) ?? [],
+      activityFeed: broker?.listActivityFeed(30) ?? [],
       funnelMetrics: broker?.getFunnelMetrics(),
+      policyRuleCount: policyEngine.listRules().length,
+      registeredProfileCount: broker?.getRegisteredProfileCount() ?? 0,
+      frozen: broker?.isFrozen() ?? false,
       pairClaudeCmd,
       pairCursorCmd,
       lastPairedConfigJson,
@@ -356,7 +396,18 @@ async function createMainWindow(): Promise<void> {
       const activeTab = activeTabId ? tabManager?.getTabInfo(activeTabId) : undefined;
       if (activeTab && !activeTab.isNewTab) {
         try {
-          await ipcServer?.broker.prepareCandidatePreview(req.requestId, activeTab.id);
+          const preview = await ipcServer?.broker.prepareCandidatePreview(
+            req.requestId,
+            activeTab.id,
+          );
+          if (preview?.payload) {
+            void tabManager!.setAirlockOverlay(
+              activeTab.id,
+              'auto',
+              undefined,
+              preview.recipient,
+            );
+          }
         } catch {
           // Let user select tab manually in UI
         }
@@ -400,9 +451,9 @@ async function createMainWindow(): Promise<void> {
     };
   });
 
-  handleTrusted('tabs:create', (e, url?: string) => {
+  handleTrusted('tabs:create', (e, url?: string, partition?: string) => {
     assertTrustedSender(e);
-    return tabManager!.createTab(url || NEWTAB_URL, { activate: true });
+    return tabManager!.createTab(url || NEWTAB_URL, { activate: true, partition });
   });
 
   handleTrusted('tabs:openBenchmarkSample', (e) => {
@@ -474,6 +525,14 @@ async function createMainWindow(): Promise<void> {
     assertTrustedSender(e);
     tabManager!.setViewportBounds(bounds);
   });
+
+  handleTrusted(
+    'tabs:setAirlockOverlay',
+    (e, tabId: string, mode: 'auto' | 'landmark' | 'clear') => {
+      assertTrustedSender(e);
+      return tabManager!.setAirlockOverlay(tabId, mode);
+    },
+  );
 
   handleTrusted('tabs:focusQuote', (e, sourceId: string, exactText?: string) => {
     assertTrustedSender(e);
@@ -749,10 +808,26 @@ async function createMainWindow(): Promise<void> {
     return ok;
   });
 
-  handleTrusted('ac:preparePreview', (e, requestId: string, tabId: string) => {
-    assertTrustedSender(e);
-    return ipcServer!.broker.prepareCandidatePreview(requestId, tabId);
-  });
+  handleTrusted(
+    'ac:preparePreview',
+    async (e, requestId: string, tabId: string, mode?: 'auto' | 'landmark') => {
+      assertTrustedSender(e);
+      const preview = await ipcServer!.broker.prepareCandidatePreview(requestId, tabId, undefined, {
+        extractionMode: mode ?? 'auto',
+      });
+      if (preview.payload) {
+        void tabManager!.setAirlockOverlay(
+          tabId,
+          mode === 'landmark' ? 'landmark' : 'auto',
+          undefined,
+          preview.recipient,
+        );
+      } else {
+        void tabManager!.setAirlockOverlay(tabId, 'clear');
+      }
+      return preview;
+    },
+  );
 
   handleTrusted('ac:updateFields', (e, requestId: string, selectedFieldKeys: string[]) => {
     assertTrustedSender(e);
@@ -764,18 +839,34 @@ async function createMainWindow(): Promise<void> {
     return ipcServer!.broker.checkCandidateFreshness(requestId);
   });
 
-  handleTrusted('ac:approveOnce', (e, requestId: string, previewHash: string) => {
+  handleTrusted('ac:approveOnce', async (e, requestId: string, previewHash: string) => {
     assertTrustedSender(e);
-    return ipcServer!.broker.approveOnce(requestId, previewHash);
+    const res = await ipcServer!.broker.approveOnce(requestId, previewHash);
+    const activeId = tabManager?.getActiveTabId();
+    if (activeId) void tabManager!.setAirlockOverlay(activeId, 'clear');
+    return res;
   });
 
   handleTrusted(
     'ac:rejectOrStop',
     (e, requestId: string, mode: 'rejected' | 'cancelled' = 'rejected') => {
       assertTrustedSender(e);
+      const activeId = tabManager?.getActiveTabId();
+      if (activeId) void tabManager!.setAirlockOverlay(activeId, 'clear');
       return ipcServer!.broker.rejectOrStopByUser(requestId, mode);
     },
   );
+
+  handleTrusted('ac:setFrozen', async (e, frozen: boolean) => {
+    assertTrustedSender(e);
+    const res = ipcServer!.broker.setFrozen(frozen);
+    if (frozen) {
+      const activeId = tabManager?.getActiveTabId();
+      if (activeId) await tabManager!.setAirlockOverlay(activeId, 'clear');
+    }
+    broadcastAccessControl();
+    return res;
+  });
 
   handleTrusted('ac:locateEvidence', (e, evidenceId: string) => {
     assertTrustedSender(e);

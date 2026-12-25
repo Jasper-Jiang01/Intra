@@ -110,7 +110,18 @@ export function buildDomCaptureScript(): string {
         style.display === 'none' ||
         style.visibility === 'hidden' ||
         style.opacity === '0' ||
-        style.fontSize === '0px'
+        style.fontSize === '0px' ||
+        style.clip === 'rect(0px, 0px, 0px, 0px)' ||
+        style.clipPath === 'inset(50%)'
+      ) {
+        return true;
+      }
+      if (
+        style.color &&
+        style.backgroundColor &&
+        style.color === style.backgroundColor &&
+        style.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+        style.backgroundColor !== 'transparent'
       ) {
         return true;
       }
@@ -345,5 +356,117 @@ export function buildDomHighlightQuoteScript(exactText: string): string {
     }, 4500);
 
     return { found: true };
+  })()`;
+}
+
+/**
+ * Builds the in-page visual Airlock overlay script executed in Electron's Isolated World.
+ * Outlines included extraction targets in emerald dashed borders and excluded chrome/secrets
+ * in subtle red dashed overlays so human reviewers can verify isolation boundaries at a glance.
+ */
+export function buildDomAirlockOverlayScript(options: {
+  mode: 'auto' | 'landmark' | 'clear';
+  fieldSelectors?: string[];
+  agentLabel?: string;
+}): string {
+  const mode = JSON.stringify(options.mode);
+  const agentLabel = JSON.stringify((options.agentLabel ?? 'External Agent').slice(0, 32));
+  const selectors = JSON.stringify(
+    options.fieldSelectors ?? [
+      '[data-intra-field]',
+      '.exception-type',
+      '.exception-message',
+      '[data-testid="stacktrace-section"]',
+      '[data-testid="tags-section"]',
+    ],
+  );
+
+  return `(() => {
+    const mode = ${mode};
+    const agentLabel = ${agentLabel};
+    const fieldSelectors = ${selectors};
+
+    const oldStyle = document.getElementById('intra-airlock-overlay-style');
+    if (oldStyle) oldStyle.remove();
+    const oldBadge = document.getElementById('intra-airlock-scan-badge');
+    if (oldBadge) oldBadge.remove();
+    document.querySelectorAll('[data-intra-airlock-zone]').forEach((el) => {
+      el.removeAttribute('data-intra-airlock-zone');
+    });
+
+    if (mode === 'clear') {
+      return { includedCount: 0, excludedCount: 0 };
+    }
+
+    const style = document.createElement('style');
+    style.id = 'intra-airlock-overlay-style';
+    style.textContent =
+      '@keyframes intraAirlockPulse { 0%, 100% { outline-color: rgba(16, 185, 129, 0.95); background-color: rgba(16, 185, 129, 0.08); } 50% { outline-color: rgba(16, 185, 129, 0.45); background-color: rgba(16, 185, 129, 0.03); } }' +
+      '[data-intra-airlock-zone="include"] { outline: 2px dashed #10b981 !important; outline-offset: 2px !important; background-color: rgba(16, 185, 129, 0.07) !important; animation: intraAirlockPulse 2.2s ease-in-out infinite !important; }' +
+      '[data-intra-airlock-zone="exclude"] { outline: 1.5px dashed rgba(239, 68, 68, 0.65) !important; outline-offset: 1px !important; background-color: rgba(239, 68, 68, 0.05) !important; }';
+    (document.head || document.documentElement).appendChild(style);
+
+    const excludeSelector =
+      'nav, aside, [role="navigation"], [role="tree"], .doc-sidebar, .workspace-sidebar, .catalog-tree, input, textarea, [data-testid="request-section"], [data-secret], [data-sensitive]';
+    let excludedCount = 0;
+    document.querySelectorAll(excludeSelector).forEach((el) => {
+      if (el && el.nodeType === 1) {
+        el.setAttribute('data-intra-airlock-zone', 'exclude');
+        excludedCount += 1;
+      }
+    });
+
+    let includedCount = 0;
+    if (mode === 'landmark') {
+      const candidates = Array.from(
+        document.querySelectorAll('main, [role="main"], [role="dialog"], article')
+      ).filter((el) => el.getAttribute('data-intra-airlock-zone') !== 'exclude');
+      const topRoots = candidates.filter(
+        (el) => !candidates.some((other) => other !== el && other.contains(el))
+      );
+      for (const el of topRoots) {
+        el.setAttribute('data-intra-airlock-zone', 'include');
+        includedCount += 1;
+      }
+    } else {
+      const seen = new Set();
+      for (const sel of fieldSelectors) {
+        try {
+          document.querySelectorAll(sel).forEach((el) => {
+            if (!el || seen.has(el) || el.getAttribute('data-intra-airlock-zone') === 'exclude') {
+              return;
+            }
+            seen.add(el);
+            el.setAttribute('data-intra-airlock-zone', 'include');
+            includedCount += 1;
+          });
+        } catch (_e) {}
+      }
+    }
+
+    if (document.body) {
+      const badge = document.createElement('div');
+      badge.id = 'intra-airlock-scan-badge';
+      badge.textContent = '✦ ' + agentLabel + ' 正在查看此页 · 绿框为可见范围，红框已保护';
+      Object.assign(badge.style, {
+        position: 'fixed',
+        top: '12px',
+        right: '14px',
+        zIndex: '2147483647',
+        pointerEvents: 'none',
+        background: '#052e16',
+        color: '#dcfce7',
+        border: '1px solid #10b981',
+        padding: '6px 12px',
+        borderRadius: '999px',
+        fontSize: '12px',
+        fontWeight: '600',
+        fontFamily: '-apple-system, BlinkMacSystemFont, sans-serif',
+        boxShadow: '0 8px 20px rgba(0, 0, 0, 0.18)',
+      });
+      document.body.appendChild(badge);
+    }
+
+    return { includedCount, excludedCount };
   })()`;
 }

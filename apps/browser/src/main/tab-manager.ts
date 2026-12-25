@@ -1,13 +1,18 @@
 import { createHash } from 'node:crypto';
 import { BrowserWindow, session, WebContentsView } from 'electron';
 import {
+  buildDomAirlockOverlayScript,
   buildDomCaptureScript,
   buildDomErrorExtractScript,
   buildDomHighlightQuoteScript,
+  buildDomSemanticLandmarkScript,
+  classifyExtractionFailure,
   DEFAULT_ERROR_EXTRACTOR_PROFILE,
   finalizeErrorRecordExtraction,
+  finalizeSemanticLandmarkExtraction,
   locateQuoteInText,
   sanitizeUrl,
+  waitForStableExtraction,
   type BrowserEngine,
   type CapturedPage,
   type ControlledTabSummary,
@@ -15,6 +20,7 @@ import {
   type ErrorRecordExtractionResult,
   type QuoteMatch,
   type RawDomErrorCandidate,
+  type RawDomLandmarkCandidate,
 } from '@intra/browser-engine';
 import type { BrowserTabInfo, ViewportBounds } from '../shared/ipc-types.ts';
 
@@ -23,6 +29,7 @@ export const NEWTAB_URL = 'intra://newtab';
 interface ManagedTab {
   id: string;
   view: WebContentsView;
+  partition: string;
   title: string;
   url: string;
   faviconUrl?: string;
@@ -31,7 +38,8 @@ interface ManagedTab {
   leasedByAgents: Set<string>;
 }
 
-const BROWSING_PARTITION = 'persist:intra-browsing';
+const DEFAULT_BROWSING_PARTITION = 'persist:intra-browsing';
+const INTRA_ISOLATED_WORLD_ID = 9471;
 const TAINT_HEADER_NAMES = new Set([
   'authorization',
   'cookie',
@@ -42,6 +50,23 @@ const TAINT_HEADER_NAMES = new Set([
 ]);
 const MAX_HEADER_TAINTS_PER_TAB = 64;
 
+function normalizePartition(workspace?: string): string {
+  if (!workspace) return DEFAULT_BROWSING_PARTITION;
+  const trimmed = workspace.trim();
+  if (!trimmed) return DEFAULT_BROWSING_PARTITION;
+  if (trimmed.startsWith('persist:intra-')) {
+    const suffix = trimmed.slice('persist:intra-'.length);
+    if (/^[a-z0-9_-]{1,32}$/i.test(suffix)) {
+      return `persist:intra-${suffix.toLowerCase()}`;
+    }
+    return DEFAULT_BROWSING_PARTITION;
+  }
+  if (/^[a-z0-9_-]{1,32}$/i.test(trimmed)) {
+    return `persist:intra-${trimmed.toLowerCase()}`;
+  }
+  return DEFAULT_BROWSING_PARTITION;
+}
+
 export class ElectronTabManager implements BrowserEngine {
   private readonly win: BrowserWindow;
   private readonly tabs = new Map<string, ManagedTab>();
@@ -50,12 +75,20 @@ export class ElectronTabManager implements BrowserEngine {
   private tabSeq = 0;
   private bounds: ViewportBounds = { x: 0, y: 88, width: 1000, height: 640, visible: true };
   private readonly onChange: () => void;
-  private sessionConfigured = false;
+  private readonly configuredPartitions = new Set<string>();
 
   constructor(win: BrowserWindow, onChange: () => void) {
     this.win = win;
     this.onChange = onChange;
-    this.configureBrowsingSession();
+    this.configureBrowsingSession(DEFAULT_BROWSING_PARTITION);
+  }
+
+  private executeInIsolatedWorld<T>(wc: Electron.WebContents, code: string): Promise<T> {
+    return wc.executeJavaScriptInIsolatedWorld(
+      INTRA_ISOLATED_WORLD_ID,
+      [{ code }],
+      true,
+    ) as Promise<T>;
   }
 
   private recordHeaderTaint(webContentsId: number | undefined, rawValue: string): void {
@@ -74,10 +107,10 @@ export class ElectronTabManager implements BrowserEngine {
     bucket.add(trimmed);
   }
 
-  private configureBrowsingSession(): void {
-    if (this.sessionConfigured) return;
-    this.sessionConfigured = true;
-    const browsingSession = session.fromPartition(BROWSING_PARTITION);
+  private configureBrowsingSession(partition: string): void {
+    if (this.configuredPartitions.has(partition)) return;
+    this.configuredPartitions.add(partition);
+    const browsingSession = session.fromPartition(partition);
 
     // Deny sensitive hardware/ambient permissions by default
     browsingSession.setPermissionRequestHandler((_wc, _permission, callback) => {
@@ -115,19 +148,50 @@ export class ElectronTabManager implements BrowserEngine {
       }
       callback({ cancel: false });
     });
+
+    // Capture response-side Set-Cookie secrets purely in memory as active session taints.
+    browsingSession.webRequest.onHeadersReceived((details, callback) => {
+      const responseHeaders = details.responseHeaders;
+      if (responseHeaders) {
+        for (const [headerName, headerVal] of Object.entries(responseHeaders)) {
+          if (headerName.toLowerCase() !== 'set-cookie') continue;
+          const values = Array.isArray(headerVal) ? headerVal : [String(headerVal ?? '')];
+          for (const rawCookie of values) {
+            const eqIdx = rawCookie.indexOf('=');
+            if (eqIdx === -1) continue;
+            const semiIdx = rawCookie.indexOf(';', eqIdx + 1);
+            const cookieVal = (
+              semiIdx === -1 ? rawCookie.slice(eqIdx + 1) : rawCookie.slice(eqIdx + 1, semiIdx)
+            ).trim();
+            if (cookieVal.length >= 8) {
+              this.recordHeaderTaint(details.webContentsId, cookieVal);
+            }
+          }
+        }
+      }
+      callback({ cancel: false });
+    });
   }
 
   createTab(
     initialUrl: string = NEWTAB_URL,
-    options?: { selected?: boolean; activate?: boolean; customId?: string; title?: string },
+    options?: {
+      selected?: boolean;
+      activate?: boolean;
+      customId?: string;
+      title?: string;
+      partition?: string;
+    },
   ): BrowserTabInfo {
     this.tabSeq += 1;
     const id = options?.customId ?? `tab_${this.tabSeq}`;
     const isStartNewTab = !initialUrl || initialUrl === NEWTAB_URL;
+    const partition = normalizePartition(options?.partition);
+    this.configureBrowsingSession(partition);
 
     const view = new WebContentsView({
       webPreferences: {
-        partition: BROWSING_PARTITION,
+        partition,
         nodeIntegration: false,
         contextIsolation: true,
         sandbox: true,
@@ -139,6 +203,7 @@ export class ElectronTabManager implements BrowserEngine {
     const managed: ManagedTab = {
       id,
       view,
+      partition,
       title: options?.title ?? (isStartNewTab ? '新标签页' : '加载中…'),
       url: isStartNewTab ? NEWTAB_URL : initialUrl,
       docSeq: 1,
@@ -426,6 +491,7 @@ export class ElectronTabManager implements BrowserEngine {
       sanitizedUrl: isNewTab ? NEWTAB_URL : sanitizeUrl(liveUrl),
       faviconUrl: isNewTab ? undefined : managed.faviconUrl,
       isNewTab,
+      partition: managed.partition,
       documentVersion: `doc_v${managed.docSeq}`,
       isLoading: !isNewTab && !wc.isDestroyed() && wc.isLoading(),
       canGoBack: !isNewTab && !wc.isDestroyed() && wc.navigationHistory.canGoBack(),
@@ -505,11 +571,11 @@ export class ElectronTabManager implements BrowserEngine {
       });
     }
 
-    const extracted = (await wc.executeJavaScript(buildDomCaptureScript(), true)) as {
+    const extracted = await this.executeInIsolatedWorld<{
       title: string;
       visibleText: string;
       authWallDetected?: boolean;
-    };
+    }>(wc, buildDomCaptureScript());
 
     const info = this.toTabInfo(managed);
     const contentHash = createHash('sha256')
@@ -541,10 +607,10 @@ export class ElectronTabManager implements BrowserEngine {
     this.activateTab(sourceId);
     if (exactText) {
       try {
-        const res = (await managed.view.webContents.executeJavaScript(
+        const res = await this.executeInIsolatedWorld<{ found?: boolean }>(
+          managed.view.webContents,
           buildDomHighlightQuoteScript(exactText),
-          true,
-        )) as { found?: boolean };
+        );
         return Boolean(res?.found);
       } catch {
         return false;
@@ -569,7 +635,7 @@ export class ElectronTabManager implements BrowserEngine {
     const info = this.toTabInfo(managed);
     if (info.url.startsWith('http://') || info.url.startsWith('https://')) {
       try {
-        const browsingSession = session.fromPartition(BROWSING_PARTITION);
+        const browsingSession = session.fromPartition(managed.partition);
         const cookies = await browsingSession.cookies.get({ url: info.url });
         for (const c of cookies) {
           if (c.value && c.value.length >= 8) {
@@ -608,18 +674,100 @@ export class ElectronTabManager implements BrowserEngine {
       });
     }
 
-    const raw = (await wc.executeJavaScript(
-      buildDomErrorExtractScript(profile),
-      true,
-    )) as RawDomErrorCandidate;
-    const info = this.toTabInfo(managed);
-    const sessionTaints = await this.getSessionTaints(sourceId);
-    return finalizeErrorRecordExtraction({
-      raw,
-      url: info.url,
-      documentVersion: info.documentVersion,
-      profile,
-      sessionTaints,
-    });
+    const { result } = await waitForStableExtraction<ErrorRecordExtractionResult>(
+      async () => {
+        const raw = await this.executeInIsolatedWorld<RawDomErrorCandidate>(
+          wc,
+          buildDomErrorExtractScript(profile),
+        );
+        const info = this.toTabInfo(managed);
+        const sessionTaints = await this.getSessionTaints(sourceId);
+        return finalizeErrorRecordExtraction({
+          raw,
+          url: info.url,
+          documentVersion: info.documentVersion,
+          profile,
+          sessionTaints,
+        });
+      },
+      {
+        maxAttempts: 3,
+        intervalMs: 250,
+        shouldRetry: (res) => !res.ok && classifyExtractionFailure(res.errorCode) === 'transient',
+      },
+    );
+    return result;
+  }
+
+  async setAirlockOverlay(
+    sourceId: string,
+    mode: 'auto' | 'landmark' | 'clear',
+    fieldSelectors?: string[],
+    agentLabel?: string,
+  ): Promise<{ includedCount: number; excludedCount: number }> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return { includedCount: 0, excludedCount: 0 };
+    }
+    try {
+      const res = await this.executeInIsolatedWorld<{
+        includedCount?: number;
+        excludedCount?: number;
+      }>(
+        managed.view.webContents,
+        buildDomAirlockOverlayScript({ mode, fieldSelectors, agentLabel }),
+      );
+      return {
+        includedCount: res?.includedCount ?? 0,
+        excludedCount: res?.excludedCount ?? 0,
+      };
+    } catch {
+      return { includedCount: 0, excludedCount: 0 };
+    }
+  }
+
+  async extractSemanticLandmark(sourceId: string): Promise<ErrorRecordExtractionResult> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return {
+        ok: false,
+        errorCode: 'TAB_UNAVAILABLE',
+        message: '请先在 Intra 中选择或打开一个网页标签页。',
+      };
+    }
+
+    const wc = managed.view.webContents;
+    if (wc.isLoading()) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3500);
+        wc.once('did-stop-loading', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
+    const { result } = await waitForStableExtraction<ErrorRecordExtractionResult>(
+      async () => {
+        const raw = await this.executeInIsolatedWorld<RawDomLandmarkCandidate>(
+          wc,
+          buildDomSemanticLandmarkScript(),
+        );
+        const info = this.toTabInfo(managed);
+        const sessionTaints = await this.getSessionTaints(sourceId);
+        return finalizeSemanticLandmarkExtraction({
+          raw,
+          url: info.url,
+          documentVersion: info.documentVersion,
+          sessionTaints,
+        });
+      },
+      {
+        maxAttempts: 3,
+        intervalMs: 250,
+        shouldRetry: (res) => !res.ok && classifyExtractionFailure(res.errorCode) === 'transient',
+      },
+    );
+    return result;
   }
 }

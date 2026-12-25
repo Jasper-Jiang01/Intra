@@ -6,6 +6,8 @@ import {
   discoverIntraSocketPath,
   installMcpConfig,
   IntraMcpServer,
+  renderCliHelp,
+  renderIntraSkillGuide,
   sendRawUnixSocketRpc,
 } from './index.ts';
 
@@ -76,6 +78,10 @@ if (subcommand === 'pair') {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   });
+} else if (subcommand === 'skill') {
+  process.stdout.write(`${renderIntraSkillGuide()}\n`);
+} else if (subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
+  process.stdout.write(`${renderCliHelp()}\n`);
 } else if (subcommand === 'print-config') {
   const socketPath = readFlag('--socket') ?? discoverIntraSocketPath();
   const token = readFlag('--token') ?? '<RUN_intra-mcp_pair_OR_CONFIRM_IN_INTRA>';

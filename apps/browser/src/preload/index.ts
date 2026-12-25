@@ -12,7 +12,7 @@ import type { ComparePlansConstraints, RuntimeEvent, TaskTemplate } from '@intra
 const api: IntraBridgeApi = {
   tabs: {
     list: () => ipcRenderer.invoke('tabs:list'),
-    create: (url?: string) => ipcRenderer.invoke('tabs:create', url),
+    create: (url?: string, partition?: string) => ipcRenderer.invoke('tabs:create', url, partition),
     openBenchmarkSample: () => ipcRenderer.invoke('tabs:openBenchmarkSample'),
     openErrorConsoleSample: () => ipcRenderer.invoke('tabs:openErrorConsoleSample'),
     close: (tabId: string) => ipcRenderer.invoke('tabs:close', tabId),
@@ -25,6 +25,8 @@ const api: IntraBridgeApi = {
     toggleSelected: (tabId: string) => ipcRenderer.invoke('tabs:toggleSelected', tabId),
     setViewportBounds: (bounds: ViewportBounds) =>
       ipcRenderer.invoke('tabs:setViewportBounds', bounds),
+    setAirlockOverlay: (tabId: string, mode: 'auto' | 'landmark' | 'clear') =>
+      ipcRenderer.invoke('tabs:setAirlockOverlay', tabId, mode),
     focusQuote: (sourceId: string, exactText?: string) =>
       ipcRenderer.invoke('tabs:focusQuote', sourceId, exactText),
     onUpdated: (
@@ -93,8 +95,8 @@ const api: IntraBridgeApi = {
     confirmPairing: (pairingId: string, approved: boolean) =>
       ipcRenderer.invoke('ac:confirmPairing', pairingId, approved),
     revokeClient: (clientId: string) => ipcRenderer.invoke('ac:revokeClient', clientId),
-    preparePreview: (requestId: string, tabId: string) =>
-      ipcRenderer.invoke('ac:preparePreview', requestId, tabId),
+    preparePreview: (requestId: string, tabId: string, mode?: 'auto' | 'landmark') =>
+      ipcRenderer.invoke('ac:preparePreview', requestId, tabId, mode),
     updateFields: (requestId: string, selectedFieldKeys: string[]) =>
       ipcRenderer.invoke('ac:updateFields', requestId, selectedFieldKeys),
     checkFreshness: (requestId: string) =>
@@ -109,6 +111,7 @@ const api: IntraBridgeApi = {
       ipcRenderer.invoke('ac:pauseForLogin', requestId),
     exportDiagnostics: () => ipcRenderer.invoke('ac:exportDiagnostics'),
     clearLocalRecords: () => ipcRenderer.invoke('ac:clearLocalRecords'),
+    setFrozen: (frozen: boolean) => ipcRenderer.invoke('ac:setFrozen', frozen),
     triggerSimulatedRead: () => ipcRenderer.invoke('ac:triggerSimulatedRead'),
     onStateUpdated: (cb: (state: AccessControlStateView) => void) => {
       const listener = (_e: Electron.IpcRendererEvent, state: AccessControlStateView) =>

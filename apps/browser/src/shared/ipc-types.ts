@@ -1,4 +1,5 @@
 import type {
+  AgentActivityStep,
   Artifact,
   CandidatePreviewView,
   ComparePlansConstraints,
@@ -22,6 +23,7 @@ export interface BrowserTabInfo {
   sanitizedUrl: string;
   faviconUrl?: string;
   isNewTab: boolean;
+  partition?: string;
   documentVersion: string;
   isLoading: boolean;
   canGoBack: boolean;
@@ -70,7 +72,11 @@ export interface AccessControlStateView {
   lockedRequests: ReadRequestSummary[];
   activePreview: CandidatePreviewView | null;
   deliveryAudits: DeliveryAuditRecord[];
+  activityFeed?: AgentActivityStep[];
   funnelMetrics?: OnboardingFunnelMetrics;
+  policyRuleCount?: number;
+  registeredProfileCount?: number;
+  frozen?: boolean;
   pairClaudeCmd: string;
   pairCursorCmd: string;
   lastPairedConfigJson?: string;
@@ -84,7 +90,7 @@ export interface TaskListEntry {
 export interface IntraBridgeApi {
   tabs: {
     list: () => Promise<{ tabs: BrowserTabInfo[]; activeTabId: string | null }>;
-    create: (url?: string) => Promise<BrowserTabInfo>;
+    create: (url?: string, partition?: string) => Promise<BrowserTabInfo>;
     openBenchmarkSample: () => Promise<BrowserTabInfo[]>;
     openErrorConsoleSample: () => Promise<BrowserTabInfo>;
     close: (tabId: string) => Promise<void>;
@@ -95,6 +101,10 @@ export interface IntraBridgeApi {
     reload: (tabId: string) => Promise<void>;
     toggleSelected: (tabId: string) => Promise<BrowserTabInfo[]>;
     setViewportBounds: (bounds: ViewportBounds) => Promise<void>;
+    setAirlockOverlay: (
+      tabId: string,
+      mode: 'auto' | 'landmark' | 'clear',
+    ) => Promise<{ includedCount: number; excludedCount: number }>;
     focusQuote: (sourceId: string, exactText?: string) => Promise<boolean>;
     onUpdated: (
       cb: (payload: { tabs: BrowserTabInfo[]; activeTabId: string | null }) => void,
@@ -146,7 +156,11 @@ export interface IntraBridgeApi {
       approved: boolean,
     ) => Promise<{ approved: boolean; mcpConfigJson?: string }>;
     revokeClient: (clientId: string) => Promise<boolean>;
-    preparePreview: (requestId: string, tabId: string) => Promise<CandidatePreviewView>;
+    preparePreview: (
+      requestId: string,
+      tabId: string,
+      mode?: 'auto' | 'landmark',
+    ) => Promise<CandidatePreviewView>;
     updateFields: (
       requestId: string,
       selectedFieldKeys: string[],
@@ -166,6 +180,7 @@ export interface IntraBridgeApi {
     pauseForLogin: (requestId: string) => Promise<boolean>;
     exportDiagnostics: () => Promise<{ saved: boolean; filePath?: string }>;
     clearLocalRecords: () => Promise<void>;
+    setFrozen: (frozen: boolean) => Promise<{ frozen: boolean; wipedRequests: number }>;
     triggerSimulatedRead: () => Promise<{ ok: boolean; message?: string }>;
     onStateUpdated: (cb: (state: AccessControlStateView) => void) => () => void;
   };

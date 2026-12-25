@@ -105,6 +105,8 @@ importers:
 
   packages/browser-engine: {}
 
+  packages/mcp-server: {}
+
   packages/models: {}
 
   packages/permissions: {}

@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { PermissionError, toBrowserResourceUri, type Principal } from '@intra/permissions';
 import {
@@ -66,6 +67,14 @@ export interface LocalIpcServerOptions {
    * Enforces explicit client pairing credentials on all external read/delivery methods (`T13`).
    */
   requireAuthToken?: boolean;
+  /**
+   * Maximum byte length accepted for a single newline-delimited IPC frame. Defaults to 256 KiB.
+   */
+  maxLineBytes?: number;
+  /**
+   * Optional host peer authorization hook executed when a local client connects to the Unix socket.
+   */
+  authorizeSocketPeer?: (socket: net.Socket) => boolean;
   onApprovalRequired?: (req: ExternalApprovalHookRequest) => Promise<boolean>;
   onPairingRequested?: (req: PendingPairingRequest) => void;
   onReadRequested?: (req: ReadRequestSummary) => void;
@@ -100,26 +109,21 @@ export class LocalIpcServer {
 
   async start(): Promise<void> {
     const { socketPath } = this.options;
-    mkdirSync(path.dirname(socketPath), { recursive: true });
+    const socketDir = path.dirname(socketPath);
+    mkdirSync(socketDir, { recursive: true });
+    if (socketDir !== '/tmp' && socketDir !== os.tmpdir()) {
+      try {
+        chmodSync(socketDir, 0o700);
+      } catch {
+        // Ignore chmod errors on non-POSIX filesystems
+      }
+    }
     if (existsSync(socketPath)) {
       unlinkSync(socketPath);
     }
 
     this.server = net.createServer((socket) => {
-      let buffer = '';
-      socket.setEncoding('utf8');
-      socket.on('data', (chunk) => {
-        buffer += chunk;
-        let newlineIdx = buffer.indexOf('\n');
-        while (newlineIdx !== -1) {
-          const line = buffer.slice(0, newlineIdx).trim();
-          buffer = buffer.slice(newlineIdx + 1);
-          if (line) {
-            void this.handleLine(line, socket);
-          }
-          newlineIdx = buffer.indexOf('\n');
-        }
-      });
+      this.attachSocket(socket);
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -147,6 +151,55 @@ export class LocalIpcServer {
         // Ignore cleanup race
       }
     }
+  }
+
+  attachSocket(socket: net.Socket): void {
+    const maxLineBytes = this.options.maxLineBytes ?? 256 * 1024;
+    if (this.options.authorizeSocketPeer && !this.options.authorizeSocketPeer(socket)) {
+      const denied: IpcRpcResponse = {
+        id: 'unknown',
+        ok: false,
+        error: { code: 'PERMISSION_DENIED', message: 'Access denied for requested action.' },
+      };
+      socket.write(`${JSON.stringify(denied)}\n`);
+      socket.end();
+      return;
+    }
+
+    let buffer = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      let newlineIdx = buffer.indexOf('\n');
+      if (newlineIdx === -1 && Buffer.byteLength(buffer, 'utf8') > maxLineBytes) {
+        const tooLarge: IpcRpcResponse = {
+          id: 'unknown',
+          ok: false,
+          error: { code: 'PAYLOAD_TOO_LARGE', message: 'IPC frame exceeded maximum size.' },
+        };
+        socket.write(`${JSON.stringify(tooLarge)}\n`);
+        socket.destroy();
+        return;
+      }
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx).trim();
+        buffer = buffer.slice(newlineIdx + 1);
+        if (Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+          const tooLarge: IpcRpcResponse = {
+            id: 'unknown',
+            ok: false,
+            error: { code: 'PAYLOAD_TOO_LARGE', message: 'IPC frame exceeded maximum size.' },
+          };
+          socket.write(`${JSON.stringify(tooLarge)}\n`);
+          socket.destroy();
+          return;
+        }
+        if (line) {
+          void this.handleLine(line, socket);
+        }
+        newlineIdx = buffer.indexOf('\n');
+      }
+    });
   }
 
   private async handleLine(line: string, socket: net.Socket): Promise<void> {
@@ -244,7 +297,7 @@ export class LocalIpcServer {
 
       case 'delivery.getResult': {
         const principal = this.resolveCallerPrincipal(req, true);
-        const payload: ApprovedDeliveryPayload = this.broker.consumeApprovedResult(
+        const payload: ApprovedDeliveryPayload = await this.broker.consumeApprovedResult(
           principal,
           String(p.requestId ?? ''),
         );

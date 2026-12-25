@@ -112,6 +112,141 @@ export interface PermissionGatewayOptions {
   auditExporter?: AuditExporter;
 }
 
+export interface DeclarativePolicyRule {
+  id: string;
+  effect: 'allow' | 'deny';
+  principalIds?: string[];
+  actions?: GrantAction[];
+  resourceUriPrefixes?: string[];
+  reason?: string;
+}
+
+/**
+ * Open Core Policy-as-Code engine with strict deny-overrides semantics.
+ * Returns 'deny' if any matching deny rule fires, 'allow' if any matching allow rule fires,
+ * and 'abstain' otherwise (falling back to interactive user grants).
+ */
+export class DeclarativePolicyEngine implements PolicyEngine {
+  private rules: DeclarativePolicyRule[] = [];
+
+  constructor(initialRules: readonly DeclarativePolicyRule[] = []) {
+    this.replaceRules(initialRules);
+  }
+
+  addRule(rule: DeclarativePolicyRule): void {
+    this.rules.push(this.cloneRule(rule));
+  }
+
+  removeRule(ruleId: string): boolean {
+    const before = this.rules.length;
+    this.rules = this.rules.filter((r) => r.id !== ruleId);
+    return this.rules.length < before;
+  }
+
+  listRules(): DeclarativePolicyRule[] {
+    return this.rules.map((r) => this.cloneRule(r));
+  }
+
+  replaceRules(nextRules: readonly DeclarativePolicyRule[]): void {
+    this.rules = nextRules.map((r) => this.cloneRule(r));
+  }
+
+  evaluate(req: GrantCheckRequest): 'allow' | 'deny' | 'abstain' {
+    const reqUri = req.resourceUri ?? toBrowserResourceUri(req.resourceRef);
+    let matchedAllow = false;
+
+    for (const rule of this.rules) {
+      if (
+        rule.principalIds &&
+        rule.principalIds.length > 0 &&
+        !rule.principalIds.includes('*') &&
+        !rule.principalIds.includes(req.principal.id)
+      ) {
+        continue;
+      }
+
+      if (
+        rule.actions &&
+        rule.actions.length > 0 &&
+        !rule.actions.includes(req.action)
+      ) {
+        continue;
+      }
+
+      if (rule.resourceUriPrefixes && rule.resourceUriPrefixes.length > 0) {
+        const matchesPrefix = rule.resourceUriPrefixes.some(
+          (prefix) => prefix === '*' || reqUri.startsWith(prefix),
+        );
+        if (!matchesPrefix) continue;
+      }
+
+      if (rule.effect === 'deny') {
+        return 'deny';
+      }
+      matchedAllow = true;
+    }
+
+    return matchedAllow ? 'allow' : 'abstain';
+  }
+
+  private cloneRule(rule: DeclarativePolicyRule): DeclarativePolicyRule {
+    return {
+      ...rule,
+      ...(rule.principalIds ? { principalIds: [...rule.principalIds] } : {}),
+      ...(rule.actions ? { actions: [...rule.actions] } : {}),
+      ...(rule.resourceUriPrefixes
+        ? { resourceUriPrefixes: [...rule.resourceUriPrefixes] }
+        : {}),
+    };
+  }
+}
+
+const AUDIT_SENSITIVE_TOKEN_RE =
+  /(?:\bBearer\s+\S+|\beyJ[A-Za-z0-9_-]{8,}\.|\bintra_pair_[0-9a-f]{16,}\b|\bsk[-_][A-Za-z0-9_-]{12,}\b|\bghp_[A-Za-z0-9]{16,}\b)/i;
+
+/**
+ * Zero-body JSON Lines audit exporter for SIEM / compliance pipelines.
+ * Emits strictly metadata fields and redacts reason strings if sensitive token patterns appear.
+ */
+export class JsonLinesAuditExporter implements AuditExporter {
+  private readonly sink: (jsonLine: string) => void;
+  private readonly forbiddenSubstrings: readonly string[];
+
+  constructor(
+    sink: (jsonLine: string) => void,
+    options?: { forbiddenSubstrings?: readonly string[] },
+  ) {
+    this.sink = sink;
+    this.forbiddenSubstrings = options?.forbiddenSubstrings ?? [];
+  }
+
+  onAuditRecord(record: AuditRecord): void {
+    let safeReason = record.reason;
+    if (safeReason) {
+      const hasForbidden = this.forbiddenSubstrings.some(
+        (s) => s.length > 0 && safeReason!.includes(s),
+      );
+      if (hasForbidden || AUDIT_SENSITIVE_TOKEN_RE.test(safeReason)) {
+        safeReason = '[REDACTED_REASON]';
+      }
+    }
+
+    const sanitizedRecord: AuditRecord = {
+      id: record.id,
+      timestamp: record.timestamp,
+      principalId: record.principalId,
+      ...(record.taskId !== undefined ? { taskId: record.taskId } : {}),
+      action: record.action,
+      resourceRef: record.resourceRef,
+      ...(record.resourceUri !== undefined ? { resourceUri: record.resourceUri } : {}),
+      decision: record.decision,
+      ...(safeReason !== undefined ? { reason: safeReason } : {}),
+    };
+
+    this.sink(JSON.stringify(sanitizedRecord));
+  }
+}
+
 const INJECTION_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?(previous|prior|above|system)\s+(instructions|prompts|rules)/i,
   /disregard\s+(all\s+)?(previous|prior|system)\s+(instructions|prompts|rules)/i,
@@ -213,6 +348,10 @@ export class PermissionGateway {
       }
     }
     return count;
+  }
+
+  evaluatePolicy(req: GrantCheckRequest): 'allow' | 'deny' | 'abstain' {
+    return this.policyEngine ? this.policyEngine.evaluate(req) : 'abstain';
   }
 
   hasGrant(req: GrantCheckRequest): boolean {
