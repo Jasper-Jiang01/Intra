@@ -459,8 +459,19 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
       const inputType = tag === 'input' ? (typeM?.[1] ?? 'text').toLowerCase() : undefined;
       const ariaM = attrs.match(/\baria-label=['"]([^'"]+)['"]/i);
       const placeholderM = attrs.match(/\bplaceholder=['"]([^'"]+)['"]/i);
+      const titleM = attrs.match(/\btitle=['"]([^'"]+)['"]/i);
       const nameM = attrs.match(/\bname=['"]([^'"]+)['"]/i);
-      const label = (ariaM?.[1] ?? placeholderM?.[1] ?? nameM?.[1] ?? inner).trim().slice(0, 80);
+      const idM = attrs.match(/\bid=['"]([^'"]+)['"]/i);
+      const isFormField = tag === 'input' || tag === 'textarea' || tag === 'select';
+      const label = (
+        ariaM?.[1] ??
+        placeholderM?.[1] ??
+        titleM?.[1] ??
+        nameM?.[1] ??
+        (isFormField ? (idM?.[1] ?? '') : inner)
+      )
+        .trim()
+        .slice(0, 80);
       const role =
         tag === 'button' || inputType === 'submit'
           ? 'button'
@@ -510,7 +521,13 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
       sanitizedUrl: sanitizeUrl(page.url),
       stateFingerprint: `${page.documentVersion}:${contentHash}`,
       visibleText: scrubbedText,
-      refs: refs.map((r) => ({ ...r })),
+      refs: refs.map((r) => ({
+        ...r,
+        name:
+          r.inputType === 'password'
+            ? '[REDACTED_PASSWORD_FIELD]'
+            : sanitizePayloadValue(r.name, { sessionTaints: taints }),
+      })),
       authWallDetected,
     };
   }

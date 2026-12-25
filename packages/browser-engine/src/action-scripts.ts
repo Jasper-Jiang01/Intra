@@ -19,12 +19,13 @@ const SHARED_VISIBLE_INTERACTIVE_PREAMBLE = `
   }
 
   function getLabel(el) {
+    const isFormField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
     const direct =
       el.getAttribute('aria-label') ||
       el.getAttribute('placeholder') ||
       el.getAttribute('title') ||
       el.getAttribute('name') ||
-      (el.tagName === 'INPUT' ? '' : el.textContent || '');
+      (isFormField ? el.getAttribute('id') || '' : el.textContent || '');
     return direct.replace(/\\s+/g, ' ').trim().slice(0, 80);
   }
 

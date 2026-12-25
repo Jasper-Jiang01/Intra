@@ -98,21 +98,18 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
 
       <div className="plan-actions-row">
         {isPaused ? (
-          <Button size="sm" variant="primary" onClick={onResume}>
-            <Play size={11.5} />
-            <span>交还 AI 继续</span>
+          <Button size="sm" variant="primary" icon={<Play size={11.5} />} onClick={onResume}>
+            交还 AI 继续
           </Button>
         ) : (
-          <Button size="sm" variant="secondary" onClick={onTakeOver}>
-            <Hand size={12} />
-            <span>我来接管</span>
+          <Button size="sm" variant="secondary" icon={<Hand size={12} />} onClick={onTakeOver}>
+            我来接管
           </Button>
         )}
 
         {(isRunning || isPaused) && (
-          <Button size="sm" variant="secondary" onClick={onStop}>
-            <Square size={10.5} />
-            <span>停止</span>
+          <Button size="sm" variant="secondary" icon={<Square size={10.5} />} onClick={onStop}>
+            停止
           </Button>
         )}
 

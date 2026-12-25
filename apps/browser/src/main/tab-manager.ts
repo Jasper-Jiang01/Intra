@@ -479,7 +479,7 @@ export class ElectronTabManager implements BrowserEngine {
     if (/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(\/.*)?$/.test(trimmed)) {
       return `https://${trimmed}`;
     }
-    return `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`;
+    return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
   }
 
   private toTabInfo(managed: ManagedTab): BrowserTabInfo {
@@ -807,6 +807,13 @@ export class ElectronTabManager implements BrowserEngine {
       )) ?? [];
     const sessionTaints = await this.getSessionTaints(sourceId);
     const scrubbedText = sanitizePayloadValue(extracted?.visibleText ?? '', { sessionTaints });
+    const sanitizedRefs = refs.map((r) => ({
+      ...r,
+      name:
+        r.inputType === 'password'
+          ? '[REDACTED_PASSWORD_FIELD]'
+          : sanitizePayloadValue(r.name, { sessionTaints }),
+    }));
     const info = this.toTabInfo(managed);
     const contentHash = createHash('sha256')
       .update(scrubbedText)
@@ -819,7 +826,7 @@ export class ElectronTabManager implements BrowserEngine {
       sanitizedUrl: info.sanitizedUrl,
       stateFingerprint: `${info.documentVersion}:${contentHash}`,
       visibleText: scrubbedText,
-      refs,
+      refs: sanitizedRefs,
       authWallDetected: Boolean(extracted?.authWallDetected),
     };
   }

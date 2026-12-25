@@ -514,7 +514,8 @@ const css = /* css */ `
 .ui-ackc__dot circle { fill: var(--aui-surface, var(--ui-ackc-card)); stroke: var(--ui-ackc-rail); stroke-width: 1.5; transition: fill 200ms ease, stroke 200ms ease; }
 .ui-ackc__dot[data-live] circle { fill: var(--ui-ackc-dot); stroke: var(--aui-surface, var(--ui-ackc-card)); }
 .ui-ackc__dot[data-head] circle { fill: var(--ui-ackc-head); stroke: var(--aui-surface, var(--ui-ackc-card)); }
-.ui-ackc__dot[data-status="paused"] circle { fill: var(--ui-ackc-paused-dot); stroke: var(--aui-surface, var(--ui-ackc-card)); }
+.ui-ackc__dot[data-live][data-status="paused"] circle { fill: var(--ui-ackc-paused-dot); stroke: var(--aui-surface, var(--ui-ackc-card)); }
+.ui-ackc__dot:not([data-live])[data-status="paused"] circle { fill: color-mix(in srgb, var(--ui-ackc-paused-dot) 38%, var(--aui-surface, var(--ui-ackc-card))); stroke: var(--ui-ackc-paused-dot); stroke-opacity: 0.4; }
 .ui-ackc__dot { animation: ui-ackc-pop 180ms var(--ui-ackc-ease) both; transform-box: fill-box; transform-origin: center; }
 .ui-ackc__glint { transform-box: fill-box; transform-origin: center; animation: ui-ackc-glint 700ms 120ms ease-in-out both; }
 

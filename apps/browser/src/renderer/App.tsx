@@ -1598,18 +1598,18 @@ export function App() {
                 <Button
                   size="sm"
                   variant="primary"
+                  icon={<Play size={11} />}
                   onClick={() => void window.intra.agentSession.resume()}
                 >
-                  <Play size={11} />
-                  <span>交还继续</span>
+                  交还继续
                 </Button>
                 <Button
                   size="sm"
                   variant="secondary"
+                  icon={<Square size={10.5} />}
                   onClick={() => void window.intra.agentSession.stop()}
                 >
-                  <Square size={10.5} />
-                  <span>停止</span>
+                  停止
                 </Button>
               </div>
             </div>
@@ -1629,18 +1629,18 @@ export function App() {
                 <Button
                   size="sm"
                   variant="secondary"
+                  icon={<Hand size={11.5} />}
                   onClick={() => void window.intra.agentSession.takeOver()}
                 >
-                  <Hand size={11.5} />
-                  <span>我来接管</span>
+                  我来接管
                 </Button>
                 <Button
                   size="sm"
                   variant="secondary"
+                  icon={<Square size={10.5} />}
                   onClick={() => void window.intra.agentSession.stop()}
                 >
-                  <Square size={10.5} />
-                  <span>停止</span>
+                  停止
                 </Button>
               </div>
             </div>
@@ -1688,7 +1688,7 @@ export function App() {
                     className="start-unified-input"
                     value={startInput}
                     onChange={(e) => setStartInput(e.target.value)}
-                    placeholder="输入你想打开的网页地址，例如飞书、Notion、公司内网…"
+                    placeholder="使用 Google 搜索，或输入你想打开的网页地址（如飞书、Notion、公司内网）…"
                   />
 
                   {startInput.trim().length > 0 && (
@@ -1698,7 +1698,7 @@ export function App() {
                           ? '打开'
                           : startIntent === 'url'
                             ? '前往'
-                            : '搜索'}
+                            : 'Google 搜索'}
                       </span>
                       <CornerDownLeft size={12} />
                     </button>

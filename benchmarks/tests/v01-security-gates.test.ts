@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildDomAirlockOverlayScript,
   buildDomErrorExtractScript,
+  buildDomFillRefScript,
   buildDomInteractiveRefsScript,
   buildDomSemanticLandmarkScript,
   classifyExtractionFailure,
@@ -1953,5 +1954,41 @@ at packages/core/src/PermissionGateway.ts:84</pre>
     expect(cleared.steps).toEqual([]);
     expect(cleared.headStepId).toBeUndefined();
     expect(cleared.startedAt).toBeUndefined();
+  });
+
+  it('T38: never leaks unsaved <textarea>/<select>/<input> values into interactive ref labels or fill labels', async () => {
+    const { browserEngine } = createHarness();
+    const html = loadFixture('fixture-error-dashboard-sanitized.html').replace(
+      '</main>',
+      '<select id="env-select"><option>SECRET_ENV_VALUE</option></select></main>',
+    );
+    browserEngine.registerPage({
+      sourceId: 'tab_t38',
+      url: 'https://ops.corp.internal/issues/48291',
+      html,
+      documentVersion: 'doc_v1',
+    });
+
+    const obs = await browserEngine.observePage('tab_t38');
+    const serialized = JSON.stringify(obs.refs);
+    expect(serialized).not.toContain('FAKE_DRAFT_SECRET_999');
+    expect(serialized).not.toContain('FAKE_ADMIN_WEBHOOK_PASS_12345');
+    expect(serialized).not.toContain('草稿待发');
+    expect(serialized).not.toContain('SECRET_ENV_VALUE');
+
+    const textareaRef = obs.refs.find((r) => r.tag === 'textarea');
+    expect(textareaRef).toBeDefined();
+    expect(textareaRef?.locked).toBe(false);
+    expect(textareaRef?.name).toBe('comment-draft');
+
+    const selectRef = obs.refs.find((r) => r.tag === 'select');
+    expect(selectRef).toBeDefined();
+    expect(selectRef?.name).toBe('env-select');
+
+    // Also verify both Isolated World scripts guard INPUT, TEXTAREA, and SELECT against textContent fallback
+    for (const script of [buildDomInteractiveRefsScript(), buildDomFillRefScript(1, 'x')]) {
+      expect(script).toContain("el.tagName === 'TEXTAREA'");
+      expect(script).toContain("el.tagName === 'SELECT'");
+    }
   });
 });
