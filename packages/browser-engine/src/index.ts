@@ -4,9 +4,14 @@ import {
   DEFAULT_ERROR_EXTRACTOR_PROFILE,
   finalizeErrorRecordExtraction,
   parseRawCandidateFromHtml,
+  sanitizePayloadValue,
   type ErrorExtractorProfile,
   type ErrorRecordExtractionResult,
 } from './error-extractor.ts';
+import {
+  classifyInteractiveRefLock,
+  type InteractiveRefEntry,
+} from './page-ref-registry.ts';
 import { extractSemanticLandmarkFromHtml } from './profile-registry.ts';
 
 export interface CapturedPage {
@@ -38,6 +43,16 @@ export interface QuoteMatch {
   suffix: string;
 }
 
+export interface ObservedPageSnapshot {
+  tabId: string;
+  title: string;
+  sanitizedUrl: string;
+  stateFingerprint: string;
+  visibleText: string;
+  refs: InteractiveRefEntry[];
+  authWallDetected: boolean;
+}
+
 export interface BrowserEngine {
   captureVisibleText(sourceId: string, signal?: AbortSignal): Promise<CapturedPage>;
   findQuote(sourceId: string, exactText: string): Promise<QuoteMatch>;
@@ -47,6 +62,29 @@ export interface BrowserEngine {
     url: string,
     options?: { activate?: boolean },
   ): Promise<ControlledTabSummary> | ControlledTabSummary;
+  getActiveTabId?(): string | null;
+  observePage?(sourceId: string): Promise<ObservedPageSnapshot>;
+  navigateControlled?(
+    sourceId: string,
+    url: string,
+  ): Promise<{ tabId: string; sanitizedUrl: string; title: string; documentVersion: string }>;
+  clickRef?(
+    sourceId: string,
+    refNumber: number,
+    actorLabel?: string,
+  ): Promise<{ ok: boolean; label?: string; error?: string }>;
+  fillRef?(
+    sourceId: string,
+    refNumber: number,
+    value: string,
+    actorLabel?: string,
+  ): Promise<{ ok: boolean; label?: string; error?: string }>;
+  scrollPage?(
+    sourceId: string,
+    direction: 'down' | 'up' | 'top' | 'bottom',
+    amount?: number,
+    actorLabel?: string,
+  ): Promise<{ ok: boolean }>;
   acquireTabLease?(sourceId: string, agentId: string): void;
   releaseTabLease?(sourceId: string, agentId: string): void;
   extractErrorRecord?(
@@ -231,9 +269,15 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
   private readonly attempts = new Map<string, number>();
   private readonly leases = new Map<string, Set<string>>();
   private readonly sessionTaints = new Map<string, string[]>();
+  private readonly mockRefsByTab = new Map<string, InteractiveRefEntry[]>();
   private activeSourceId: string | null = null;
   private tabCounter = 0;
   public readonly focusedHistory: Array<{ sourceId: string; exactText?: string }> = [];
+  public readonly actionHistory: Array<{
+    type: 'navigate' | 'click' | 'fill' | 'scroll';
+    sourceId: string;
+    detail: string;
+  }> = [];
 
   registerPage(page: FixturePageInput): void {
     this.pages.set(page.sourceId, { ...page });
@@ -394,6 +438,154 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
     return true;
   }
 
+  getActiveTabId(): string | null {
+    return this.activeSourceId;
+  }
+
+  setMockRefs(sourceId: string, refs: InteractiveRefEntry[]): void {
+    this.mockRefsByTab.set(sourceId, refs.map((r) => ({ ...r })));
+  }
+
+  private extractFixtureRefs(html: string): InteractiveRefEntry[] {
+    const refs: InteractiveRefEntry[] = [];
+    const tagRe = /<(button|input|textarea|select|a)\b([^>]*)>([\s\S]*?)<\/\1>|<input\b([^>]*)\/?>/gi;
+    let seq = 0;
+    let m: RegExpExecArray | null;
+    while ((m = tagRe.exec(html)) !== null) {
+      const tag = (m[1] ?? 'input').toLowerCase();
+      const attrs = m[2] ?? m[4] ?? '';
+      const inner = (m[3] ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      const typeM = attrs.match(/\btype=['"]([^'"]+)['"]/i);
+      const inputType = tag === 'input' ? (typeM?.[1] ?? 'text').toLowerCase() : undefined;
+      const ariaM = attrs.match(/\baria-label=['"]([^'"]+)['"]/i);
+      const placeholderM = attrs.match(/\bplaceholder=['"]([^'"]+)['"]/i);
+      const nameM = attrs.match(/\bname=['"]([^'"]+)['"]/i);
+      const label = (ariaM?.[1] ?? placeholderM?.[1] ?? nameM?.[1] ?? inner).trim().slice(0, 80);
+      const role =
+        tag === 'button' || inputType === 'submit'
+          ? 'button'
+          : tag === 'a'
+            ? 'link'
+            : tag === 'select'
+              ? 'combobox'
+              : 'textbox';
+      const isSecret = /\b(?:data-secret|data-sensitive|data-masked)\b/i.test(attrs);
+      const lock = classifyInteractiveRefLock({
+        tag,
+        role,
+        name: label,
+        inputType,
+        isSecret,
+      });
+      seq += 1;
+      refs.push({
+        ref: `@${seq}`,
+        role,
+        name: inputType === 'password' ? '[REDACTED_PASSWORD_FIELD]' : label,
+        tag,
+        ...(inputType ? { inputType } : {}),
+        locked: lock.locked,
+        ...(lock.lockReason ? { lockReason: lock.lockReason } : {}),
+      });
+    }
+    return refs;
+  }
+
+  async observePage(sourceId: string): Promise<ObservedPageSnapshot> {
+    const page = this.pages.get(sourceId);
+    if (!page) {
+      throw new Error(`Page not found: ${sourceId}`);
+    }
+    const { title, visibleText, authWallDetected } = extractVisibleTextFromHtml(
+      page.html,
+      page.url,
+    );
+    const taints = await this.getSessionTaints(sourceId);
+    const scrubbedText = sanitizePayloadValue(visibleText, { sessionTaints: taints });
+    const contentHash = createHash('sha256').update(scrubbedText).digest('hex').slice(0, 16);
+    const refs = this.mockRefsByTab.get(sourceId) ?? this.extractFixtureRefs(page.html);
+    return {
+      tabId: sourceId,
+      title,
+      sanitizedUrl: sanitizeUrl(page.url),
+      stateFingerprint: `${page.documentVersion}:${contentHash}`,
+      visibleText: scrubbedText,
+      refs: refs.map((r) => ({ ...r })),
+      authWallDetected,
+    };
+  }
+
+  async navigateControlled(
+    sourceId: string,
+    url: string,
+  ): Promise<{ tabId: string; sanitizedUrl: string; title: string; documentVersion: string }> {
+    if (!url.startsWith('https://') && !url.startsWith('http://')) {
+      throw new Error('Only http(s):// URLs are permitted.');
+    }
+    const existing = this.pages.get(sourceId);
+    const nextVer = existing
+      ? `doc_v${Number((existing.documentVersion.match(/\d+/)?.[0] ?? '1')) + 1}`
+      : 'doc_v1';
+    if (existing) {
+      this.pages.set(sourceId, { ...existing, url, documentVersion: nextVer });
+    } else {
+      this.registerPage({
+        sourceId,
+        url,
+        html: `<!DOCTYPE html><html><head><title>${sanitizeUrl(url)}</title></head><body><main><p>Loaded ${sanitizeUrl(url)}</p></main></body></html>`,
+        documentVersion: nextVer,
+      });
+    }
+    this.activeSourceId = sourceId;
+    this.actionHistory.push({ type: 'navigate', sourceId, detail: sanitizeUrl(url) });
+    const { title } = extractVisibleTextFromHtml(this.pages.get(sourceId)!.html, url);
+    return {
+      tabId: sourceId,
+      sanitizedUrl: sanitizeUrl(url),
+      title,
+      documentVersion: nextVer,
+    };
+  }
+
+  async clickRef(
+    sourceId: string,
+    refNumber: number,
+  ): Promise<{ ok: boolean; label?: string; error?: string }> {
+    const page = this.pages.get(sourceId);
+    if (!page) return { ok: false, error: 'PAGE_NOT_FOUND' };
+    const refs = this.mockRefsByTab.get(sourceId) ?? this.extractFixtureRefs(page.html);
+    const target = refs.find((r) => r.ref === `@${refNumber}`);
+    if (!target) return { ok: false, error: 'REF_NOT_FOUND' };
+    if (target.locked) return { ok: false, error: 'REF_LOCKED_HUMAN_ONLY' };
+    this.actionHistory.push({ type: 'click', sourceId, detail: target.ref });
+    return { ok: true, label: target.name || target.ref };
+  }
+
+  async fillRef(
+    sourceId: string,
+    refNumber: number,
+    value: string,
+  ): Promise<{ ok: boolean; label?: string; error?: string }> {
+    const page = this.pages.get(sourceId);
+    if (!page) return { ok: false, error: 'PAGE_NOT_FOUND' };
+    const refs = this.mockRefsByTab.get(sourceId) ?? this.extractFixtureRefs(page.html);
+    const target = refs.find((r) => r.ref === `@${refNumber}`);
+    if (!target) return { ok: false, error: 'REF_NOT_FOUND' };
+    if (target.locked) return { ok: false, error: 'REF_LOCKED_HUMAN_ONLY' };
+    this.actionHistory.push({ type: 'fill', sourceId, detail: `${target.ref}=${value}` });
+    return { ok: true, label: target.name || target.ref };
+  }
+
+  async scrollPage(
+    sourceId: string,
+    direction: 'down' | 'up' | 'top' | 'bottom',
+    amount?: number,
+  ): Promise<{ ok: boolean }> {
+    if (!this.pages.has(sourceId)) return { ok: false };
+    this.actionHistory.push({ type: 'scroll', sourceId, detail: `${direction}:${amount ?? 520}` });
+    return { ok: true };
+  }
+
   async extractErrorRecord(
     sourceId: string,
     profile: ErrorExtractorProfile = DEFAULT_ERROR_EXTRACTOR_PROFILE,
@@ -442,3 +634,4 @@ export * from './error-extractor.ts';
 export * from './profile-registry.ts';
 export * from './element-resolver.ts';
 export * from './page-ref-registry.ts';
+export * from './action-scripts.ts';

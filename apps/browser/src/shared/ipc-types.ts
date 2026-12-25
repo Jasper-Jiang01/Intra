@@ -1,5 +1,6 @@
 import type {
   AgentActivityStep,
+  AgentSessionState,
   Artifact,
   CandidatePreviewView,
   ComparePlansConstraints,
@@ -183,5 +184,15 @@ export interface IntraBridgeApi {
     setFrozen: (frozen: boolean) => Promise<{ frozen: boolean; wipedRequests: number }>;
     triggerSimulatedRead: () => Promise<{ ok: boolean; message?: string }>;
     onStateUpdated: (cb: (state: AccessControlStateView) => void) => () => void;
+  };
+  agentSession: {
+    getState: () => Promise<AgentSessionState>;
+    sendChat: (goal: string, tabId?: string) => Promise<AgentSessionState>;
+    takeOver: () => Promise<AgentSessionState>;
+    resume: () => Promise<AgentSessionState>;
+    stop: () => Promise<AgentSessionState>;
+    rewind: (stepId: string) => Promise<AgentSessionState>;
+    clear: () => Promise<AgentSessionState>;
+    onStateUpdated: (cb: (state: AgentSessionState) => void) => () => void;
   };
 }

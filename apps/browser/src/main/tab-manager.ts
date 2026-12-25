@@ -3,14 +3,19 @@ import { BrowserWindow, session, WebContentsView } from 'electron';
 import {
   buildDomAirlockOverlayScript,
   buildDomCaptureScript,
+  buildDomClickRefScript,
   buildDomErrorExtractScript,
+  buildDomFillRefScript,
   buildDomHighlightQuoteScript,
+  buildDomInteractiveRefsScript,
+  buildDomScrollScript,
   buildDomSemanticLandmarkScript,
   classifyExtractionFailure,
   DEFAULT_ERROR_EXTRACTOR_PROFILE,
   finalizeErrorRecordExtraction,
   finalizeSemanticLandmarkExtraction,
   locateQuoteInText,
+  sanitizePayloadValue,
   sanitizeUrl,
   waitForStableExtraction,
   type BrowserEngine,
@@ -18,6 +23,8 @@ import {
   type ControlledTabSummary,
   type ErrorExtractorProfile,
   type ErrorRecordExtractionResult,
+  type InteractiveRefEntry,
+  type ObservedPageSnapshot,
   type QuoteMatch,
   type RawDomErrorCandidate,
   type RawDomLandmarkCandidate,
@@ -769,5 +776,153 @@ export class ElectronTabManager implements BrowserEngine {
       },
     );
     return result;
+  }
+
+  async observePage(sourceId: string): Promise<ObservedPageSnapshot> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      throw new Error('请先在左侧打开一个网页标签页。');
+    }
+
+    const wc = managed.view.webContents;
+    if (wc.isLoading()) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 4500);
+        wc.once('did-stop-loading', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
+    const extracted = await this.executeInIsolatedWorld<{
+      title: string;
+      visibleText: string;
+      authWallDetected?: boolean;
+    }>(wc, buildDomCaptureScript());
+    const refs =
+      (await this.executeInIsolatedWorld<InteractiveRefEntry[]>(
+        wc,
+        buildDomInteractiveRefsScript(),
+      )) ?? [];
+    const sessionTaints = await this.getSessionTaints(sourceId);
+    const scrubbedText = sanitizePayloadValue(extracted?.visibleText ?? '', { sessionTaints });
+    const info = this.toTabInfo(managed);
+    const contentHash = createHash('sha256')
+      .update(scrubbedText)
+      .digest('hex')
+      .slice(0, 16);
+
+    return {
+      tabId: sourceId,
+      title: extracted?.title || info.title,
+      sanitizedUrl: info.sanitizedUrl,
+      stateFingerprint: `${info.documentVersion}:${contentHash}`,
+      visibleText: scrubbedText,
+      refs,
+      authWallDetected: Boolean(extracted?.authWallDetected),
+    };
+  }
+
+  async navigateControlled(
+    sourceId: string,
+    url: string,
+  ): Promise<{ tabId: string; sanitizedUrl: string; title: string; documentVersion: string }> {
+    const trimmed = url.trim();
+    if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://') && !trimmed.startsWith('file://')) {
+      throw new Error('Only http://, https://, or local starter URLs are permitted.');
+    }
+
+    let managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed()) {
+      const created = this.createTab(trimmed, { activate: true });
+      managed = this.tabs.get(created.id)!;
+    } else {
+      managed.docSeq += 1;
+      managed.url = trimmed;
+      managed.title = '加载中…';
+      this.activateTab(managed.id);
+      void managed.view.webContents.loadURL(trimmed);
+    }
+
+    const wc = managed.view.webContents;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 6000);
+      wc.once('did-stop-loading', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+    const info = this.toTabInfo(managed);
+    return {
+      tabId: managed.id,
+      sanitizedUrl: info.sanitizedUrl,
+      title: info.title,
+      documentVersion: info.documentVersion,
+    };
+  }
+
+  async clickRef(
+    sourceId: string,
+    refNumber: number,
+    actorLabel = 'Intra AI',
+  ): Promise<{ ok: boolean; label?: string; error?: string }> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return { ok: false, error: 'TAB_UNAVAILABLE' };
+    }
+    this.activateTab(sourceId);
+    const res = await this.executeInIsolatedWorld<{
+      ok?: boolean;
+      label?: string;
+      error?: string;
+    }>(managed.view.webContents, buildDomClickRefScript(refNumber, actorLabel));
+    return {
+      ok: Boolean(res?.ok),
+      label: res?.label,
+      error: res?.error,
+    };
+  }
+
+  async fillRef(
+    sourceId: string,
+    refNumber: number,
+    value: string,
+    actorLabel = 'Intra AI',
+  ): Promise<{ ok: boolean; label?: string; error?: string }> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return { ok: false, error: 'TAB_UNAVAILABLE' };
+    }
+    this.activateTab(sourceId);
+    const res = await this.executeInIsolatedWorld<{
+      ok?: boolean;
+      label?: string;
+      error?: string;
+    }>(managed.view.webContents, buildDomFillRefScript(refNumber, value, actorLabel));
+    return {
+      ok: Boolean(res?.ok),
+      label: res?.label,
+      error: res?.error,
+    };
+  }
+
+  async scrollPage(
+    sourceId: string,
+    direction: 'down' | 'up' | 'top' | 'bottom',
+    amount?: number,
+    actorLabel = 'Intra AI',
+  ): Promise<{ ok: boolean }> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return { ok: false };
+    }
+    this.activateTab(sourceId);
+    const res = await this.executeInIsolatedWorld<{ ok?: boolean }>(
+      managed.view.webContents,
+      buildDomScrollScript(direction, amount, actorLabel),
+    );
+    return { ok: Boolean(res?.ok) };
   }
 }

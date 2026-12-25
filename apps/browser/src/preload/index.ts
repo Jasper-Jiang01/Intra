@@ -7,7 +7,12 @@ import type {
   UpdateModelSettingsInput,
   ViewportBounds,
 } from '../shared/ipc-types.ts';
-import type { ComparePlansConstraints, RuntimeEvent, TaskTemplate } from '@intra/runtime';
+import type {
+  AgentSessionState,
+  ComparePlansConstraints,
+  RuntimeEvent,
+  TaskTemplate,
+} from '@intra/runtime';
 
 const api: IntraBridgeApi = {
   tabs: {
@@ -118,6 +123,20 @@ const api: IntraBridgeApi = {
         cb(state);
       ipcRenderer.on('ac:stateUpdated', listener);
       return () => ipcRenderer.removeListener('ac:stateUpdated', listener);
+    },
+  },
+  agentSession: {
+    getState: () => ipcRenderer.invoke('agent:getState'),
+    sendChat: (goal: string, tabId?: string) => ipcRenderer.invoke('agent:sendChat', goal, tabId),
+    takeOver: () => ipcRenderer.invoke('agent:takeOver'),
+    resume: () => ipcRenderer.invoke('agent:resume'),
+    stop: () => ipcRenderer.invoke('agent:stop'),
+    rewind: (stepId: string) => ipcRenderer.invoke('agent:rewind', stepId),
+    clear: () => ipcRenderer.invoke('agent:clear'),
+    onStateUpdated: (cb: (state: AgentSessionState) => void) => {
+      const listener = (_e: Electron.IpcRendererEvent, state: AgentSessionState) => cb(state);
+      ipcRenderer.on('agent:stateUpdated', listener);
+      return () => ipcRenderer.removeListener('agent:stateUpdated', listener);
     },
   },
 };

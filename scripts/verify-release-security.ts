@@ -63,7 +63,7 @@ assert(
   'Silent defaultToken auto-trust detected in packages/mcp-server/src/index.ts',
 );
 
-// 3. Verify converged 5-tool MCP surface (no open_tab or list_tabs)
+// 3. Verify converged 10-tool safe MCP surface (no list_tabs, open_tab, or eval)
 const toolNames = INTRA_MCP_TOOLS.map((t) => t.name);
 const expectedTools = [
   'intra_request_read',
@@ -71,11 +71,19 @@ const expectedTools = [
   'intra_get_result',
   'intra_cancel_request',
   'intra_locate_evidence',
+  'intra_observe_page',
+  'intra_navigate',
+  'intra_click',
+  'intra_fill',
+  'intra_scroll',
 ];
 assert(
   JSON.stringify(toolNames) === JSON.stringify(expectedTools),
   `MCP tools surface mismatch: got ${JSON.stringify(toolNames)}`,
 );
+for (const forbidden of ['intra_list_tabs', 'intra_open_tab', 'intra_eval']) {
+  assert(!toolNames.includes(forbidden), `Forbidden MCP tool exposed: ${forbidden}`);
+}
 
 // 4. Verify Electron Fuses & Hardened Runtime config
 const builderYml = readFileSync(path.join(rootDir, 'apps/browser/electron-builder.yml'), 'utf8');

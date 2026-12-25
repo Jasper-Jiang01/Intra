@@ -1,12 +1,49 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, session, WebContentsView } from 'electron';
-import {
-  buildDomErrorExtractScript,
-  finalizeErrorRecordExtraction,
-} from '../packages/browser-engine/src/error-extractor.ts';
+import ts from 'typescript';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INTRA_ISOLATED_WORLD_ID = 9471;
+
+async function loadBrowserEngineForElectron() {
+  const srcDir = path.resolve(__dirname, '../packages/browser-engine/src');
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'intra-e2e-be-'));
+  const files = [
+    'dom-scripts.ts',
+    'error-extractor.ts',
+    'profile-registry.ts',
+    'element-resolver.ts',
+    'page-ref-registry.ts',
+    'index.ts',
+  ];
+
+  for (const file of files) {
+    const source = readFileSync(path.join(srcDir, file), 'utf8');
+    const transpiled = ts
+      .transpileModule(source, {
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+        },
+        fileName: file,
+      })
+      .outputText.replace(/((?:from|import)\s+['"]\.\/[^'"]+)\.ts(['"])/g, '$1.mjs$2');
+    writeFileSync(path.join(tmpDir, file.replace(/\.ts$/, '.mjs')), transpiled, 'utf8');
+  }
+
+  const mod = await import(pathToFileURL(path.join(tmpDir, 'index.mjs')).toString());
+  return {
+    tmpDir,
+    buildDomErrorExtractScript: mod.buildDomErrorExtractScript,
+    finalizeErrorRecordExtraction: mod.finalizeErrorRecordExtraction,
+    cleanup: () => rmSync(tmpDir, { recursive: true, force: true }),
+  };
+}
 
 function startAdversarialServer() {
   return new Promise((resolve, reject) => {
@@ -92,6 +129,8 @@ function createIsolatedView(partition) {
 }
 
 async function runE2E() {
+  const { buildDomErrorExtractScript, finalizeErrorRecordExtraction, cleanup } =
+    await loadBrowserEngineForElectron();
   const { server, baseUrl } = await startAdversarialServer();
   const win = new BrowserWindow({ show: false });
 
@@ -191,11 +230,13 @@ async function runE2E() {
     );
     server.close();
     win.destroy();
+    cleanup();
     app.exit(0);
   } catch (err) {
     process.stderr.write(`[ELECTRON E2E FAILED] ${err instanceof Error ? err.stack || err.message : String(err)}\n`);
     server.close();
     win.destroy();
+    cleanup();
     app.exit(1);
   }
 }

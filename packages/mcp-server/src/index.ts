@@ -261,6 +261,39 @@ export class IntraMcpServer {
             evidenceId: args['evidenceId'],
           });
           break;
+        case 'intra_observe_page':
+          data = await this.callIpc('browser.observePage', {
+            tabId: args['tabId'],
+          });
+          break;
+        case 'intra_navigate':
+          data = await this.callIpc('browser.navigate', {
+            url: args['url'],
+            tabId: args['tabId'],
+          });
+          break;
+        case 'intra_click':
+          data = await this.callIpc('browser.clickRef', {
+            ref: args['ref'],
+            stateFingerprint: args['stateFingerprint'],
+            tabId: args['tabId'],
+          });
+          break;
+        case 'intra_fill':
+          data = await this.callIpc('browser.fillRef', {
+            ref: args['ref'],
+            value: args['value'],
+            stateFingerprint: args['stateFingerprint'],
+            tabId: args['tabId'],
+          });
+          break;
+        case 'intra_scroll':
+          data = await this.callIpc('browser.scrollPage', {
+            direction: args['direction'],
+            amount: args['amount'],
+            tabId: args['tabId'],
+          });
+          break;
         default:
           return {
             isError: true,

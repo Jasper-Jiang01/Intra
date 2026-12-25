@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { PermissionError, toBrowserResourceUri, type Principal } from '@intra/permissions';
 import {
+  SafeBrowserAgentController,
+} from './agent-session.ts';
+import {
   EphemeralDeliveryBroker,
   type ApprovedDeliveryPayload,
   type DeliveryRequestStatus,
@@ -21,6 +24,11 @@ export type IpcRpcMethod =
   | 'delivery.getResult'
   | 'delivery.cancel'
   | 'delivery.locateEvidence'
+  | 'browser.observePage'
+  | 'browser.navigate'
+  | 'browser.clickRef'
+  | 'browser.fillRef'
+  | 'browser.scrollPage'
   | 'tasks.create'
   | 'tasks.rerun'
   | 'runs.get'
@@ -62,6 +70,7 @@ export interface LocalIpcServerOptions {
   socketPath: string;
   service: TaskService;
   broker?: EphemeralDeliveryBroker;
+  agentSession?: SafeBrowserAgentController;
   ownerUserId?: string;
   /**
    * Enforces explicit client pairing credentials on all external read/delivery methods (`T13`).
@@ -91,6 +100,7 @@ export class LocalIpcServer {
   private server: net.Server | null = null;
   private readonly options: LocalIpcServerOptions;
   readonly broker: EphemeralDeliveryBroker;
+  readonly agentSession: SafeBrowserAgentController;
 
   constructor(options: LocalIpcServerOptions) {
     this.options = options;
@@ -104,6 +114,14 @@ export class LocalIpcServer {
         onPairingRequested: options.onPairingRequested,
         onReadRequested: options.onReadRequested,
         onStateChanged: options.onStateChanged,
+      });
+    this.agentSession =
+      options.agentSession ??
+      new SafeBrowserAgentController({
+        permissions: options.service.permissions,
+        getBrowserEngine: () => options.service.browserEngine,
+        isFrozen: () => this.broker.isFrozen(),
+        ownerUserId: options.ownerUserId,
       });
   }
 
@@ -314,6 +332,59 @@ export class LocalIpcServer {
       case 'delivery.locateEvidence': {
         const principal = this.resolveCallerPrincipal(req, true);
         return this.broker.locateEvidence(principal, String(p.evidenceId ?? ''));
+      }
+
+      // 2.5 Safe Controlled Browser Actions (paired-token-only, zero raw CDP, Isolated World)
+      case 'browser.observePage': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        return this.agentSession.observePage(
+          principal.label ?? principal.id,
+          typeof p.tabId === 'string' ? p.tabId : undefined,
+        );
+      }
+
+      case 'browser.navigate': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        return this.agentSession.navigate(
+          principal.label ?? principal.id,
+          String(p.url ?? ''),
+          typeof p.tabId === 'string' ? p.tabId : undefined,
+        );
+      }
+
+      case 'browser.clickRef': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        return this.agentSession.click(
+          principal.label ?? principal.id,
+          String(p.ref ?? ''),
+          String(p.stateFingerprint ?? ''),
+          typeof p.tabId === 'string' ? p.tabId : undefined,
+        );
+      }
+
+      case 'browser.fillRef': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        return this.agentSession.fill(
+          principal.label ?? principal.id,
+          String(p.ref ?? ''),
+          String(p.value ?? ''),
+          String(p.stateFingerprint ?? ''),
+          typeof p.tabId === 'string' ? p.tabId : undefined,
+        );
+      }
+
+      case 'browser.scrollPage': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        const dir =
+          p.direction === 'up' || p.direction === 'top' || p.direction === 'bottom'
+            ? p.direction
+            : 'down';
+        return this.agentSession.scroll(
+          principal.label ?? principal.id,
+          dir,
+          typeof p.amount === 'number' ? p.amount : 520,
+          typeof p.tabId === 'string' ? p.tabId : undefined,
+        );
       }
 
       // 3. Offline `compare_plans.v1` SDK baseline methods (T01–T12 compatibility)

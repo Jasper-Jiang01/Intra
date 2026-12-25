@@ -187,7 +187,7 @@ describe('Intra v0.1 Security & Two-Phase Snapshot Acceptance Gates (T13–T20)'
     const { ipcServer, pairClient, callMcpTool } = createHarness();
     const client = await pairClient('Claude Code');
 
-    // 1. MCP tools/list exposes ONLY the 5 converged single-use tools
+    // 1. MCP tools/list exposes ONLY the 10 converged safe tools (5 read-airlock + 5 controlled actions)
     const listResp = await client.mcp.handleJsonRpcMessage({
       jsonrpc: '2.0',
       id: 'tools_check',
@@ -202,6 +202,11 @@ describe('Intra v0.1 Security & Two-Phase Snapshot Acceptance Gates (T13–T20)'
       'intra_get_result',
       'intra_cancel_request',
       'intra_locate_evidence',
+      'intra_observe_page',
+      'intra_navigate',
+      'intra_click',
+      'intra_fill',
+      'intra_scroll',
     ]);
 
     // 2. Attempting abolished MCP tool names or raw IPC enumeration/navigation is hard-denied
@@ -1560,7 +1565,7 @@ at packages/core/src/PermissionGateway.ts:84</pre>
 
   it('T33: derives MCP tools from single-source INTRA_TOOL_SCHEMA and ships version-matched skill guide', () => {
     expect(INTRA_MCP_TOOLS.map((t) => t.name)).toEqual(INTRA_TOOL_SCHEMA.map((t) => t.name));
-    expect(INTRA_MCP_TOOLS).toHaveLength(5);
+    expect(INTRA_MCP_TOOLS).toHaveLength(10);
 
     const guide = renderIntraSkillGuide();
     for (const tool of INTRA_TOOL_SCHEMA) {
@@ -1744,5 +1749,209 @@ at packages/core/src/PermissionGateway.ts:84</pre>
     expect(sApproved.json['status']).toBe('approved_ready');
     expect(sApproved.json['handoffReason']).toBeUndefined();
     expect(preview.previewHash).not.toBe(fresh.previewHash);
+  });
+
+  it('T36: executes safe controlled MCP actions (navigate/observe/fill/click/scroll), locks high-risk refs, honors human takeover, and enforces policy', async () => {
+    const { browserEngine, ipcServer, pairClient, callMcpTool, permissions } = createHarness();
+    const policy = new DeclarativePolicyEngine([
+      {
+        id: 'deny-hr',
+        effect: 'deny',
+        resourceUriPrefixes: ['https://hr.corp.internal/'],
+      },
+    ]);
+    // Wire policy directly by creating a dedicated policy-enforced harness
+    const pGateway = new PermissionGateway({ policyEngine: policy });
+    const pService = new TaskService({
+      permissions: pGateway,
+      browserEngine,
+      modelAdapter: new FixtureModelAdapter(),
+    });
+    const pServer = new LocalIpcServer({
+      socketPath: '/tmp/intra-t36-unused.sock',
+      service: pService,
+      requireAuthToken: true,
+    });
+    const pr = await pServer.broker.requestPairing({ clientLabel: 'Claude Code', waitTimeoutMs: 0 });
+    const pc = pServer.broker.confirmPairing(pr.pairingId, true);
+    const pMcp = new IntraMcpServer({
+      sendRawLine: (line) => pServer.handleRawJsonLine(line),
+      authToken: pc.token,
+      agentLabel: 'Claude Code',
+    });
+    const callP = async (name: string, args: Record<string, unknown>) => {
+      const resp = await pMcp.handleJsonRpcMessage({
+        jsonrpc: '2.0',
+        id: `t36_${Math.random()}`,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const res = resp?.result as { isError?: boolean; content: Array<{ text: string }> };
+      return {
+        isError: Boolean(res.isError),
+        json: JSON.parse(res.content[0]!.text) as Record<string, unknown>,
+      };
+    };
+
+    // 1. Policy blocks navigation to HR origin
+    const blockedNav = await callP('intra_navigate', {
+      url: 'https://hr.corp.internal/payroll',
+      tabId: 'tab_t36',
+    });
+    expect(blockedNav.isError).toBe(true);
+    expect(blockedNav.json['error']).toBe('POLICY_DENIED');
+
+    // 2. Allowed page: navigate -> observe (scrubs secrets) -> fill draft -> click safe -> scroll
+    const fillerBody = 'Customer ticket history context entry for settlement timeout analysis. '.repeat(12);
+    browserEngine.registerPage({
+      sourceId: 'tab_t36',
+      url: 'https://ops.corp.internal/tickets/42',
+      html: `<!DOCTYPE html><html><head><title>Ticket 42</title></head><body>
+        <main>
+          <p>${fillerBody}</p>
+          <p>Contact: customer@corp.internal | Authorization: Bearer tok_t36_secret_999</p>
+          <input type="text" aria-label="Reply draft" />
+          <input type="password" aria-label="Admin pass" />
+          <button type="button">Save Draft</button>
+          <button type="submit">Submit Ticket</button>
+        </main>
+      </body></html>`,
+      documentVersion: 'doc_v1',
+    });
+
+    const navOk = await callP('intra_navigate', {
+      url: 'https://ops.corp.internal/tickets/42',
+      tabId: 'tab_t36',
+    });
+    expect(navOk.isError).toBe(false);
+
+    const obs = await callP('intra_observe_page', { tabId: 'tab_t36' });
+    expect(obs.isError).toBe(false);
+    const obsText = String(obs.json['visibleText']);
+    expect(obsText).not.toContain('customer@corp.internal');
+    expect(obsText).not.toContain('tok_t36_secret_999');
+
+    const fp = String(obs.json['stateFingerprint']);
+    const refs = obs.json['refs'] as InteractiveRefEntry[];
+    const draftRef = refs.find((r) => r.name === 'Reply draft')!;
+    const saveRef = refs.find((r) => r.name === 'Save Draft')!;
+    const submitRef = refs.find((r) => r.name === 'Submit Ticket')!;
+    const pwdRef = refs.find((r) => r.inputType === 'password')!;
+
+    const fillRes = await callP('intra_fill', { ref: draftRef.ref, value: '收到，正在排查', stateFingerprint: fp, tabId: 'tab_t36' });
+    expect(fillRes).toMatchObject({ isError: false, json: { ok: true } });
+    expect((await callP('intra_click', { ref: saveRef.ref, stateFingerprint: fp, tabId: 'tab_t36' })).json['ok']).toBe(true);
+    expect((await callP('intra_scroll', { direction: 'down', tabId: 'tab_t36' })).json['ok']).toBe(true);
+
+    // 3. Re-observe and attempt locked submit & password controls -> paused for human takeover!
+    const obs2 = await callP('intra_observe_page', { tabId: 'tab_t36' });
+    const fp2 = String(obs2.json['stateFingerprint']);
+    const lockedClick = await callP('intra_click', { ref: submitRef.ref, stateFingerprint: fp2, tabId: 'tab_t36' });
+    expect(lockedClick.json['ok']).toBe(false);
+    expect(lockedClick.json['code']).toBe('REF_LOCKED_HUMAN_ONLY');
+    expect(pServer.agentSession.getState().takeoverActive).toBe(true);
+
+    // 4. While human takeover is active, external actions are blocked with HUMAN_TAKEOVER_ACTIVE
+    const blockedDuringTakeover = await callP('intra_scroll', { direction: 'up', tabId: 'tab_t36' });
+    expect(blockedDuringTakeover.isError).toBe(true);
+    expect(blockedDuringTakeover.json['error']).toBe('HUMAN_TAKEOVER_ACTIVE');
+
+    // Resume and verify password fill is still locked
+    pServer.agentSession.resumeFromTakeover();
+    const pwdFill = await callP('intra_fill', { ref: pwdRef.ref, value: 'guess', stateFingerprint: fp2, tabId: 'tab_t36' });
+    expect(pwdFill.json['ok']).toBe(false);
+    expect(pwdFill.json['code']).toBe('REF_LOCKED_HUMAN_ONLY');
+
+    // Keep unused destructured variables clean
+    expect(permissions).toBeDefined();
+    expect(ipcServer).toBeDefined();
+    expect(pairClient).toBeDefined();
+    expect(callMcpTool).toBeDefined();
+  });
+
+  it('T37: tracks checkpoint parentId/url/elapsedMs, rewinds to a prior step on a new branch, invalidates stale refs, and preserves history across chat turns', async () => {
+    const { browserEngine, ipcServer } = createHarness();
+    const session = ipcServer.agentSession;
+    const filler = 'Operational incident context record for branch rewind testing. '.repeat(12);
+
+    browserEngine.registerPage({
+      sourceId: 'tab_t37',
+      url: 'https://ops.corp.internal/page-a',
+      html: `<!DOCTYPE html><html><head><title>Page A</title></head><body><main><p>${filler}</p><button type="button">Refresh A</button></main></body></html>`,
+      documentVersion: 'doc_a1',
+    });
+
+    await session.navigate('Intra AI', 'https://ops.corp.internal/page-a', 'tab_t37');
+    const obsA = await session.observePage('Intra AI', 'tab_t37');
+    const stateAfterA = session.getState();
+    const stepNavA = stateAfterA.steps[0]!;
+    const stepObsA = stateAfterA.steps[1]!;
+
+    expect(stepNavA.parentId).toBeUndefined();
+    expect(stepNavA.url).toBe('https://ops.corp.internal/page-a');
+    expect(typeof stepNavA.elapsedMs).toBe('number');
+    expect(stepObsA.parentId).toBe(stepNavA.id);
+    expect(stepObsA.url).toBe('https://ops.corp.internal/page-a');
+    expect(stateAfterA.headStepId).toBe(stepObsA.id);
+
+    // Register & navigate to Page B
+    browserEngine.registerPage({
+      sourceId: 'tab_t37',
+      url: 'https://ops.corp.internal/page-b',
+      html: `<!DOCTYPE html><html><head><title>Page B</title></head><body><main><p>${filler}</p><button type="button">Refresh B</button></main></body></html>`,
+      documentVersion: 'doc_b1',
+    });
+
+    await session.navigate('Intra AI', 'https://ops.corp.internal/page-b', 'tab_t37');
+    const obsB = await session.observePage('Intra AI', 'tab_t37');
+    const stateAfterB = session.getState();
+    const stepNavB = stateAfterB.steps[2]!;
+    const stepObsB = stateAfterB.steps[3]!;
+    const btnB = obsB.refs.find((r) => r.name === 'Refresh B')!;
+
+    expect(stepNavB.parentId).toBe(stepObsA.id);
+    expect(stepObsB.parentId).toBe(stepNavB.id);
+    expect(stateAfterB.headStepId).toBe(stepObsB.id);
+    expect(obsA.title).toBe('Page A');
+    expect(obsB.title).toBe('Page B');
+
+    // Re-register Page A URL target content (simulating navigating back to Page A URL)
+    browserEngine.registerPage({
+      sourceId: 'tab_t37',
+      url: 'https://ops.corp.internal/page-a',
+      html: `<!DOCTYPE html><html><head><title>Page A</title></head><body><main><p>${filler}</p><button type="button">Refresh A</button></main></body></html>`,
+      documentVersion: 'doc_a2',
+    });
+
+    // Rewind to stepObsA -> creates a new branch checkpoint with parentId === stepObsA.id
+    const rewound = await session.rewindToStep(stepObsA.id);
+    const branchHead = rewound.steps[rewound.steps.length - 1]!;
+    expect(rewound.headStepId).toBe(branchHead.id);
+    expect(branchHead.id).not.toBe(stepObsB.id);
+    expect(branchHead.parentId).toBe(stepObsA.id);
+    expect(branchHead.url).toBe('https://ops.corp.internal/page-a');
+
+    // Stale ref from Page B MUST be invalidated after rewind
+    const staleClick = await session.click('Intra AI', btnB.ref, obsB.stateFingerprint, 'tab_t37');
+    expect(staleClick.ok).toBe(false);
+    expect(staleClick.code).toBe('REF_SNAPSHOT_MISSING');
+
+    // Follow-up observe continues on the new branch (parentId === branchHead.id)
+    const obsAAgain = await session.observePage('Intra AI', 'tab_t37');
+    expect(obsAAgain.title).toBe('Page A');
+    const afterBranchObs = session.getState();
+    const lastStep = afterBranchObs.steps[afterBranchObs.steps.length - 1]!;
+    expect(lastStep.parentId).toBe(branchHead.id);
+
+    // runChatGoal preserves prior steps rather than wiping the graph
+    const countBeforeChat = afterBranchObs.steps.length;
+    const afterChat = await session.runChatGoal('查看当前页面', 'tab_t37');
+    expect(afterChat.steps.length).toBeGreaterThan(countBeforeChat);
+
+    // clearChat resets steps and headStepId
+    const cleared = session.clearChat();
+    expect(cleared.steps).toEqual([]);
+    expect(cleared.headStepId).toBeUndefined();
+    expect(cleared.startedAt).toBeUndefined();
   });
 });

@@ -31,7 +31,9 @@ import {
   inferTemplateAndDimensions,
   LocalIpcServer,
   RuntimeStore,
+  SafeBrowserAgentController,
   TaskService,
+  type AgentSessionState,
   type ComparePlansConstraints,
   type TaskTemplate,
 } from '@intra/runtime';
@@ -359,9 +361,51 @@ async function createMainWindow(): Promise<void> {
     }
   });
 
+  const broadcastAgentSession = (state: AgentSessionState) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('agent:stateUpdated', state);
+  };
+
+  const agentSession = new SafeBrowserAgentController({
+    permissions,
+    getBrowserEngine: () => tabManager!,
+    isFrozen: () => ipcServer?.broker.isFrozen() ?? false,
+    ownerUserId: LOCAL_USER.ownerUserId,
+    resolveStarterErrorUrl: () =>
+      resolveStarterFixtureUrl('fixture-error-dashboard-sanitized.html'),
+    callLlmChat:
+      currentSettings.mode === 'byok' && decryptApiKey(currentSettings)
+        ? async (systemPrompt, userPrompt) => {
+            const apiKey = decryptApiKey(currentSettings);
+            const url = `${currentSettings.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+            const resp = await fetch(url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify({
+                model: currentSettings.modelId,
+                messages: [
+                  { role: 'system', content: systemPrompt },
+                  { role: 'user', content: userPrompt },
+                ],
+                temperature: 0.1,
+              }),
+            });
+            const data = (await resp.json()) as {
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            return data.choices?.[0]?.message?.content ?? '{"nextAction":{"type":"done"},"reply":"已完成查看。"}';
+          }
+        : undefined,
+    onStateChanged: broadcastAgentSession,
+  });
+
   ipcServer = new LocalIpcServer({
     socketPath,
     service: taskService,
+    agentSession,
     ownerUserId: LOCAL_USER.ownerUserId,
     requireAuthToken: true,
     onApprovalRequired: async (req) => {
@@ -899,6 +943,43 @@ async function createMainWindow(): Promise<void> {
     assertTrustedSender(e);
     ipcServer!.broker.clearLocalRecords();
     broadcastAccessControl();
+  });
+
+  // ===== v0.2 Safe Controlled Browser Agent Session Handlers (Plan, Takeover & AI Chat) =====
+
+  handleTrusted('agent:getState', (e) => {
+    assertTrustedSender(e);
+    return agentSession.getState();
+  });
+
+  handleTrusted('agent:sendChat', (e, goal: string, tabId?: string) => {
+    assertTrustedSender(e);
+    return agentSession.runChatGoal(goal, tabId);
+  });
+
+  handleTrusted('agent:takeOver', (e) => {
+    assertTrustedSender(e);
+    return agentSession.takeOver();
+  });
+
+  handleTrusted('agent:resume', (e) => {
+    assertTrustedSender(e);
+    return agentSession.resumeFromTakeover();
+  });
+
+  handleTrusted('agent:stop', (e) => {
+    assertTrustedSender(e);
+    return agentSession.stopSession();
+  });
+
+  handleTrusted('agent:rewind', (e, stepId: string) => {
+    assertTrustedSender(e);
+    return agentSession.rewindToStep(stepId);
+  });
+
+  handleTrusted('agent:clear', (e) => {
+    assertTrustedSender(e);
+    return agentSession.clearChat();
   });
 
   handleTrusted('ac:triggerSimulatedRead', async (e) => {
