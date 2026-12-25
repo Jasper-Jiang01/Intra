@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { formatDuration, useI18n } from '@/i18n/index.tsx';
 
-export type TaskStatus = 'todo' | 'in-progress' | 'in-review' | 'done';
+export type TaskStatus = 'todo' | 'in-progress' | 'in-review' | 'done' | 'stopped';
 export type TaskSecurityState = 'safe' | 'paused' | 'blocked';
 
 export interface TaskSubtask {
@@ -18,6 +18,7 @@ export interface TaskSubtask {
   label: string;
   done?: boolean;
   working?: boolean;
+  interrupted?: boolean;
   paused?: boolean;
   blocked?: boolean;
   attempt?: number;
@@ -284,7 +285,8 @@ export function AgentTaskCard({
 
   const agentMap = new Map(agents.map((a) => [a.id, a]));
   const doneCount = subtasks.filter((s) => s.done).length;
-  const totalCount = subtasks.length;
+  // An observation interrupted by takeover stays in the timeline, not in the retry's denominator.
+  const totalCount = subtasks.filter((s) => !s.interrupted).length;
   const hasWorking = subtasks.some((s) => s.working && !s.done);
   const pct =
     totalCount > 0
@@ -376,7 +378,9 @@ export function AgentTaskCard({
       </div>
     ) : null;
 
-  const progressBlock = (
+  const progressBlock = status === 'stopped' ? (
+    <span className="intra-task-card__prog">{isEn ? 'Stopped' : '已停止'}</span>
+  ) : (
     <span className="intra-task-card__prog" aria-label={`${clampedPct}%`}>
       <span className="intra-task-card__bar" aria-hidden="true">
         <i

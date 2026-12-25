@@ -18,6 +18,47 @@ interface InternalPairedClient {
   lastSeenAt?: string;
 }
 
+export interface PairingDecision {
+  approved: boolean;
+  clientId?: string;
+  token?: string;
+  label?: string;
+  scopes?: ClientScope[];
+}
+
+export interface PairingRequestOptions {
+  clientLabel?: string;
+  waitTimeoutMs?: number;
+  /** A live socket owns a blocking request. Polling clients use separate connections. */
+  signal?: AbortSignal;
+  confirmInstall?: boolean;
+}
+
+export interface PairingResponse {
+  pairingId: string;
+  status: PendingPairingRequest['status'] | 'install_required';
+  authToken?: string;
+  clientId?: string;
+  reason?: 'timeout' | 'disconnected';
+}
+
+interface PairingEntry extends PendingPairingRequest {
+  authToken?: string;
+  deadline: number;
+  signal?: AbortSignal;
+  timer?: NodeJS.Timeout;
+  disconnect?: () => void;
+  resolve?: (response: PairingResponse) => void;
+  confirmInstall: boolean;
+  installing?: {
+    client: { clientId: string; label: string; token: string; scopes: ClientScope[] };
+    resolve: (result: PairingDecision) => void;
+  };
+}
+
+const PAIRING_TIMEOUT_MS = 45_000;
+const INSTALL_TIMEOUT_MS = 10_000;
+
 export interface BrokerPairingDeps {
   ownerUserId: string;
   nextId: (prefix: string) => string;
@@ -36,90 +77,69 @@ export interface BrokerPairingDeps {
 export class BrokerPairingManager {
   private readonly deps: BrokerPairingDeps;
   private readonly pairedByToken = new Map<string, InternalPairedClient>();
-  private readonly pendingPairings = new Map<
-    string,
-    PendingPairingRequest & { authToken?: string }
-  >();
-  private readonly pairingWaiters = new Map<
-    string,
-    Set<(res: PendingPairingRequest & { authToken?: string }) => void>
-  >();
+  private readonly pendingPairings = new Map<string, PairingEntry>();
 
   constructor(deps: BrokerPairingDeps) {
     this.deps = deps;
   }
 
-  async requestPairing(input: {
-    clientLabel?: string;
-    waitTimeoutMs?: number;
-  }): Promise<{
-    pairingId: string;
-    status: 'pending_user' | 'paired' | 'rejected';
-    authToken?: string;
-    clientId?: string;
-  }> {
+  async requestPairing(input: PairingRequestOptions): Promise<PairingResponse> {
     const requestedLabel =
       sanitizePayloadValue((input.clientLabel ?? 'External Coding Agent').slice(0, 48)) ||
       'External Coding Agent';
     this.deps.pruneTerminalState();
     const pairingId = this.deps.nextId('pair');
-    const pending: PendingPairingRequest & { authToken?: string } = {
+    const waitMs = Math.min(input.waitTimeoutMs ?? 0, PAIRING_TIMEOUT_MS);
+    const signal = waitMs > 0 ? input.signal : undefined;
+    const pending: PairingEntry = {
       pairingId,
       requestedLabel,
       status: 'pending_user',
       createdAt: new Date().toISOString(),
+      deadline: Date.now() + (waitMs > 0 ? waitMs : PAIRING_TIMEOUT_MS),
+      signal,
+      confirmInstall: Boolean(input.confirmInstall && signal),
     };
     this.pendingPairings.set(pairingId, pending);
-    this.deps.onPairingRequested?.({
-      pairingId: pending.pairingId,
-      requestedLabel: pending.requestedLabel,
-      status: pending.status,
-      createdAt: pending.createdAt,
-    });
-    this.deps.onStateChanged?.();
+    const response = waitMs > 0
+      ? new Promise<PairingResponse>((resolve) => { pending.resolve = resolve; })
+      : undefined;
 
-    const waitMs =
-      typeof input.waitTimeoutMs === 'number' && input.waitTimeoutMs >= 0
-        ? Math.min(input.waitTimeoutMs, 45_000)
-        : 0;
-
-    if (waitMs === 0) {
-      return { pairingId, status: pending.status };
+    pending.disconnect = () => this.rejectPending(pending, 'disconnected');
+    signal?.addEventListener('abort', pending.disconnect, { once: true });
+    pending.timer = setTimeout(
+      () => this.rejectPending(pending, 'timeout'),
+      pending.deadline - Date.now(),
+    );
+    if (!response) pending.timer.unref();
+    if (signal?.aborted) {
+      pending.disconnect();
+    } else {
+      this.deps.onPairingRequested?.({
+        pairingId, requestedLabel, status: pending.status, createdAt: pending.createdAt,
+      });
+      this.deps.onStateChanged?.();
     }
+    return response ?? { pairingId, status: pending.status };
+  }
 
-    return new Promise((resolve) => {
-      const current = this.pendingPairings.get(pairingId);
-      if (current && current.status !== 'pending_user') {
-        resolve({
-          pairingId,
-          status: current.status,
-          authToken: current.authToken,
-          clientId: current.clientId,
-        });
-        return;
-      }
+  private rejectPending(pending: PairingEntry, reason?: PairingResponse['reason']): void {
+    if (pending.status !== 'pending_user') return;
+    pending.status = 'rejected';
+    pending.resolve?.({ pairingId: pending.pairingId, status: 'rejected', reason });
+    pending.installing?.resolve({ approved: false });
+    this.closePairing(pending);
+    this.deps.onStateChanged?.();
+  }
 
-      const set = this.pairingWaiters.get(pairingId) ?? new Set();
-      const onDone = (updated: PendingPairingRequest & { authToken?: string }) => {
-        clearTimeout(timer);
-        const tok = updated.authToken;
-        delete updated.authToken;
-        resolve({
-          pairingId,
-          status: updated.status,
-          authToken: tok,
-          clientId: updated.clientId,
-        });
-      };
-      set.add(onDone);
-      this.pairingWaiters.set(pairingId, set);
-
-      const timer = setTimeout(() => {
-        set.delete(onDone);
-        const latest = this.pendingPairings.get(pairingId)!;
-        resolve({ pairingId, status: latest.status });
-      }, waitMs);
-    });
+  private closePairing(pending: PairingEntry): void {
+    clearTimeout(pending.timer);
+    if (pending.disconnect) pending.signal?.removeEventListener('abort', pending.disconnect);
+    delete pending.timer;
+    delete pending.disconnect;
+    delete pending.signal;
+    delete pending.resolve;
+    delete pending.installing;
   }
 
   getPairingStatus(pairingId: string): {
@@ -149,28 +169,65 @@ export class BrokerPairingManager {
     approved: boolean,
     overrideLabel?: string,
     options?: { scopes?: readonly ClientScope[] },
-  ): { approved: boolean; clientId?: string; token?: string; label?: string; scopes?: ClientScope[] } {
+  ): PairingDecision & { pendingInstall?: Promise<PairingDecision> } {
     const pending = this.pendingPairings.get(pairingId);
-    if (!pending || pending.status !== 'pending_user') {
+    if (!pending || pending.status !== 'pending_user' || pending.installing) {
+      return { approved: false };
+    }
+    if (!approved || Date.now() >= pending.deadline || pending.signal?.aborted) {
+      this.rejectPending(pending, approved ? 'timeout' : undefined);
       return { approved: false };
     }
 
-    if (!approved) {
-      pending.status = 'rejected';
-      this.notifyPairingWaiters(pairingId, pending);
+    const client = {
+      label: sanitizePayloadValue(overrideLabel?.trim() || pending.requestedLabel),
+      clientId: this.deps.nextId('client'),
+      token: `intra_pair_${randomBytes(20).toString('hex')}`,
+      scopes: normalizeClientScopes(options?.scopes),
+    };
+
+    if (pending.confirmInstall) {
+      // The CLI receives a provisional token only. No auth, keychain, or metrics until it
+      // confirms the config write over the original connection.
+      const pendingInstall = new Promise<PairingDecision>((resolve) => {
+        pending.installing = { client, resolve };
+      });
+      pending.deadline = Date.now() + INSTALL_TIMEOUT_MS;
+      clearTimeout(pending.timer);
+      pending.timer = setTimeout(() => this.rejectPending(pending, 'timeout'), INSTALL_TIMEOUT_MS);
+      pending.resolve?.({ pairingId, status: 'install_required', authToken: client.token });
+      delete pending.resolve;
       this.deps.onStateChanged?.();
-      return { approved: false };
+      return { approved: false, pendingInstall };
     }
 
-    const label = sanitizePayloadValue(overrideLabel?.trim() || pending.requestedLabel);
-    const clientId = this.deps.nextId('client');
-    const token = `intra_pair_${randomBytes(20).toString('hex')}`;
-    const scopes = normalizeClientScopes(options?.scopes);
-    this.restorePairedClient({ clientId, label, token, scopes });
+    return this.activatePairing(pending, client);
+  }
 
+  confirmPairingInstall(pairingId: string, signal: AbortSignal): PairingResponse {
+    const pending = this.pendingPairings.get(pairingId);
+    if (!pending?.installing || pending.signal !== signal) {
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+    if (signal.aborted || Date.now() >= pending.deadline) {
+      this.rejectPending(pending, 'timeout');
+      return { pairingId, status: 'rejected', reason: 'timeout' };
+    }
+    const { client } = pending.installing;
+    this.activatePairing(pending, client);
+    return { pairingId, status: 'paired', clientId: client.clientId };
+  }
+
+  private activatePairing(
+    pending: PairingEntry,
+    client: NonNullable<PairingEntry['installing']>['client'],
+  ): PairingDecision {
+    const { pairingId } = pending;
+    const { clientId, label, token, scopes } = client;
+    this.restorePairedClient(client);
     pending.status = 'paired';
     pending.clientId = clientId;
-    pending.authToken = token;
+    if (!pending.resolve && !pending.installing) pending.authToken = token;
 
     this.deps.writeZeroBodyAudit({
       requestId: pairingId,
@@ -189,9 +246,12 @@ export class BrokerPairingManager {
       }
     });
 
-    this.notifyPairingWaiters(pairingId, pending);
+    const decision = { approved: true, clientId, token, label, scopes };
+    pending.resolve?.({ pairingId, status: 'paired', clientId, authToken: token });
+    pending.installing?.resolve(decision);
+    this.closePairing(pending);
     this.deps.onStateChanged?.();
-    return { approved: true, clientId, token, label, scopes };
+    return decision;
   }
 
   restorePairedClient(input: {
@@ -280,7 +340,7 @@ export class BrokerPairingManager {
 
   listPendingPairings(): PendingPairingRequest[] {
     return [...this.pendingPairings.values()]
-      .filter((p) => p.status === 'pending_user')
+      .filter((p) => p.status === 'pending_user' && !p.installing)
       .map(({ pairingId, requestedLabel, status, createdAt }) => ({
         pairingId,
         requestedLabel,
@@ -357,18 +417,6 @@ export class BrokerPairingManager {
       for (const old of terminalPairings.slice(0, terminalPairings.length - maxEntries)) {
         this.pendingPairings.delete(old.pairingId);
       }
-    }
-  }
-
-  private notifyPairingWaiters(
-    pairingId: string,
-    updated: PendingPairingRequest & { authToken?: string },
-  ): void {
-    const set = this.pairingWaiters.get(pairingId);
-    if (!set) return;
-    this.pairingWaiters.delete(pairingId);
-    for (const fn of set) {
-      fn(updated);
     }
   }
 }

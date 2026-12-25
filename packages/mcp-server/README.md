@@ -17,6 +17,8 @@ Zero-dependency stdio Model Context Protocol (MCP) server for **Intra** — the 
   - `intra_fill`
   - `intra_scroll`
 
+Each `tools/list` request checks the current pairing with the desktop host. If the host is offline, too old to report capabilities, or the pairing has been revoked, discovery shows only the five read-only tools. Every tool call still requires a valid pairing. Refresh the tool list in your IDE after changing permissions.
+
 Deliberately excludes `list_tabs`, `open_tab`, `eval`, and raw Chrome CDP access.
 
 ## Usage

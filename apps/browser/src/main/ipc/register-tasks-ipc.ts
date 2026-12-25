@@ -5,7 +5,8 @@ import {
   type ComparePlansConstraints,
   type TaskTemplate,
 } from '@intra/runtime';
-import type { ModelSettingsView, UpdateModelSettingsInput } from '../../shared/ipc-types.ts';
+import type { ModelSettingsView, TaskRerunRequest, UpdateModelSettingsInput } from '../../shared/ipc-types.ts';
+import { matchResearchTabs } from '../../shared/research-recovery.ts';
 import {
   buildAgentLlmChat,
   buildModelAdapter,
@@ -112,47 +113,54 @@ export function registerTasksAndSettingsIpc(ctx: MainIpcContext): void {
 
   handleTrusted(
     'tasks:rerun',
-    async (
-      e,
-      input: {
-        taskId: string;
-        changes: Partial<ComparePlansConstraints>;
-        reuseFacts: boolean;
-      },
-    ) => {
+    async (e, input: TaskRerunRequest) => {
       assertTrustedSender(e);
       if (!input.reuseFacts) {
         const task = taskService.store.getTask(input.taskId);
         if (task) {
+          const confirmed = input.researchTabs;
+          // Tab IDs are process-local. Check the entire selection before granting any reads.
+          const matched = confirmed && matchResearchTabs(
+            task.sources,
+            confirmed.map(({ id }) => tabManager.getTabInfo(id)).filter((tab) => tab !== undefined),
+            confirmed,
+          );
+          if (
+            confirmed &&
+            (!matched || task.template !== 'web_research.v1' ||
+              task.owner.ownerUserId !== localUser.ownerUserId || ipcServer.broker.isFrozen())
+          ) throw new Error('Invalid research selection or changed source');
+          const sources = task.sources.map((s, i) => {
+            const liveTab = matched ? matched[i] : tabManager.getTabInfo(s.sourceId);
+            return {
+              ...s,
+              ...(matched && { sourceId: matched[i].id, tabId: matched[i].id }),
+              documentVersion: liveTab?.documentVersion ?? s.documentVersion,
+              url: liveTab?.sanitizedUrl ?? s.url,
+              title: liveTab?.title ?? s.title,
+            };
+          });
           const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-          const refreshedSources = task.sources.map((s) => {
-            const liveTab = tabManager.getTabInfo(s.sourceId);
-            const docVer = liveTab?.documentVersion ?? s.documentVersion;
+          for (const s of sources) {
             permissions.addGrant({
               id: `grant_refetch_${Date.now()}_${s.sourceId}`,
               principalId: localUser.id,
               taskId: task.id,
               resourceRef: s.sourceId,
-              documentVersion: docVer,
-              stateFingerprint: docVer,
+              documentVersion: s.documentVersion,
+              stateFingerprint: s.documentVersion,
               actions: ['page:read_visible_text', 'model:send_excerpts'],
               purpose: `Refetch for ${task.goal}`,
               expiresAt,
             });
-            return {
-              ...s,
-              documentVersion: docVer,
-              url: liveTab?.sanitizedUrl ?? s.url,
-              title: liveTab?.title ?? s.title,
-            };
-          });
+          }
           return taskService.rerunTask(
             input.taskId,
             {
               requestId: `ui_refetch_${Date.now()}`,
               changes: input.changes,
               reuseFacts: false,
-              sources: refreshedSources,
+              sources,
             },
             localUser,
           );
@@ -209,6 +217,7 @@ export function registerTasksAndSettingsIpc(ctx: MainIpcContext): void {
   handleTrusted('artifacts:exportMarkdown', async (e, artifactId: string) => {
     assertTrustedSender(e);
     const art = taskService.getArtifact(artifactId, localUser);
+    if (!art.markdown.trim()) return { saved: false };
     const result = await dialog.showSaveDialog(mainWindow, {
       title: '导出 Intra 选型报告',
       defaultPath: `intra-selection-v${art.version}.md`,

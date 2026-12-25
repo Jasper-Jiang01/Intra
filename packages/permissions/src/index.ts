@@ -622,8 +622,19 @@ export class BudgetTracker {
 
   private readonly budget: Budget;
 
-  constructor(budget: Budget) {
+  constructor(budget: Budget, previous?: {
+    modelCalls: number;
+    inputTokens: number;
+    outputTokens: number;
+    estimatedCostUsd: number;
+  }) {
     this.budget = budget;
+    if (previous) {
+      this.reservedModelCalls = previous.modelCalls;
+      this.inputTokens = previous.inputTokens;
+      this.outputTokens = previous.outputTokens;
+      this.estimatedCostUsd = previous.estimatedCostUsd;
+    }
   }
 
   reserveModelCall(): void {

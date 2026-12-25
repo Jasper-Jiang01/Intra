@@ -51,6 +51,10 @@ export interface Run {
   constraints: ComparePlansConstraints;
   status: RunStatus;
   budget: Budget;
+  /** Active execution time at the last checkpoint. Excludes paused time. */
+  elapsedMs?: number;
+  /** Completed source batches for this run, without page text. Older runs may lack checkpoints. */
+  sourceFacts?: Array<{ sourceId: string; sourceHash: string; factIds: string[] }>;
   usage: {
     modelCalls: number;
     inputTokens: number;
@@ -138,7 +142,10 @@ export interface ComparisonSummaryJson {
   missing_sources: string[];
   recommendation: {
     source: string;
+    billing?: 'monthly' | 'annual';
+    /** Normalized monthly cost for the selected cycle, including annual subscriptions. */
     monthly_cny: number;
+    annual_cny?: number;
     calculation: string;
     evidence_refs: string[];
   } | null;
@@ -148,6 +155,7 @@ export interface ComparisonSummaryJson {
     effective_seats: number;
     monthly_cny: number | null;
     annual_cny: number | null;
+    selected_billing?: 'monthly' | 'annual';
     billing_supported: 'monthly_and_annual' | 'monthly_only' | 'annual_only' | 'unknown';
     supports_guests: boolean | null;
     verdict: 'eligible' | 'excluded' | 'unknown';

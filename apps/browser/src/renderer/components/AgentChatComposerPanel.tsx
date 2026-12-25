@@ -6,6 +6,7 @@ import {
   Eye,
   Globe,
   Hand,
+  Hash,
   MousePointerClick,
   Pencil,
   RotateCcw,
@@ -43,12 +44,6 @@ export interface PendingReadRequestItem {
   reason: string;
 }
 
-export interface ActiveModelDestination {
-  kind: 'local_offline' | 'local_ollama' | 'cloud_byok';
-  modelName: string;
-  endpointHost?: string;
-}
-
 export interface AgentChatComposerPanelProps {
   session: AgentSessionState;
   models: AgentChatModelOption[];
@@ -57,11 +52,11 @@ export interface AgentChatComposerPanelProps {
   activeTab: BrowserTabInfo | null;
   frozen: boolean;
   isModelConfigured?: boolean;
-  modelDestination?: ActiveModelDestination;
   onSend: (
     goal: string,
     options?: { readOnly?: boolean; targetTabId?: string },
   ) => Promise<void> | void;
+  onSteer?: (hint: string) => Promise<void> | void;
   onTakeOver?: () => void;
   onStop: () => void;
   onResume: () => void;
@@ -69,6 +64,9 @@ export interface AgentChatComposerPanelProps {
   onFocusSource?: (tabId: string, quote?: string) => void;
   onOpenModelSettings?: () => void;
   onOpenCollabTab?: () => void;
+  refOverlayActive?: boolean;
+  refOverlaySummary?: string;
+  onToggleRefOverlay?: () => void;
   pendingReadRequests?: PendingReadRequestItem[];
   onReviewReadRequest?: (requestId: string) => void;
   onRejectReadRequest?: (requestId: string) => void;
@@ -262,8 +260,8 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   activeTab,
   frozen,
   isModelConfigured = false,
-  modelDestination,
   onSend,
+  onSteer,
   onTakeOver,
   onStop,
   onResume,
@@ -271,11 +269,14 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   onFocusSource,
   onOpenModelSettings,
   onOpenCollabTab,
+  refOverlayActive = false,
+  refOverlaySummary,
+  onToggleRefOverlay,
   pendingReadRequests = [],
   onReviewReadRequest,
   onRejectReadRequest,
 }) => {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const tr = useCallback((zh: string, en: string) => (isEn ? en : zh), [isEn]);
 
@@ -575,28 +576,46 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
     tr,
   ]);
 
+  const handleSteer = () => {
+    const text = draft.trim();
+    if (!text || frozen || !onSteer) return;
+    setDraft('');
+    void onSteer(text);
+    setAnnouncement(tr('已发送实时纠偏', 'Sent live steering'));
+  };
+
+  const handleQueue = () => {
+    const text = draft.trim();
+    if (!text || frozen) return;
+    queueSeqRef.current += 1;
+    setQueue((prev) => [
+      ...prev,
+      {
+        id: `q_${queueSeqRef.current}`,
+        text,
+        toolMode,
+        targetTabId: activeTab && !activeTab.isNewTab ? activeTab.id : undefined,
+        targetTabTitle: activeTab && !activeTab.isNewTab ? activeTab.title : undefined,
+        targetPartition: activeTab?.partition,
+        targetDocumentVersion: activeTab?.documentVersion,
+        modelId: selectedModelId,
+        sessionId: session.sessionId,
+      },
+    ]);
+    setDraft('');
+    setAnnouncement(tr('已加入追问队列', 'Queued follow-up'));
+  };
+
   const handleSubmit = () => {
     const text = draft.trim();
     if (!text || frozen) return;
 
     if (isViewingLive && isRunning) {
-      queueSeqRef.current += 1;
-      setQueue((prev) => [
-        ...prev,
-        {
-          id: `q_${queueSeqRef.current}`,
-          text,
-          toolMode,
-          targetTabId: activeTab && !activeTab.isNewTab ? activeTab.id : undefined,
-          targetTabTitle: activeTab && !activeTab.isNewTab ? activeTab.title : undefined,
-          targetPartition: activeTab?.partition,
-          targetDocumentVersion: activeTab?.documentVersion,
-          modelId: selectedModelId,
-          sessionId: session.sessionId,
-        },
-      ]);
-      setDraft('');
-      setAnnouncement(tr('已加入追问队列', 'Queued follow-up'));
+      if (onSteer) {
+        handleSteer();
+      } else {
+        handleQueue();
+      }
       return;
     }
 
@@ -720,10 +739,12 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
         facts: facts.length > 0 ? facts : undefined,
         options: [
           {
-            id: 'resume',
-            title: tr('交还 AI 继续', 'Resume AI'),
-            summary: tr('我已在左侧完成，继续执行', 'Done on the left page — continue'),
-            recommended: true,
+            id: session.demoResultPending ? 'confirm-demo' : 'resume',
+            title: session.demoResultPending ? t('plan.confirmDemo') : tr('交还 AI 继续', 'Resume AI'),
+            summary: session.demoResultPending
+              ? tr('仅记录你的确认，不会执行网页操作', 'Record your confirmation without taking any page actions')
+              : tr('交还网页控制权', 'Hand back browser control'),
+            recommended: !session.demoResultPending,
             onSelect: () => {
               setQueuePausedReason(null);
               onResume();
@@ -757,15 +778,18 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
         options: [
           {
             id: 'review',
-            title: tr('前往「AI 协作」审查脱敏预览', 'Review redacted preview'),
+            title: tr('审查脱敏预览', 'Review redacted preview'),
             summary: tr(
               '确认具体发送字段后再一次性放行',
               'Inspect exact redacted fields before approving once',
             ),
             recommended: true,
             onSelect: () => {
-              onReviewReadRequest?.(req.requestId);
-              onOpenCollabTab?.();
+              if (onReviewReadRequest) {
+                onReviewReadRequest(req.requestId);
+              } else {
+                onOpenCollabTab?.();
+              }
             },
           },
           {
@@ -784,6 +808,8 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
     isPausedHuman,
     session.sessionId,
     session.pauseReason,
+    session.demoResultPending,
+    t,
     session.actor,
     activeModel.name,
     activeTab,
@@ -903,8 +929,11 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
 
   // TaskCard summary metrics
   const taskMetrics = useMemo(() => {
-    const total = displayedSteps.length;
+    const total = displayedSteps.filter((s) => s.status !== 'interrupted').length;
     const done = displayedSteps.filter((s) => s.status === 'done').length;
+    if (isViewingLive && session.status === 'stopped') {
+      return { total, done, state: 'stopped' as const, statusText: tr('已停止', 'Stopped') };
+    }
     const hasFailed = displayedSteps.some((s) => s.status === 'failed' || s.status === 'blocked');
     const state: ThreadTaskVisualState =
       isViewingLive && isPausedHuman
@@ -924,7 +953,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
             ? tr('部分步骤需注意 · 已隔离', 'Needs attention · isolated')
             : tr('已完成 · 安全隔离中', 'Done · isolated');
     return { total, done, state, statusText };
-  }, [displayedSteps, isViewingLive, isPausedHuman, isRunning, tr]);
+  }, [displayedSteps, isViewingLive, isPausedHuman, isRunning, session.status, tr]);
 
   const askedSet = useMemo(
     () => new Set(displayedMessages.filter((m) => m.role === 'user').map((m) => m.text)),
@@ -1493,6 +1522,25 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                     : tr('未打开网页', 'No active page')}
                 </span>
               </span>
+              {onToggleRefOverlay && (
+                <button
+                  type="button"
+                  className={`uistack-ref-chip ${refOverlayActive ? 'is-active' : ''}`}
+                  disabled={!activeTab || activeTab.isNewTab}
+                  onClick={onToggleRefOverlay}
+                  title={
+                    refOverlaySummary ||
+                    tr(
+                      '在左侧网页标注 @1/@2 可操作元素与红锁受保护控件',
+                      'Show @1/@2 safe & locked element badges on the page',
+                    )
+                  }
+                  aria-pressed={refOverlayActive}
+                >
+                  <Hash size={10.5} />
+                  <span>@N</span>
+                </button>
+              )}
             </div>
 
             <textarea
@@ -1505,7 +1553,9 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                 frozen
                   ? tr('已暂停所有 AI 访问', 'AI access paused')
                   : isRunning
-                    ? tr('输入追问加入队列…', 'Queue a follow-up…')
+                    ? onSteer
+                      ? tr('输入即时纠偏指令（Enter 立即转向）…', 'Steer live (Enter to redirect)…')
+                      : tr('仅可排队追问，按 Esc 停止当前操作', 'Queue only. Press Esc to stop the current run.')
                     : tr(
                         `让 ${activeModel.name} 在左侧操作网页…（如：点击 @1）`,
                         `Ask ${activeModel.name} to act on the page… (e.g. click @1)`,
@@ -1575,7 +1625,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
               </div>
 
               <div className="uistack-composer-actions">
-                {isRunning && onTakeOver && (
+                {isRunning && onTakeOver && draft.trim().length === 0 && (
                   <button
                     type="button"
                     className="uistack-takeover-btn"
@@ -1600,16 +1650,41 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                 )}
 
                 {isRunning && draft.trim().length > 0 ? (
-                  <button
-                    type="button"
-                    className="uistack-send-btn"
-                    aria-label={tr('加入排队', 'Queue')}
-                    title={tr('加入追问队列', 'Add to queue')}
-                    disabled={frozen}
-                    onClick={handleSubmit}
-                  >
-                    <ArrowUpIcon />
-                  </button>
+                  onSteer ? (
+                    <>
+                      <button
+                        type="button"
+                        className="uistack-queue-btn"
+                        aria-label={tr('加入排队', 'Queue')}
+                        title={tr('完成后再发送', 'Queue for after this run')}
+                        disabled={frozen}
+                        onClick={handleQueue}
+                      >
+                        {tr('排队', 'Queue')}
+                      </button>
+                      <button
+                        type="button"
+                        className="uistack-steer-btn"
+                        aria-label={tr('即时纠偏', 'Steer now')}
+                        title={tr('立即发给下一步 (Enter)', 'Redirect next turn (Enter)')}
+                        disabled={frozen}
+                        onClick={handleSteer}
+                      >
+                        {tr('纠偏', 'Steer')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="uistack-send-btn"
+                      aria-label={tr('加入排队', 'Queue')}
+                      title={tr('加入追问队列', 'Add to queue')}
+                      disabled={frozen}
+                      onClick={handleQueue}
+                    >
+                      <ArrowUpIcon />
+                    </button>
+                  )
                 ) : !isRunning ? (
                   <button
                     type="button"
@@ -1626,78 +1701,32 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
             </div>
           </div>
 
-          {modelDestination && (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                marginTop: 6,
-                marginBottom: -2,
-              }}
-            >
-              <button
-                type="button"
-                onClick={onOpenModelSettings}
-                style={{
-                  border: '1px solid var(--border)',
-                  background:
-                    modelDestination.kind === 'cloud_byok'
-                      ? 'rgba(2, 132, 199, 0.06)'
-                      : 'rgba(16, 185, 129, 0.07)',
-                  color:
-                    modelDestination.kind === 'cloud_byok' ? '#0369a1' : '#065f46',
-                  borderRadius: 999,
-                  padding: '2px 9px',
-                  fontSize: 10.5,
-                  lineHeight: 1.45,
-                  cursor: onOpenModelSettings ? 'pointer' : 'default',
-                  maxWidth: '100%',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-                title={
-                  modelDestination.kind === 'local_offline'
-                    ? tr(
-                        '数据去向：内置离线引擎（仅本机处理，不发往外部模型）',
-                        'Data destination: Built-in offline engine (stays local)',
-                      )
-                    : modelDestination.kind === 'local_ollama'
-                      ? tr(
-                          `数据去向：本地模型 ${modelDestination.modelName}（${modelDestination.endpointHost ?? 'localhost'}，不离开本机）`,
-                          `Data destination: Local model ${modelDestination.modelName} (${modelDestination.endpointHost ?? 'localhost'}, stays local)`,
-                        )
-                      : tr(
-                          `数据去向：你配置的模型 ${modelDestination.modelName}（${modelDestination.endpointHost ?? 'API'}）`,
-                          `Data destination: Your configured model ${modelDestination.modelName} (${modelDestination.endpointHost ?? 'API'})`,
-                        )
-                }
-              >
-                {modelDestination.kind === 'local_offline'
-                  ? tr(
-                      '数据去向：内置离线引擎（仅本机处理，不发往外部模型）',
-                      'Data destination: Built-in offline engine (stays local)',
-                    )
-                  : modelDestination.kind === 'local_ollama'
-                    ? tr(
-                        `数据去向：本地模型 ${modelDestination.modelName}（${modelDestination.endpointHost ?? 'localhost'}，不离开本机）`,
-                        `Data destination: Local model ${modelDestination.modelName} (${modelDestination.endpointHost ?? 'localhost'}, stays local)`,
-                      )
-                    : tr(
-                        `数据去向：你配置的模型 ${modelDestination.modelName}（${modelDestination.endpointHost ?? 'API'}）`,
-                        `Data destination: Your configured model ${modelDestination.modelName} (${modelDestination.endpointHost ?? 'API'})`,
-                      )}
-              </button>
+          {isViewingLive && session.budget && session.budget.modelCalls > 0 && (
+            <div className="uistack-budget-line" aria-live="polite">
+              <span>
+                {tr(
+                  `本轮调用 ${session.budget.modelCalls}/${session.budget.maxModelCalls}`,
+                  `Calls ${session.budget.modelCalls}/${session.budget.maxModelCalls}`,
+                )}
+              </span>
+              {session.budget.deltaSavedChars > 0 && (
+                <span>
+                  {tr(
+                    ` · 增量省 ${
+                      session.budget.deltaSavedChars >= 1000
+                        ? `${(session.budget.deltaSavedChars / 1000).toFixed(1)}k`
+                        : session.budget.deltaSavedChars
+                    } 字符`,
+                    ` · Saved ${
+                      session.budget.deltaSavedChars >= 1000
+                        ? `${(session.budget.deltaSavedChars / 1000).toFixed(1)}k`
+                        : session.budget.deltaSavedChars
+                    } chars`,
+                  )}
+                </span>
+              )}
             </div>
           )}
-
-          <p className="uistack-composer-footnote">
-            {tr(
-              '左侧实时可见 · 密码、提交、删除与支付控件必暂停交由你确认',
-              'Visible live on the left · Passwords, submits & payments always pause',
-            )}
-          </p>
         </div>
       </div>
 

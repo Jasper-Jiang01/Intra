@@ -1,13 +1,10 @@
-import { randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { dialog } from 'electron';
 import { buildMcpClientConfigSnippet } from '@intra/mcp';
 import type { ClientScope } from '@intra/runtime';
-import { IntraIpcClient } from '@intra/sdk';
+import { createReadDemo } from '../simulated-read.ts';
 import { saveEncryptedPairedClients } from '../storage.ts';
 import type { MainIpcContext } from './types.ts';
-
-let ephemeralDemoToken: string | undefined;
 
 export function registerControlPlaneIpc(ctx: MainIpcContext): void {
   const {
@@ -25,6 +22,7 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
     broadcastAccessControl,
   } = ctx;
 
+  const demo = createReadDemo(ipcServer);
   handleTrusted('ac:getState', (e) => {
     assertTrustedSender(e);
     return buildAccessControlState();
@@ -32,14 +30,16 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
 
   handleTrusted(
     'ac:confirmPairing',
-    (e, pairingId: string, approved: boolean, scopes?: ClientScope[]) => {
+    async (e, pairingId: string, approved: boolean, scopes?: ClientScope[]) => {
       assertTrustedSender(e);
-      const res = ipcServer.broker.confirmPairing(
+      const decision = ipcServer.broker.confirmPairing(
         pairingId,
         approved,
         undefined,
         scopes ? { scopes } : undefined,
       );
+      // A CLI approval is provisional until that same client finishes installing its config.
+      const res = decision.pendingInstall ? await decision.pendingInstall : decision;
       if (res.approved && res.token) {
         saveEncryptedPairedClients(
           pairedClientsPath,
@@ -55,7 +55,10 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
         );
       }
       broadcastAccessControl();
-      return { approved: res.approved, mcpConfigJson: ctx.getLastPairedConfigJson() };
+      return {
+        approved: res.approved,
+        mcpConfigJson: res.approved && res.token ? ctx.getLastPairedConfigJson() : undefined,
+      };
     },
   );
 
@@ -103,7 +106,7 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
 
   handleTrusted('ac:approveOnce', async (e, requestId: string, previewHash: string) => {
     assertTrustedSender(e);
-    const res = await ipcServer.broker.approveOnce(requestId, previewHash);
+    const res = await demo.approveOnce(requestId, previewHash);
     const activeId = tabManager.getActiveTabId();
     if (activeId) void tabManager.setAirlockOverlay(activeId, 'clear');
     return res;
@@ -123,8 +126,7 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
     assertTrustedSender(e);
     const res = ipcServer.broker.setFrozen(frozen);
     if (frozen) {
-      const activeId = tabManager.getActiveTabId();
-      if (activeId) await tabManager.setAirlockOverlay(activeId, 'clear');
+      await tabManager.clearAirlockOverlays();
     }
     broadcastAccessControl();
     return res;
@@ -135,9 +137,11 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
     return ipcServer.broker.locateEvidence(null, evidenceId);
   });
 
-  handleTrusted('ac:pauseForLogin', (e, requestId: string) => {
+  handleTrusted('ac:pauseForLogin', async (e, requestId: string) => {
     assertTrustedSender(e);
+    const tabId = ipcServer.broker.getCandidatePreview(requestId)?.tabId;
     const ok = ipcServer.broker.pauseForManualLogin(requestId);
+    if (ok && tabId) await tabManager.setAirlockOverlay(tabId, 'clear');
     broadcastAccessControl();
     return ok;
   });
@@ -157,9 +161,10 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
     return { saved: true, filePath: res.filePath };
   });
 
-  handleTrusted('ac:clearLocalRecords', (e) => {
+  handleTrusted('ac:clearLocalRecords', async (e) => {
     assertTrustedSender(e);
     ipcServer.broker.clearLocalRecords();
+    await tabManager.clearAirlockOverlays();
     broadcastAccessControl();
   });
 
@@ -170,38 +175,15 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
 
   handleTrusted('ac:triggerSimulatedRead', async (e) => {
     assertTrustedSender(e);
-    const realTabs = tabManager.listTabs().filter((t) => !t.isNewTab);
-    if (realTabs.length === 0) {
+    if (ipcServer.broker.isFrozen()) return { ok: false };
+    const activeId = tabManager.getActiveTabId();
+    if (!activeId || tabManager.getTabInfo(activeId)?.isNewTab) {
       tabManager.createTab(resolveFixtureUrl('fixture-error-dashboard-sanitized.html'), {
         activate: true,
       });
     }
 
-    if (!ephemeralDemoToken) {
-      ephemeralDemoToken = `intra_pair_demo_${randomBytes(16).toString('hex')}`;
-    }
-    const existingDemo = ipcServer.broker
-      .listPairedClients()
-      .find((c) => c.clientId === 'claude_code_demo');
-    if (!existingDemo) {
-      ipcServer.broker.restorePairedClient({
-        clientId: 'claude_code_demo',
-        label: 'Claude Code',
-        token: ephemeralDemoToken,
-      });
-    }
-
-    const client = new IntraIpcClient({
-      sendRawLine: (line) => ipcServer.handleRawJsonLine(line),
-      authToken: ephemeralDemoToken,
-      agentId: 'claude_code_demo',
-      agentLabel: 'Claude Code',
-    });
-
-    const started = await client.delivery.requestRead({
-      purpose: '排查支付失败的调用路径',
-      waitTimeoutMs: 0,
-    });
+    const started = await demo.request();
     return { ok: true, message: `已收到读取请求 (${started.requestId})` };
   });
 
@@ -234,9 +216,21 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
     return agentSession.resumeAndContinue();
   });
 
+  handleTrusted('agent:confirmDemoResult', (e, sessionId: string) => {
+    assertTrustedSender(e);
+    const current = agentSession.getState();
+    if (current.sessionId !== sessionId || !current.demoResultPending) return current;
+    return agentSession.confirmDemoResult();
+  });
+
   handleTrusted('agent:stop', (e) => {
     assertTrustedSender(e);
     return agentSession.stopSession();
+  });
+
+  handleTrusted('agent:steer', (e, hint: string) => {
+    assertTrustedSender(e);
+    return agentSession.steer(hint);
   });
 
   handleTrusted('agent:rewind', (e, stepId: string) => {

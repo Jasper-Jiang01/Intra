@@ -1,5 +1,6 @@
 import {
   PageRefRegistry,
+  sanitizeUrl,
   type BrowserEngine,
   type InteractiveRefEntry,
   type ObservedPageSnapshot,
@@ -19,6 +20,7 @@ export type AgentPlanStepStatus =
   | 'pending'
   | 'running'
   | 'paused_human'
+  | 'interrupted'
   | 'done'
   | 'failed'
   | 'blocked';
@@ -44,6 +46,14 @@ export interface AgentChatMessage {
   timestamp: string;
 }
 
+export interface AgentSessionBudget {
+  modelCalls: number;
+  maxModelCalls: number;
+  promptCharsUsed: number;
+  maxPromptCharsBudget: number;
+  deltaSavedChars: number;
+}
+
 export interface AgentSessionState {
   sessionId: string;
   actor: string;
@@ -51,10 +61,13 @@ export interface AgentSessionState {
   status: 'idle' | 'running' | 'paused_human' | 'completed' | 'stopped';
   takeoverActive: boolean;
   pauseReason?: string;
+  demoResultPending?: boolean;
+  canSteer?: boolean;
   activeTabId?: string;
   lastStateFingerprint?: string;
   headStepId?: string;
   startedAt?: string;
+  budget?: AgentSessionBudget;
   steps: AgentPlanStep[];
   messages: AgentChatMessage[];
 }
@@ -75,10 +88,13 @@ export interface ZeroBodyStepTrace {
     | 'auth_wall'
     | 'locked_human'
     | 'loop_broken'
+    | 'budget_exceeded'
     | 'policy_denied'
     | 'error';
   elapsedMs: number;
   guardrail?: string;
+  promptMode?: 'full' | 'delta' | 'unchanged';
+  promptChars?: number;
 }
 
 export interface HarnessConfig {
@@ -87,6 +103,8 @@ export interface HarnessConfig {
   maxStuckTurns?: number;
   maxContextChars?: number;
   maxRefsInPrompt?: number;
+  maxModelCalls?: number;
+  maxPromptCharsBudget?: number;
 }
 
 export interface SafeBrowserAgentControllerOptions {
@@ -129,6 +147,26 @@ function parseRefNumber(rawRef: string): number | null {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
+// Trusted metadata for fixture-error-dashboard-sanitized.html. Never use page
+// comments, form values, or other untrusted content to compose the demo draft.
+const DEMO_ISSUE = {
+  id: 'ISSUE-48291',
+  exception: 'TypeError',
+  field: 'grantId',
+  frame: 'PermissionGateway.verify (gateway.ts:84)',
+} as const;
+
+function isTakeoverError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'code' in err && err.code === 'HUMAN_TAKEOVER_ACTIVE';
+}
+
+function requestsErrorSample(goal: string): boolean {
+  return (
+    /^(?:请|麻烦)?\s*(?:帮我)?\s*(?:打开|访问|前往|跳转到)\s*(?:一下)?\s*(?:示例|样例|模拟)(?:内部)?(?:报错|错误|监控|issue)/i.test(goal) ||
+    /^(?:please\s+)?(?:open|visit|go to)\s+(?:the\s+)?(?:sample|demo)\s+(?:error|issue|monitoring)\b/i.test(goal)
+  );
+}
+
 function normalizeUrlFromText(text: string): string | null {
   const urlM = text.match(/https?:\/\/[^\s"'<>]+/i);
   if (urlM?.[0]) return urlM[0];
@@ -166,21 +204,112 @@ function summarizeRefs(refs: InteractiveRefEntry[]): string {
     .join(' · ');
 }
 
+export type ObservedPageDelta =
+  | { mode: 'full' }
+  | { mode: 'unchanged' }
+  | {
+      mode: 'delta';
+      addedRefs: InteractiveRefEntry[];
+      removedRefs: string[];
+      addedLines: string[];
+    };
+
+function refSignature(r: InteractiveRefEntry): string {
+  return `${r.ref}|${r.role}|${(r.name || r.tag).replace(/\s+/g, ' ').trim().slice(0, 32)}|${r.locked ? 'L' : 'S'}`;
+}
+
 /**
- * Compacts observed page state and prior step summaries into a strictly bounded prompt budget
- * so long multi-step runs never blow context windows or re-send verbose JSON ref schemas.
+ * Change-gated DOM delta detector: avoids re-sending full page text and ref schemas
+ * when the agent stays on the same page.
  */
-export function buildCompactedPromptContext(input: {
+export function computeObservedPageDelta(
+  prev: ObservedPageSnapshot | null | undefined,
+  next: ObservedPageSnapshot | null | undefined,
+): ObservedPageDelta {
+  if (!prev || !next) return { mode: 'full' };
+  if (prev.tabId !== next.tabId || prev.sanitizedUrl !== next.sanitizedUrl) {
+    return { mode: 'full' };
+  }
+  if (prev.stateFingerprint && prev.stateFingerprint === next.stateFingerprint) {
+    return { mode: 'unchanged' };
+  }
+
+  const prevRefMap = new Map(prev.refs.map((r) => [refSignature(r), r]));
+  const nextRefMap = new Map(next.refs.map((r) => [refSignature(r), r]));
+
+  const addedRefs: InteractiveRefEntry[] = [];
+  for (const [sig, entry] of nextRefMap) {
+    if (!prevRefMap.has(sig)) addedRefs.push(entry);
+  }
+  const removedRefs: string[] = [];
+  for (const [sig, entry] of prevRefMap) {
+    if (!nextRefMap.has(sig)) removedRefs.push(entry.ref);
+  }
+
+  const prevLines = new Set(
+    prev.visibleText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean),
+  );
+  const addedLines: string[] = [];
+  for (const rawLine of next.visibleText.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || prevLines.has(line)) continue;
+    addedLines.push(line);
+    if (addedLines.length >= 24) break;
+  }
+
+  return { mode: 'delta', addedRefs, removedRefs, addedLines };
+}
+
+function formatCompactRefList(refs: readonly InteractiveRefEntry[], maxRefs: number): string {
+  return refs
+    .slice(0, maxRefs)
+    .map((r) => {
+      const tag = r.locked ? `${r.role} LOCKED` : r.role;
+      const label = (r.name || r.tag).replace(/\s+/g, ' ').trim().slice(0, 32);
+      return `${r.ref} [${tag}] "${label}"`;
+    })
+    .join(' | ');
+}
+
+export interface CompactedPromptResult {
+  context: string;
+  mode: 'full' | 'delta' | 'unchanged';
+  fullChars: number;
+  actualChars: number;
+  savedChars: number;
+}
+
+/**
+ * Compacts observed page state and prior step summaries into a strictly bounded prompt budget,
+ * applying change-gated delta diffing when staying on the same page and attaching live steering hints.
+ */
+export function buildCompactedPromptContextWithStats(input: {
   snap: ObservedPageSnapshot | null;
+  prevSnap?: ObservedPageSnapshot | null;
   history: readonly string[];
   conversation?: readonly { role: 'user' | 'assistant'; text: string }[];
+  steeringNotes?: readonly string[];
   maxContextChars: number;
   maxRefs: number;
-}): string {
-  const { snap, history, conversation, maxContextChars, maxRefs } = input;
+}): CompactedPromptResult {
+  const { snap, prevSnap, history, conversation, steeringNotes, maxContextChars, maxRefs } = input;
   const recentHistory = history.slice(-4);
   const historyBlock =
     recentHistory.length > 0 ? `Recent steps:\n${recentHistory.map((h) => `- ${h}`).join('\n')}` : '';
+
+  let steeringBlock = '';
+  if (steeringNotes && steeringNotes.length > 0) {
+    const items = steeringNotes
+      .slice(-3)
+      .map((s) => `- ${s.replace(/\s+/g, ' ').trim().slice(0, 200)}`)
+      .filter((s) => s.length > 2);
+    if (items.length > 0) {
+      steeringBlock = `User live steering (apply immediately on this turn):\n${items.join('\n')}`;
+    }
+  }
 
   let conversationBlock = '';
   if (conversation && conversation.length > 0) {
@@ -195,40 +324,111 @@ export function buildCompactedPromptContext(input: {
   }
 
   if (!snap) {
-    const base = [conversationBlock, historyBlock, 'No page observed yet.']
+    const base = [steeringBlock, conversationBlock, historyBlock, 'No page observed yet.']
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, maxContextChars);
+    return { context: base, mode: 'full', fullChars: base.length, actualChars: base.length, savedChars: 0 };
+  }
+
+  const buildFull = (): string => {
+    const compactRefs = formatCompactRefList(snap.refs, maxRefs);
+    const header = [
+      steeringBlock,
+      conversationBlock,
+      historyBlock,
+      `Current page: ${snap.title.slice(0, 80)} (${snap.sanitizedUrl.slice(0, 120)})`,
+      `stateFingerprint: ${snap.stateFingerprint}`,
+      `Controls: ${compactRefs || 'none'}`,
+    ]
       .filter(Boolean)
       .join('\n');
-    return base.slice(0, maxContextChars);
+    const envelopeOpen = '\n<untrusted_page>\n';
+    const envelopeClose = '\n</untrusted_page>';
+    const remaining = maxContextChars - header.length - envelopeOpen.length - envelopeClose.length;
+    if (remaining <= 0) return header.slice(0, maxContextChars);
+    return `${header}${envelopeOpen}${snap.visibleText.slice(0, remaining)}${envelopeClose}`;
+  };
+
+  const fullContext = buildFull();
+  const delta = computeObservedPageDelta(prevSnap, snap);
+
+  if (delta.mode === 'unchanged') {
+    const ctx = [
+      steeringBlock,
+      conversationBlock,
+      historyBlock,
+      `Current page: ${snap.title.slice(0, 80)} (${snap.sanitizedUrl.slice(0, 120)})`,
+      `stateFingerprint: ${snap.stateFingerprint} (unchanged from previous turn; reuse prior page & @N refs)`,
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, maxContextChars);
+    return {
+      context: ctx,
+      mode: 'unchanged',
+      fullChars: fullContext.length,
+      actualChars: ctx.length,
+      savedChars: Math.max(0, fullContext.length - ctx.length),
+    };
   }
 
-  const compactRefs = snap.refs
-    .slice(0, maxRefs)
-    .map((r) => {
-      const tag = r.locked ? `${r.role} LOCKED` : r.role;
-      const label = (r.name || r.tag).replace(/\s+/g, ' ').trim().slice(0, 32);
-      return `${r.ref} [${tag}] "${label}"`;
-    })
-    .join(' | ');
-
-  const headerParts = [
-    conversationBlock,
-    historyBlock,
-    `Current page: ${snap.title.slice(0, 80)} (${snap.sanitizedUrl.slice(0, 120)})`,
-    `stateFingerprint: ${snap.stateFingerprint}`,
-    `Controls: ${compactRefs || 'none'}`,
-  ].filter(Boolean);
-
-  const header = headerParts.join('\n');
-  const envelopeOpen = '\n<untrusted_page>\n';
-  const envelopeClose = '\n</untrusted_page>';
-  const remaining = maxContextChars - header.length - envelopeOpen.length - envelopeClose.length;
-
-  if (remaining <= 0) {
-    return header.slice(0, maxContextChars);
+  if (delta.mode === 'delta') {
+    const addedCompact = formatCompactRefList(delta.addedRefs, maxRefs);
+    const removedCompact = delta.removedRefs.slice(0, maxRefs).join(', ');
+    const header = [
+      steeringBlock,
+      conversationBlock,
+      historyBlock,
+      `Current page: ${snap.title.slice(0, 80)} (${snap.sanitizedUrl.slice(0, 120)})`,
+      `stateFingerprint: ${snap.stateFingerprint} (delta from previous turn)`,
+      addedCompact ? `Added/changed controls: ${addedCompact}` : 'Added/changed controls: none',
+      removedCompact ? `Removed refs: ${removedCompact}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const open = '\n<untrusted_page_delta>\n';
+    const close = '\n</untrusted_page_delta>';
+    const body = delta.addedLines.join('\n');
+    const remaining = maxContextChars - header.length - open.length - close.length;
+    const candidate =
+      remaining <= 0
+        ? header.slice(0, maxContextChars)
+        : `${header}${open}${body.slice(0, remaining)}${close}`;
+    if (candidate.length < fullContext.length) {
+      return {
+        context: candidate,
+        mode: 'delta',
+        fullChars: fullContext.length,
+        actualChars: candidate.length,
+        savedChars: Math.max(0, fullContext.length - candidate.length),
+      };
+    }
   }
 
-  const truncatedPageText = snap.visibleText.slice(0, remaining);
-  return `${header}${envelopeOpen}${truncatedPageText}${envelopeClose}`;
+  return {
+    context: fullContext,
+    mode: 'full',
+    fullChars: fullContext.length,
+    actualChars: fullContext.length,
+    savedChars: 0,
+  };
+}
+
+/**
+ * Compacts observed page state and prior step summaries into a strictly bounded prompt budget
+ * so long multi-step runs never blow context windows or re-send verbose JSON ref schemas.
+ */
+export function buildCompactedPromptContext(input: {
+  snap: ObservedPageSnapshot | null;
+  prevSnap?: ObservedPageSnapshot | null;
+  history: readonly string[];
+  conversation?: readonly { role: 'user' | 'assistant'; text: string }[];
+  steeringNotes?: readonly string[];
+  maxContextChars: number;
+  maxRefs: number;
+}): string {
+  return buildCompactedPromptContextWithStats(input).context;
 }
 
 /**
@@ -246,17 +446,16 @@ export class SafeBrowserAgentController {
   private executionTrace: ZeroBodyStepTrace[] = [];
   private sessionStartedAtMs = 0;
   private lastKnownUrl?: string;
-  private abortFlag = false;
   private activeRunToken = 0;
-  private sessionEpoch = 0;
-  private activeLoopDepth = 0;
+  private activeLoop?: 'chat' | 'demo';
   private llmContextSeq = 0;
   private llmContextKey = 'offline';
   private llmContextBoundaryMsgId = 0;
   private currentTurnIntent?: string;
+  private pendingSteerHints: string[] = [];
   private pendingContinuation:
     | { kind: 'chat'; goal: string; tabId?: string; readOnly?: boolean; actorLabel?: string }
-    | { kind: 'demo'; tabId?: string }
+    | { kind: 'demo'; stepId: string }
     | null = null;
   private resumeWaiters: Array<() => void> = [];
 
@@ -279,15 +478,29 @@ export class SafeBrowserAgentController {
   ): void {
     const nextKey = contextKey ?? (callLlmChat ? `llm_${(this.llmContextSeq += 1)}` : 'offline');
     if (nextKey !== this.llmContextKey || callLlmChat !== this.options.callLlmChat) {
+      // A plan and its page observations belong to exactly one model context.
+      if (this.activeLoop === 'chat') {
+        if (this.state.takeoverActive) {
+          this.switchRun();
+          this.emit();
+        } else {
+          this.stopSession();
+        }
+      }
+      if (this.pendingContinuation?.kind === 'chat') this.pendingContinuation = null;
       this.llmContextKey = nextKey;
       this.llmContextBoundaryMsgId = this.msgSeq;
-      this.pendingContinuation = null;
     }
     this.options.callLlmChat = callLlmChat;
   }
 
+  private canSteer(): boolean {
+    return this.state.status === 'running' && this.activeLoop === 'chat' &&
+      Boolean(this.options.callLlmChat) && !this.options.isFrozen();
+  }
+
   getState(): AgentSessionState {
-    return structuredClone(this.state);
+    return { ...structuredClone(this.state), canSteer: this.canSteer() };
   }
 
   /**
@@ -476,18 +689,41 @@ export class SafeBrowserAgentController {
     void this.options.getBrowserEngine().clearAgentCursor?.(tabId);
   }
 
-  private async waitIfPausedOrAborted(runToken?: number): Promise<boolean> {
-    if (this.abortFlag) return false;
-    if (runToken !== undefined && this.activeRunToken !== runToken) return false;
-    if (!this.state.takeoverActive) return true;
-    await new Promise<void>((resolve) => {
-      this.resumeWaiters.push(resolve);
-    });
-    if (runToken !== undefined && this.activeRunToken !== runToken) return false;
-    return !this.abortFlag;
+  // One generation owns both browser operations and their follow-up messages.
+  // Invalidating it also retires paused loops, even when the engine cannot cancel I/O.
+  private switchRun(next?: 'chat' | 'demo'): number {
+    this.activeRunToken += 1;
+    this.activeLoop = next;
+    this.currentTurnIntent = undefined;
+    this.pendingSteerHints = [];
+    const previous = this.pendingContinuation;
+    if (previous?.kind === 'demo') {
+      const step = this.state.steps.find((entry) => entry.id === previous.stepId);
+      if (step?.status === 'paused_human') step.status = 'blocked';
+    }
+    this.state.demoResultPending = undefined;
+    this.pendingContinuation = null;
+    for (const step of this.state.steps) {
+      if (step.status === 'running') step.status = 'failed';
+    }
+    for (const resolve of this.resumeWaiters.splice(0)) resolve();
+    return this.activeRunToken;
+  }
+
+  private finishRun(runToken: number): void {
+    if (this.activeRunToken !== runToken) return;
+    this.activeLoop = undefined;
+    this.currentTurnIntent = undefined;
+  }
+
+  private async waitForResume(runToken: number): Promise<void> {
+    while (this.activeRunToken === runToken && this.state.takeoverActive) {
+      await new Promise<void>((resolve) => this.resumeWaiters.push(resolve));
+    }
   }
 
   takeOver(reason?: string): AgentSessionState {
+    if (this.state.demoResultPending) return this.getState();
     this.state.takeoverActive = true;
     this.state.status = 'paused_human';
     this.state.pauseReason =
@@ -504,12 +740,25 @@ export class SafeBrowserAgentController {
   }
 
   resumeFromTakeover(): AgentSessionState {
+    if (!this.isPausedForHuman()) return this.getState();
+    // Returning browser control alone gives no evidence of a human decision.
+    // Keep the protected operation locked until a separate confirmation or stop.
+    if (this.pendingContinuation?.kind === 'demo') {
+      if (!this.state.demoResultPending) {
+        this.state.demoResultPending = true;
+        this.state.pauseReason =
+          '演示结果待人工确认。系统无法自动验证人工操作。请核对页面后确认结果并结束演示，或选择「停止」。';
+        this.addMessage('assistant', this.state.pauseReason);
+      }
+      return this.getState();
+    }
+
     this.state.takeoverActive = false;
     this.state.pauseReason = undefined;
     for (const s of this.state.steps) {
       if (s.status === 'paused_human') {
         s.status = 'done';
-        s.detail = s.detail ? `${s.detail} · 已由你确认并交还 AI` : '已由你确认并交还 AI';
+        s.detail = s.detail ? `${s.detail} · 已交还控制权` : '已交还控制权';
       }
     }
     this.state.status = this.state.steps.some((s) => s.status === 'running')
@@ -522,7 +771,29 @@ export class SafeBrowserAgentController {
     return this.getState();
   }
 
+  confirmDemoResult(): AgentSessionState {
+    const pending = this.pendingContinuation;
+    if (
+      pending?.kind !== 'demo' ||
+      !this.state.demoResultPending ||
+      !this.state.takeoverActive ||
+      this.state.status !== 'paused_human'
+    ) return this.getState();
+
+    this.pendingContinuation = null;
+    this.state.demoResultPending = undefined;
+    this.state.pauseReason = undefined;
+    this.state.takeoverActive = false;
+    this.state.status = 'completed';
+    this.updateStep(pending.stepId, { status: 'done', detail: '用户已确认演示结果' });
+    this.addMessage('system', '用户已确认演示结果，演示已结束。');
+    return this.getState();
+  }
+
   async resumeAndContinue(): Promise<AgentSessionState> {
+    if (!this.isPausedForHuman()) return this.getState();
+    if (this.pendingContinuation?.kind === 'demo') return this.resumeFromTakeover();
+
     const hadWaiters = this.resumeWaiters.length > 0;
     const continuation = this.pendingContinuation;
     this.pendingContinuation = null;
@@ -532,62 +803,16 @@ export class SafeBrowserAgentController {
       return this.getState();
     }
 
-    if (continuation?.kind === 'demo') {
-      const runToken = (this.activeRunToken += 1);
-      this.abortFlag = false;
-      this.state.status = 'running';
-      this.state.actor = 'Codex';
-      this.activeLoopDepth += 1;
-      this.emit();
-      try {
-        const snap = await this.observePage('Codex', continuation.tabId);
-        if (this.activeRunToken !== runToken) return this.getState();
-        if (snap.authWallDetected) {
-          this.pendingContinuation = continuation;
-          return this.getState();
-        }
-        this.addStep({
-          actor: 'Codex',
-          title: '已确认人工操作结果，排障任务完成',
-          action: 'reply',
-          status: 'done',
-          url: snap.sanitizedUrl,
-          detail: '所有高危操作已由你确认，协作排障已完成',
-        });
-        this.addMessage(
-          'assistant',
-          '已确认你在左侧完成的操作，当前页面状态正常，多 Agent 协作排障已完成。',
-        );
-        this.state.status = 'completed';
-        this.clearActiveCursor(continuation.tabId);
-        this.emit();
-      } catch (err) {
-        if (this.activeRunToken === runToken) {
-          this.state.status = 'stopped';
-          this.addMessage(
-            'assistant',
-            `继续执行时发生异常：${err instanceof Error ? err.message : String(err)}`,
-          );
-          this.emit();
-        }
-      } finally {
-        this.activeLoopDepth = Math.max(0, this.activeLoopDepth - 1);
-      }
-      return this.getState();
-    }
-
     if (continuation?.kind === 'chat') {
-      const runToken = (this.activeRunToken += 1);
+      const runToken = this.switchRun('chat');
       const actor = continuation.actorLabel || 'Intra AI';
-      this.abortFlag = false;
       this.state.status = 'running';
       this.state.actor = actor;
-      this.activeLoopDepth += 1;
       this.emit();
       try {
         if (this.options.callLlmChat) {
           await this.runLlmChatLoop(
-            `用户已完成人工操作并交还控制权，请查看最新页面状态并继续完成原目标：${continuation.goal}`,
+            `用户已交还控制权，请查看最新页面状态并根据实际结果继续完成原目标：${continuation.goal}`,
             continuation.tabId,
             { readOnly: continuation.readOnly, runToken, actor },
           );
@@ -597,6 +822,7 @@ export class SafeBrowserAgentController {
             this.addMessage('assistant', '已交还控制权，你可以继续告诉我下一步指令。');
           } else {
             const snap = await this.observePage(actor, tabId);
+            if (this.activeRunToken !== runToken) return this.getState();
             if (snap.authWallDetected) {
               this.pendingContinuation = continuation;
               this.addMessage(
@@ -621,12 +847,16 @@ export class SafeBrowserAgentController {
         if (this.activeRunToken !== runToken) return this.getState();
         if (this.isPausedForHuman()) {
           this.pendingContinuation = continuation;
-        } else if (!this.abortFlag) {
+        } else {
           this.state.status = 'completed';
           this.clearActiveCursor(continuation.tabId);
         }
       } catch (err) {
         if (this.activeRunToken !== runToken) return this.getState();
+        if (isTakeoverError(err)) {
+          this.pendingContinuation = continuation;
+          return this.getState();
+        }
         this.state.status = 'stopped';
         this.addMessage(
           'assistant',
@@ -634,8 +864,7 @@ export class SafeBrowserAgentController {
         );
         this.clearActiveCursor(continuation.tabId);
       } finally {
-        this.currentTurnIntent = undefined;
-        this.activeLoopDepth = Math.max(0, this.activeLoopDepth - 1);
+        this.finishRun(runToken);
       }
       this.emit();
       return this.getState();
@@ -651,35 +880,63 @@ export class SafeBrowserAgentController {
   }
 
   stopSession(): AgentSessionState {
-    this.abortFlag = true;
-    this.activeRunToken += 1;
-    this.pendingContinuation = null;
+    this.switchRun();
     this.state.takeoverActive = false;
     this.state.pauseReason = undefined;
     this.state.status = 'stopped';
+    this.state.lastStateFingerprint = undefined;
     for (const s of this.state.steps) {
-      if (s.status === 'running' || s.status === 'paused_human') {
-        s.status = 'failed';
-      }
+      if (s.status === 'paused_human') s.status = 'failed';
     }
     this.clearActiveCursor();
     this.refRegistry.clear();
-    const waiters = this.resumeWaiters.splice(0);
-    for (const resolve of waiters) resolve();
     this.addMessage('system', '已停止当前操作。');
     this.emit();
     return this.getState();
   }
 
+  /**
+   * Mid-flight steering: injects a live redirection hint into the next turn of an active run
+   * without stopping the session or discarding page state.
+   */
+  steer(rawHint: string): AgentSessionState {
+    const cleanHint = rawHint.replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (!cleanHint || !this.canSteer()) {
+      return this.getState();
+    }
+    this.pendingSteerHints.push(cleanHint);
+    if (this.pendingSteerHints.length > 5) {
+      this.pendingSteerHints.splice(0, this.pendingSteerHints.length - 5);
+    }
+    this.addMessage('user', cleanHint);
+    this.addStep({
+      actor: 'You',
+      title: '已收到实时纠偏指令',
+      action: 'read',
+      status: 'done',
+      detail: cleanHint.slice(0, 80),
+    });
+    this.recordTrace({
+      actor: 'user',
+      action: 'harness',
+      sanitizedUrl: this.lastKnownUrl,
+      stateBefore: this.state.lastStateFingerprint,
+      stateAfter: this.state.lastStateFingerprint,
+      stateChanged: false,
+      outcome: 'ok',
+      elapsedMs: 0,
+      guardrail: 'mid_flight_steer',
+    });
+    return this.getState();
+  }
+
   clearChat(): AgentSessionState {
-    this.abortFlag = true;
-    this.activeRunToken += 1;
-    this.sessionEpoch += 1;
+    this.switchRun();
     this.llmContextBoundaryMsgId = this.msgSeq;
-    this.pendingContinuation = null;
     this.sessionStartedAtMs = 0;
     this.lastKnownUrl = undefined;
     this.executionTrace = [];
+    this.pendingSteerHints = [];
     this.state = {
       sessionId: `sess_${Date.now()}`,
       actor: 'Intra AI',
@@ -688,13 +945,12 @@ export class SafeBrowserAgentController {
       takeoverActive: false,
       headStepId: undefined,
       startedAt: undefined,
+      budget: undefined,
       steps: [],
       messages: [],
     };
     this.clearActiveCursor();
     this.refRegistry.clear();
-    const waiters = this.resumeWaiters.splice(0);
-    for (const resolve of waiters) resolve();
     this.emit();
     return this.getState();
   }
@@ -705,13 +961,9 @@ export class SafeBrowserAgentController {
       return this.getState();
     }
 
-    this.abortFlag = false;
-    this.activeRunToken += 1;
-    this.pendingContinuation = null;
+    const runToken = this.switchRun();
     this.state.takeoverActive = false;
     this.state.pauseReason = undefined;
-    const waiters = this.resumeWaiters.splice(0);
-    for (const resolve of waiters) resolve();
     this.state.status = 'idle';
 
     const tabId = this.resolveTargetTabId();
@@ -732,6 +984,7 @@ export class SafeBrowserAgentController {
     if (canNavigate && target.url && engine.navigateControlled) {
       this.assertCanAct(this.state.actor || 'Intra AI', tabId ?? undefined, target.url);
       const nav = await engine.navigateControlled(tabId ?? 'tab_1', target.url);
+      if (this.activeRunToken !== runToken) return this.getState();
       this.state.activeTabId = nav.tabId;
       this.lastKnownUrl = nav.sanitizedUrl;
       this.refRegistry.invalidateTab(nav.tabId);
@@ -791,12 +1044,12 @@ export class SafeBrowserAgentController {
       throw new Error('BrowserEngine does not support observePage.');
     }
 
-    const epoch = this.sessionEpoch;
+    const runToken = this.activeRunToken;
     let snap: ObservedPageSnapshot;
     try {
       snap = await engine.observePage(tabId);
     } catch (err) {
-      if (this.sessionEpoch === epoch) {
+      if (this.activeRunToken === runToken) {
         this.updateStep(step.id, {
           status: 'failed',
           detail: err instanceof Error ? err.message : String(err),
@@ -804,11 +1057,24 @@ export class SafeBrowserAgentController {
       }
       throw err;
     }
-    if (this.sessionEpoch !== epoch) {
-      return { ...snap, visibleText: snap.visibleText.slice(0, 6000) };
+    if (this.activeRunToken !== runToken) {
+      // A superseded observation never passed the final URL policy check.
+      if (typeof actorOrPrincipal !== 'string') {
+        throw new PermissionError('PERMISSION_DENIED', 'Observation cancelled.');
+      }
+      return { ...snap, visibleText: '', refs: [] };
     }
-    // Double-check policy against the resolved sanitizedUrl
-    this.assertCanAct(actorOrPrincipal, tabId, snap.sanitizedUrl);
+    // Double-check policy against the resolved sanitizedUrl before storing the snapshot.
+    try {
+      this.assertCanAct(actorOrPrincipal, tabId, snap.sanitizedUrl);
+    } catch (err) {
+      const interrupted = isTakeoverError(err);
+      this.updateStep(step.id, {
+        status: interrupted ? 'interrupted' : 'blocked',
+        detail: interrupted ? '人工接管已中断本次读取' : '页面读取未通过策略检查',
+      });
+      throw err;
+    }
 
     this.lastKnownUrl = snap.sanitizedUrl;
     this.refRegistry.storeSnapshot({
@@ -837,7 +1103,7 @@ export class SafeBrowserAgentController {
         url: snap.sanitizedUrl,
         detail: `已读取「${snap.title}」，识别出 ${snap.refs.length} 个控件（敏感受保护）`,
       });
-      if (this.state.status === 'running' && this.activeLoopDepth === 0) {
+      if (this.state.status === 'running' && !this.activeLoop) {
         this.state.status = 'completed';
       }
       this.emit();
@@ -907,12 +1173,12 @@ export class SafeBrowserAgentController {
       throw new Error('BrowserEngine does not support navigateControlled.');
     }
 
-    const epoch = this.sessionEpoch;
+    const runToken = this.activeRunToken;
     let res: { tabId: string; sanitizedUrl: string; title: string; documentVersion: string };
     try {
       res = await engine.navigateControlled(tabId, trimmed, { allowFile: !isExternal });
     } catch (err) {
-      if (this.sessionEpoch === epoch) {
+      if (this.activeRunToken === runToken) {
         this.updateStep(step.id, {
           status: 'failed',
           detail: err instanceof Error ? err.message : String(err),
@@ -920,7 +1186,7 @@ export class SafeBrowserAgentController {
       }
       throw err;
     }
-    if (this.sessionEpoch !== epoch) {
+    if (this.activeRunToken !== runToken) {
       return res;
     }
     this.refRegistry.invalidateTab(res.tabId);
@@ -933,7 +1199,7 @@ export class SafeBrowserAgentController {
       url: res.sanitizedUrl,
       detail: `已加载「${res.title || res.sanitizedUrl}」`,
     });
-    if (this.state.status === 'running' && this.activeLoopDepth === 0) {
+    if (this.state.status === 'running' && !this.activeLoop) {
       this.state.status = 'completed';
       this.emit();
     }
@@ -1020,9 +1286,9 @@ export class SafeBrowserAgentController {
       return { ok: false, code: 'UNSUPPORTED', message: 'clickRef unsupported.' };
     }
 
-    const epoch = this.sessionEpoch;
+    const runToken = this.activeRunToken;
     const clickRes = await engine.clickRef(tabId, refNum, actor);
-    if (this.sessionEpoch !== epoch) {
+    if (this.activeRunToken !== runToken) {
       return { ok: false, code: 'SESSION_CLEARED', message: '会话已重置。' };
     }
     if (!clickRes.ok) {
@@ -1119,9 +1385,9 @@ export class SafeBrowserAgentController {
       return { ok: false, code: 'UNSUPPORTED', message: 'fillRef unsupported.' };
     }
 
-    const epoch = this.sessionEpoch;
+    const runToken = this.activeRunToken;
     const fillRes = await engine.fillRef(tabId, refNum, value, actor);
-    if (this.sessionEpoch !== epoch) {
+    if (this.activeRunToken !== runToken) {
       return { ok: false, code: 'SESSION_CLEARED', message: '会话已重置。' };
     }
     if (!fillRes.ok) {
@@ -1166,12 +1432,12 @@ export class SafeBrowserAgentController {
       status: 'running',
     });
 
-    const epoch = this.sessionEpoch;
+    const runToken = this.activeRunToken;
     const engine = this.options.getBrowserEngine();
     const res = engine.scrollPage
       ? await engine.scrollPage(tabId, direction, amount, actor)
       : { ok: false };
-    if (this.sessionEpoch !== epoch) {
+    if (this.activeRunToken !== runToken) {
       return { ok: false, direction };
     }
     this.updateStep(step.id, { status: res.ok ? 'done' : 'failed' });
@@ -1190,17 +1456,15 @@ export class SafeBrowserAgentController {
 
     const readOnly = Boolean(options?.readOnly);
     const actor = options?.actorLabel?.trim() || 'Intra AI';
-    const runToken = (this.activeRunToken += 1);
-    this.abortFlag = false;
-    this.currentTurnIntent = undefined;
+    const replaceGoal = this.state.status === 'stopped' || this.activeLoop === 'demo';
+    const runToken = this.switchRun('chat');
     this.state.takeoverActive = false;
     this.state.pauseReason = undefined;
     this.state.actor = actor;
-    if (!this.state.goal || this.state.steps.length === 0) {
+    if (replaceGoal || !this.state.goal || this.state.steps.length === 0) {
       this.state.goal = trimmed;
     }
     this.state.status = 'running';
-    this.activeLoopDepth += 1;
     this.addMessage('user', trimmed);
 
     try {
@@ -1210,7 +1474,18 @@ export class SafeBrowserAgentController {
         await this.runLocalChatLoop(trimmed, preferredTabId, { readOnly, runToken, actor });
       }
       if (this.activeRunToken !== runToken) return this.getState();
-      if (this.isPausedForHuman()) {
+      if (!this.isPausedForHuman()) this.state.status = 'completed';
+    } catch (err) {
+      if (this.activeRunToken !== runToken) return this.getState();
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isTakeoverError(err)) {
+        this.state.status = 'paused_human';
+      } else {
+        this.state.status = 'stopped';
+        this.addMessage('assistant', `操作已暂停：${msg}`);
+      }
+    } finally {
+      if (this.activeRunToken === runToken && this.isPausedForHuman()) {
         this.pendingContinuation = {
           kind: 'chat',
           goal: trimmed,
@@ -1218,22 +1493,8 @@ export class SafeBrowserAgentController {
           readOnly,
           actorLabel: actor,
         };
-      } else if (!this.abortFlag) {
-        this.pendingContinuation = null;
-        this.state.status = 'completed';
       }
-    } catch (err) {
-      if (this.activeRunToken !== runToken) return this.getState();
-      const msg = err instanceof Error ? err.message : String(err);
-      if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'HUMAN_TAKEOVER_ACTIVE') {
-        this.state.status = 'paused_human';
-      } else {
-        this.state.status = 'stopped';
-        this.addMessage('assistant', `操作已暂停：${msg}`);
-      }
-    } finally {
-      this.currentTurnIntent = undefined;
-      this.activeLoopDepth = Math.max(0, this.activeLoopDepth - 1);
+      this.finishRun(runToken);
     }
 
     if (this.state.status === 'completed' || this.state.status === 'stopped') {
@@ -1246,18 +1507,16 @@ export class SafeBrowserAgentController {
 
   private async runLocalChatLoop(
     goal: string,
-    preferredTabId?: string,
-    opts?: { readOnly?: boolean; runToken?: number; actor?: string },
+    preferredTabId: string | undefined,
+    opts: { readOnly?: boolean; runToken: number; actor: string },
   ): Promise<void> {
-    const readOnly = Boolean(opts?.readOnly);
-    const runToken = opts?.runToken;
-    const actor = opts?.actor || 'Intra AI';
+    const { readOnly, runToken, actor } = opts;
     const isClickCmd = /(?:点击|点一下|click)\s*(@\d+)/i.test(goal);
     const isFillCmd = /(?:填(?:写)?|输入|fill)\s*(@\d+)\s+(.+)/i.test(goal);
     const isScrollCmd = /向下滚|往下滚|下滑|scroll\s*down|向上滚|往上滚|上滑|scroll\s*up/i.test(goal);
     const explicitUrl =
       normalizeUrlFromText(goal) ??
-      (/示例报错|监控页|排查报错|issue/i.test(goal) ? this.options.resolveStarterErrorUrl?.() ?? null : null);
+      (requestsErrorSample(goal) ? this.options.resolveStarterErrorUrl?.() ?? null : null);
 
     if (readOnly && (isClickCmd || isFillCmd || isScrollCmd || explicitUrl)) {
       this.addStep({
@@ -1290,8 +1549,10 @@ export class SafeBrowserAgentController {
         const snap = await this.observePage(actor, tabId);
         fp = snap.stateFingerprint;
       }
-      if (!(await this.waitIfPausedOrAborted(runToken))) return;
+      await this.waitForResume(runToken);
+      if (this.activeRunToken !== runToken) return;
       const res = await this.click(actor, clickM[1], fp, tabId);
+      if (this.activeRunToken !== runToken) return;
       this.addMessage(
         'assistant',
         res.ok
@@ -1317,8 +1578,10 @@ export class SafeBrowserAgentController {
         const snap = await this.observePage(actor, tabId);
         fp = snap.stateFingerprint;
       }
-      if (!(await this.waitIfPausedOrAborted(runToken))) return;
+      await this.waitForResume(runToken);
+      if (this.activeRunToken !== runToken) return;
       const res = await this.fill(actor, fillM[1], fillM[2].trim(), fp, tabId);
+      if (this.activeRunToken !== runToken) return;
       this.addMessage(
         'assistant',
         res.ok
@@ -1331,11 +1594,13 @@ export class SafeBrowserAgentController {
     // 3. Scroll command
     if (/向下滚|往下滚|下滑|scroll\s*down/i.test(goal)) {
       await this.scroll(actor, 'down', 560, preferredTabId);
+      if (this.activeRunToken !== runToken) return;
       this.addMessage('assistant', '已帮你向下滚动左侧网页，需要我读取新出现的内容吗？');
       return;
     }
     if (/向上滚|往上滚|上滑|scroll\s*up/i.test(goal)) {
       await this.scroll(actor, 'up', 560, preferredTabId);
+      if (this.activeRunToken !== runToken) return;
       this.addMessage('assistant', '已帮你向上滚动左侧网页。');
       return;
     }
@@ -1343,7 +1608,8 @@ export class SafeBrowserAgentController {
     // 4. Open sample error console or explicit URL
     let targetTabId = preferredTabId;
     if (explicitUrl) {
-      if (!(await this.waitIfPausedOrAborted(runToken))) return;
+      await this.waitForResume(runToken);
+      if (this.activeRunToken !== runToken) return;
       const nav = await this.navigate(actor, explicitUrl, targetTabId);
       targetTabId = nav.tabId;
     } else if (!this.resolveTargetTabId(targetTabId)) {
@@ -1356,8 +1622,10 @@ export class SafeBrowserAgentController {
       return;
     }
 
-    if (!(await this.waitIfPausedOrAborted(runToken))) return;
+    await this.waitForResume(runToken);
+    if (this.activeRunToken !== runToken) return;
     const snap = await this.observePage(actor, targetTabId);
+    if (this.activeRunToken !== runToken) return;
     if (snap.authWallDetected) {
       this.addMessage(
         'assistant',
@@ -1366,7 +1634,8 @@ export class SafeBrowserAgentController {
       return;
     }
 
-    if (!(await this.waitIfPausedOrAborted(runToken))) return;
+    await this.waitForResume(runToken);
+    if (this.activeRunToken !== runToken) return;
     const preview = snap.visibleText
       .split('\n')
       .map((l) => l.trim())
@@ -1383,17 +1652,19 @@ export class SafeBrowserAgentController {
 
   private async runLlmChatLoop(
     goal: string,
-    preferredTabId?: string,
-    opts?: { readOnly?: boolean; runToken?: number; actor?: string },
+    preferredTabId: string | undefined,
+    opts: { readOnly?: boolean; runToken: number; actor: string },
   ): Promise<void> {
-    const readOnly = Boolean(opts?.readOnly);
-    const runToken = opts?.runToken;
-    const actor = opts?.actor || 'Intra AI';
+    const { readOnly, runToken, actor } = opts;
+    const callLlmChat = this.options.callLlmChat;
+    if (!callLlmChat) return;
     const maxTurns = this.options.harness?.maxTurns ?? 10;
     const maxRepeatedActions = this.options.harness?.maxRepeatedActions ?? 2;
     const maxStuckTurns = this.options.harness?.maxStuckTurns ?? 3;
     const maxContextChars = this.options.harness?.maxContextChars ?? 3600;
     const maxRefsInPrompt = this.options.harness?.maxRefsInPrompt ?? 20;
+    const maxModelCalls = this.options.harness?.maxModelCalls ?? maxTurns;
+    const maxPromptCharsBudget = this.options.harness?.maxPromptCharsBudget ?? 24_000;
 
     const conversation = this.state.messages
       .slice(0, -1)
@@ -1405,33 +1676,95 @@ export class SafeBrowserAgentController {
       .map((m) => ({ role: m.role, text: m.text }));
 
     let lastSnap: ObservedPageSnapshot | null = null;
+    let prevPromptSnap: ObservedPageSnapshot | null = null;
     let activeTabId = preferredTabId;
     const history: string[] = [];
+    const activeSteeringNotes: string[] = [];
     let lastActionKey = '';
     let consecutiveSameAction = 0;
     let consecutiveNoOpTurns = 0;
     let parseFailures = 0;
+    let modelCalls = 0;
+    let promptCharsUsed = 0;
+    let deltaSavedChars = 0;
+
+    this.state.budget = {
+      modelCalls: 0,
+      maxModelCalls,
+      promptCharsUsed: 0,
+      maxPromptCharsBudget,
+      deltaSavedChars: 0,
+    };
 
     const systemPrompt = readOnly
       ? `${PLANNER_SYSTEM_PROMPT}\nREAD-ONLY MODE: You may ONLY use "observe" or "done". Do NOT return navigate, click, fill, or scroll.`
       : PLANNER_SYSTEM_PROMPT;
 
     for (let turn = 0; turn < maxTurns; turn += 1) {
-      if (!(await this.waitIfPausedOrAborted(runToken))) return;
+      await this.waitForResume(runToken);
+      if (this.activeRunToken !== runToken) return;
       const turnStartMs = Date.now();
-      const context = buildCompactedPromptContext({
+
+      if (this.pendingSteerHints.length > 0) {
+        const incoming = this.pendingSteerHints.splice(0);
+        activeSteeringNotes.push(...incoming);
+        if (activeSteeringNotes.length > 3) {
+          activeSteeringNotes.splice(0, activeSteeringNotes.length - 3);
+        }
+        consecutiveSameAction = 0;
+        consecutiveNoOpTurns = 0;
+      }
+
+      const compacted = buildCompactedPromptContextWithStats({
         snap: lastSnap,
+        prevSnap: prevPromptSnap,
         history,
         conversation,
+        steeringNotes: activeSteeringNotes,
         maxContextChars,
         maxRefs: maxRefsInPrompt,
       });
 
-      const raw = await this.options.callLlmChat!(
-        systemPrompt,
-        `User goal: ${goal}\nTurn: ${turn + 1}/${maxTurns}\n${context}`,
-      );
-      if (runToken !== undefined && this.activeRunToken !== runToken) return;
+      const userPrompt = `User goal: ${goal}\nTurn: ${turn + 1}/${maxTurns}\n${compacted.context}`;
+      const turnPromptChars = systemPrompt.length + userPrompt.length;
+
+      if (
+        modelCalls >= maxModelCalls ||
+        (modelCalls > 0 && promptCharsUsed + turnPromptChars > maxPromptCharsBudget)
+      ) {
+        this.recordTrace({
+          actor,
+          action: 'harness',
+          sanitizedUrl: lastSnap?.sanitizedUrl,
+          stateBefore: lastSnap?.stateFingerprint,
+          stateAfter: lastSnap?.stateFingerprint,
+          stateChanged: false,
+          outcome: 'budget_exceeded',
+          elapsedMs: Date.now() - turnStartMs,
+          guardrail: 'budget_cap',
+          promptMode: compacted.mode,
+          promptChars: turnPromptChars,
+        });
+        this.takeOver('本轮任务已达到安全预算上限，已自动暂停并交给你决定是否继续。');
+        this.addMessage('assistant', '已达到单次任务调用/上下文预算上限，为控制费用与风险已暂停并交给你接管。');
+        return;
+      }
+
+      modelCalls += 1;
+      promptCharsUsed += turnPromptChars;
+      deltaSavedChars += compacted.savedChars;
+      this.state.budget = {
+        modelCalls,
+        maxModelCalls,
+        promptCharsUsed,
+        maxPromptCharsBudget,
+        deltaSavedChars,
+      };
+      this.emit();
+
+      const raw = await callLlmChat(systemPrompt, userPrompt);
+      if (this.activeRunToken !== runToken) return;
+      prevPromptSnap = lastSnap;
       const cleaned = extractJsonObject(raw);
 
       let parsed: {
@@ -1542,6 +1875,7 @@ export class SafeBrowserAgentController {
         if (act.type === 'navigate' && act.url) {
           traceAction = 'navigate';
           const nav = await this.navigate(actor, act.url, activeTabId);
+          if (this.activeRunToken !== runToken) return;
           activeTabId = nav.tabId;
           lastSnap = await this.observePage(actor, activeTabId);
         } else if (act.type === 'observe') {
@@ -1563,6 +1897,7 @@ export class SafeBrowserAgentController {
         } else if (act.type === 'click' && act.ref && lastSnap) {
           traceAction = 'click';
           const r = await this.click(actor, act.ref, lastSnap.stateFingerprint, activeTabId);
+          if (this.activeRunToken !== runToken) return;
           if (!r.ok) {
             this.addMessage('assistant', `已暂停：${r.message ?? '该操作需要你亲自完成。'}`);
             return;
@@ -1577,6 +1912,7 @@ export class SafeBrowserAgentController {
             lastSnap.stateFingerprint,
             activeTabId,
           );
+          if (this.activeRunToken !== runToken) return;
           if (!r.ok) {
             this.addMessage('assistant', `已暂停：${r.message ?? '该输入框受保护。'}`);
             return;
@@ -1585,14 +1921,16 @@ export class SafeBrowserAgentController {
         } else if (act.type === 'scroll') {
           traceAction = 'scroll';
           await this.scroll(actor, act.direction ?? 'down', 520, activeTabId);
+          if (this.activeRunToken !== runToken) return;
           lastSnap = await this.observePage(actor, activeTabId);
         } else {
           this.addMessage('assistant', parsed.reply || '已完成当前步骤。');
           return;
         }
       } finally {
-        this.currentTurnIntent = undefined;
+        if (this.activeRunToken === runToken) this.currentTurnIntent = undefined;
       }
+      if (this.activeRunToken !== runToken) return;
 
       if (lastSnap?.authWallDetected) {
         this.recordTrace({
@@ -1672,39 +2010,65 @@ export class SafeBrowserAgentController {
     preferredTabId?: string,
     options?: { stepDelayMs?: number },
   ): Promise<AgentSessionState> {
-    const delayMs = options?.stepDelayMs ?? 650;
-    const waitStep = async (): Promise<boolean> => {
-      if (delayMs > 0) {
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
-      return !this.abortFlag && !this.state.takeoverActive && !this.options.isFrozen();
-    };
-
     this.clearChat();
-    this.abortFlag = false;
-    this.state.goal = 'E-1842 支付超时 · 多 Agent 协同排障';
+    const runToken = this.switchRun('demo');
+    const delayMs = options?.stepDelayMs ?? 650;
+    const waitStep = async (): Promise<void> => {
+      if (this.activeRunToken === runToken && delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    };
+    const { id, exception, field, frame } = DEMO_ISSUE;
+    this.state.goal = `${id} · ${exception} 读取 ${field} 失败 · 多 Agent 协同排障`;
     this.state.status = 'running';
     this.state.actor = 'Claude Code';
-    this.activeLoopDepth += 1;
     this.emit();
 
-    const targetUrl = this.options.resolveStarterErrorUrl?.() ?? 'https://example.com';
+    const targetUrl = this.options.resolveStarterErrorUrl?.();
+    if (!targetUrl) {
+      this.state.status = 'stopped';
+      this.finishRun(runToken);
+      this.addMessage('assistant', '未找到演示样本，已停止演示。');
+      return this.getState();
+    }
+    const sampleUrl = sanitizeUrl(targetUrl);
+    const canContinue = (snapshot?: ObservedPageSnapshot) => {
+      if (this.activeRunToken !== runToken || this.state.takeoverActive) return false;
+      if (this.options.isFrozen()) {
+        this.stopSession();
+        return false;
+      }
+      if (snapshot && (
+        snapshot.sanitizedUrl !== sampleUrl ||
+        !snapshot.title.includes(id) ||
+        !snapshot.title.includes(exception)
+      )) {
+        this.state.status = 'stopped';
+        this.addMessage('assistant', '当前页面与演示样本不符，已停止演示。');
+        return false;
+      }
+      return true;
+    };
 
     try {
       // 1. Claude Code opens the sanitized internal error console and inspects it
       const nav = await this.navigate('Claude Code', targetUrl, preferredTabId);
       const tabId = nav.tabId;
-      if (!(await waitStep())) return this.getState();
+      await waitStep();
+      if (!canContinue()) return this.getState();
 
-      await this.observePage('Claude Code', tabId);
-      if (!(await waitStep())) return this.getState();
+      let snap = await this.observePage('Claude Code', tabId);
+      await waitStep();
+      if (!canContinue(snap)) return this.getState();
 
       // 2. Gemini scrolls to gather surrounding logs and re-observes refs
       await this.scroll('Gemini', 'down', 420, tabId);
-      if (!(await waitStep())) return this.getState();
+      await waitStep();
+      if (!canContinue()) return this.getState();
 
-      let snap = await this.observePage('Gemini', tabId);
-      if (!(await waitStep())) return this.getState();
+      snap = await this.observePage('Gemini', tabId);
+      await waitStep();
+      if (!canContinue(snap)) return this.getState();
 
       // 3. Cursor clicks the first safe non-locked button if available, then scrolls to draft area
       const safeBtn = snap.refs.find(
@@ -1712,27 +2076,31 @@ export class SafeBrowserAgentController {
       );
       if (safeBtn) {
         await this.click('Cursor', safeBtn.ref, snap.stateFingerprint, tabId);
-        if (!(await waitStep())) return this.getState();
+        await waitStep();
+        if (!canContinue()) return this.getState();
       }
       await this.scroll('Cursor', 'bottom', 520, tabId);
-      if (!(await waitStep())) return this.getState();
+      await waitStep();
+      if (!canContinue()) return this.getState();
 
       snap = await this.observePage('Cursor', tabId);
-      if (!(await waitStep())) return this.getState();
+      await waitStep();
+      if (!canContinue(snap)) return this.getState();
 
-      // 4. Codex fills a non-sensitive draft comment textarea/input if present
+      // 4. Fill only the bundled issue's designated draft, never an arbitrary input.
       const draftField = snap.refs.find(
-        (r) => !r.locked && (r.tag === 'textarea' || r.tag === 'input'),
+        (r) => !r.locked && r.tag === 'textarea' && r.name === 'comment-draft',
       );
       if (draftField) {
         await this.fill(
           'Codex',
           draftField.ref,
-          '[Multi-Agent Draft] Root cause isolated in PaymentService.charge:84 — awaiting human sign-off.',
+          `[Multi-Agent Draft] ${id} · ${exception} reading '${field}' from undefined in ${frame}. Check the grant lookup before accessing '${field}'.`,
           snap.stateFingerprint,
           tabId,
         );
-        if (!(await waitStep())) return this.getState();
+        await waitStep();
+        if (!canContinue()) return this.getState();
       }
 
       // 5. Codex attempts a destructive locked button -> real REF_LOCKED_HUMAN_ONLY takeover pause
@@ -1741,23 +2109,23 @@ export class SafeBrowserAgentController {
       );
       if (lockedBtn) {
         await this.click('Codex', lockedBtn.ref, snap.stateFingerprint, tabId);
-        if (this.isPausedForHuman()) {
-          this.pendingContinuation = { kind: 'demo', tabId };
+        if (this.activeRunToken === runToken && this.isPausedForHuman() && this.state.headStepId) {
+          this.pendingContinuation = { kind: 'demo', stepId: this.state.headStepId };
         }
         return this.getState();
       }
 
-      if (this.state.status === 'running') {
-        this.state.status = 'completed';
-        this.emit();
-      }
+      // The bundled issue always ends at the protected human-only control.
+      // A replacement page without it cannot establish demo completion.
+      this.state.status = 'stopped';
+      this.addMessage('assistant', '未找到演示所需的人工确认控件，已停止演示。');
     } catch {
-      if (this.state.status === 'running') {
+      if (this.activeRunToken === runToken && this.state.status === 'running') {
         this.state.status = 'stopped';
         this.emit();
       }
     } finally {
-      this.activeLoopDepth = Math.max(0, this.activeLoopDepth - 1);
+      this.finishRun(runToken);
     }
 
     return this.getState();

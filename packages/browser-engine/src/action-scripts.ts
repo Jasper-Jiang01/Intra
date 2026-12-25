@@ -386,3 +386,109 @@ export function buildDomClearAgentCursorScript(): string {
     return { cleared: true };
   })()`;
 }
+
+/**
+ * Isolated World visual grounding overlay showing exact @1..@N interactive ref tags
+ * matching PageRefRegistry 1-to-1 (including open Shadow DOM).
+ * Safe refs render with dashed blue outline + @N badge; human-only locked refs
+ * (password/secret/submit/delete/pay/navigation) render with solid red outline + lock icon.
+ * NEVER reads form values (<input>/<textarea>/<select>.value).
+ */
+export function buildDomRefOverlayScript(enabled: boolean): string {
+  const show = JSON.stringify(Boolean(enabled));
+  return `(() => {
+    const existing = document.getElementById('intra-ref-overlay-root');
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    if (!${show} || !document.body) {
+      return { ok: true, safeCount: 0, lockedCount: 0 };
+    }
+
+    ${SHARED_VISIBLE_INTERACTIVE_PREAMBLE}
+
+    const entries = collectInteractiveEntries(document, false, [], new Set());
+    const root = document.createElement('div');
+    root.id = 'intra-ref-overlay-root';
+    Object.assign(root.style, {
+      position: 'fixed',
+      inset: '0',
+      pointerEvents: 'none',
+      zIndex: '2147483646',
+      overflow: 'hidden',
+      fontFamily: '-apple-system, BlinkMacSystemFont, sans-serif',
+    });
+
+    let safeCount = 0;
+    let lockedCount = 0;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const limit = Math.min(entries.length, 60);
+
+    for (let i = 0; i < limit; i += 1) {
+      const item = entries[i];
+      const el = item && item.el;
+      if (!el || typeof el.getBoundingClientRect !== 'function') continue;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width < 4 || r.height < 4) continue;
+      if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) continue;
+
+      const tag = el.tagName;
+      const inputType = tag === 'INPUT' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+      const isSecret =
+        el.hasAttribute('data-secret') ||
+        el.hasAttribute('data-sensitive') ||
+        el.hasAttribute('data-masked');
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const label = getLabel(el);
+      const locked =
+        inputType === 'password' ||
+        isSecret ||
+        isInNav(el) ||
+        role === 'navigation' ||
+        inputType === 'submit' ||
+        DESTRUCTIVE_RE.test(label);
+
+      if (locked) lockedCount += 1;
+      else safeCount += 1;
+
+      const accent = locked ? '#DC2626' : '#0070D6';
+      const box = document.createElement('div');
+      Object.assign(box.style, {
+        position: 'fixed',
+        top: Math.max(0, Math.round(r.top)) + 'px',
+        left: Math.max(0, Math.round(r.left)) + 'px',
+        width: Math.max(8, Math.round(Math.min(r.width, vw - r.left))) + 'px',
+        height: Math.max(8, Math.round(Math.min(r.height, vh - r.top))) + 'px',
+        border: (locked ? '1.5px solid ' : '1.5px dashed ') + accent,
+        borderRadius: '5px',
+        background: locked ? 'rgba(220, 38, 38, 0.06)' : 'rgba(0, 112, 214, 0.05)',
+        boxSizing: 'border-box',
+        pointerEvents: 'none',
+      });
+
+      const badge = document.createElement('span');
+      badge.textContent = (locked ? '🔒 @' : '@') + (i + 1);
+      const badgeTop = r.top < 18 ? 1 : -17;
+      Object.assign(badge.style, {
+        position: 'absolute',
+        top: badgeTop + 'px',
+        left: '0px',
+        padding: '0 5px',
+        height: '16px',
+        lineHeight: '16px',
+        borderRadius: '4px',
+        background: accent,
+        color: '#ffffff',
+        fontSize: '10px',
+        fontWeight: '700',
+        letterSpacing: '0.01em',
+        whiteSpace: 'nowrap',
+        boxShadow: '0 2px 6px rgba(0, 0, 0, 0.18)',
+      });
+      box.appendChild(badge);
+      root.appendChild(box);
+    }
+
+    document.body.appendChild(root);
+    return { ok: true, safeCount, lockedCount };
+  })()`;
+}

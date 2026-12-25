@@ -23,7 +23,9 @@ import type { CreateTaskInput, RerunTaskInput } from './types.ts';
 
 export type IpcRpcMethod =
   | 'pairing.request'
+  | 'pairing.installed'
   | 'pairing.status'
+  | 'pairing.getCapabilities'
   | 'delivery.requestRead'
   | 'delivery.getStatus'
   | 'delivery.getResult'
@@ -198,6 +200,11 @@ export class LocalIpcServer {
       return;
     }
 
+    const connection = new AbortController();
+    const disconnect = () => connection.abort();
+    socket.once('end', disconnect);
+    socket.once('close', disconnect);
+    socket.on('error', disconnect);
     let buffer = '';
     socket.setEncoding('utf8');
     socket.on('data', (chunk) => {
@@ -227,20 +234,20 @@ export class LocalIpcServer {
           return;
         }
         if (line) {
-          void this.handleLine(line, socket);
+          void this.handleLine(line, socket, connection.signal);
         }
         newlineIdx = buffer.indexOf('\n');
       }
     });
   }
 
-  private async handleLine(line: string, socket: net.Socket): Promise<void> {
-    const rawResp = await this.handleRawJsonLine(line);
+  private async handleLine(line: string, socket: net.Socket, signal: AbortSignal): Promise<void> {
+    const rawResp = await this.handleRawJsonLine(line, signal);
     if (socket.destroyed || !socket.writable) return;
     socket.write(`${rawResp}\n`);
   }
 
-  async handleRawJsonLine(line: string): Promise<string> {
+  async handleRawJsonLine(line: string, signal?: AbortSignal): Promise<string> {
     let req: IpcRpcRequest;
     try {
       req = JSON.parse(line) as IpcRpcRequest;
@@ -254,7 +261,7 @@ export class LocalIpcServer {
     }
 
     try {
-      const result = await this.dispatch(req);
+      const result = await this.dispatch(req, signal);
       const resp: IpcRpcResponse = { id: req.id, ok: true, result };
       return JSON.stringify(resp);
     } catch (err) {
@@ -292,14 +299,20 @@ export class LocalIpcServer {
     };
   }
 
-  private async dispatch(req: IpcRpcRequest): Promise<unknown> {
+  private async dispatch(req: IpcRpcRequest, signal?: AbortSignal): Promise<unknown> {
     const { service, onApprovalRequired } = this.options;
     const p = req.params ?? {};
 
     switch (req.method) {
       // 1. Explicit Pairing Handshake (user must click "确认配对" in Intra UI)
+      case 'pairing.installed':
+        if (!signal) throw new PermissionError('PERMISSION_DENIED', 'Live connection required.');
+        return this.broker.confirmPairingInstall(String(p.pairingId ?? ''), signal);
+
       case 'pairing.request':
         return this.broker.requestPairing({
+          signal,
+          confirmInstall: p.confirmInstall === true,
           clientLabel: p.clientLabel ? String(p.clientLabel) : req.principal?.label,
           waitTimeoutMs: typeof p.waitTimeoutMs === 'number' ? p.waitTimeoutMs : 0,
         });
@@ -307,10 +320,16 @@ export class LocalIpcServer {
       case 'pairing.status':
         return this.broker.getPairingStatus(String(p.pairingId ?? ''));
 
+      case 'pairing.getCapabilities': {
+        const principal = this.resolveCallerPrincipal(req, true);
+        return { browserActions: this.broker.getClientScopes(principal.id).includes('browser_actions') };
+      }
+
       // 2. Converged v0.1 Single-Use Read & Delivery Primitives (strictly require paired token!)
       case 'delivery.requestRead': {
         const principal = this.resolveCallerPrincipal(req, true);
         return this.broker.requestRead(principal, {
+          signal,
           purpose: String(p.purpose ?? ''),
           requestedFields: Array.isArray(p.requestedFields)
             ? (p.requestedFields as string[])

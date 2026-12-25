@@ -117,6 +117,14 @@ export interface TaskListEntry {
   runs: Run[];
 }
 
+export interface TaskRerunRequest {
+  taskId: string;
+  changes: Partial<ComparePlansConstraints>;
+  reuseFacts: boolean;
+  /** Live documents explicitly confirmed when recovering an expired research report. */
+  researchTabs?: Array<Pick<BrowserTabInfo, 'id' | 'documentVersion'>>;
+}
+
 export interface AppUpdateCheckResult {
   status: 'up-to-date' | 'update-available' | 'error';
   currentVersion: string;
@@ -127,6 +135,8 @@ export interface AppUpdateCheckResult {
   checkedAt: string;
   error?: string;
 }
+
+export const DEMO_CLIENT_ID = 'claude_code_demo';
 
 export interface IntraBridgeApi {
   tabs: {
@@ -154,6 +164,10 @@ export interface IntraBridgeApi {
       tabId: string,
       mode: 'auto' | 'landmark' | 'clear',
     ) => Promise<{ includedCount: number; excludedCount: number }>;
+    setRefOverlay: (
+      tabId: string,
+      enabled: boolean,
+    ) => Promise<{ ok: boolean; safeCount: number; lockedCount: number }>;
     focusQuote: (sourceId: string, exactText?: string) => Promise<boolean>;
     onFindResult: (cb: (result: FindInPageResult) => void) => () => void;
     onShortcut: (cb: (action: ShellShortcutAction) => void) => () => void;
@@ -169,11 +183,7 @@ export interface IntraBridgeApi {
       tabIds: string[];
       constraints: ComparePlansConstraints;
     }) => Promise<{ taskId: string; runId: string }>;
-    rerun: (input: {
-      taskId: string;
-      changes: Partial<ComparePlansConstraints>;
-      reuseFacts: boolean;
-    }) => Promise<{ runId: string }>;
+    rerun: (input: TaskRerunRequest) => Promise<{ runId: string }>;
     delete: (taskId: string) => Promise<void>;
   };
   runs: {
@@ -226,7 +236,7 @@ export interface IntraBridgeApi {
     approveOnce: (
       requestId: string,
       previewHash: string,
-    ) => Promise<{ ok: boolean; reason?: string; preview?: CandidatePreviewView }>;
+    ) => Promise<{ ok: boolean; reason?: string; preview?: CandidatePreviewView; simulatedRead?: boolean }>;
     rejectOrStop: (
       requestId: string,
       mode?: 'rejected' | 'cancelled',
@@ -251,7 +261,9 @@ export interface IntraBridgeApi {
     ) => Promise<AgentSessionState>;
     takeOver: () => Promise<AgentSessionState>;
     resume: () => Promise<AgentSessionState>;
+    confirmDemoResult: (sessionId: string) => Promise<AgentSessionState>;
     stop: () => Promise<AgentSessionState>;
+    steer: (hint: string) => Promise<AgentSessionState>;
     rewind: (stepId: string) => Promise<AgentSessionState>;
     clear: () => Promise<AgentSessionState>;
     runMultiAgentDemo: (tabId?: string) => Promise<AgentSessionState>;

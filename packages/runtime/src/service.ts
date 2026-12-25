@@ -49,6 +49,7 @@ export class TaskService {
   readonly browserEngine: BrowserEngine;
   private modelAdapter: ModelAdapter;
   private readonly abortControllers = new Map<string, AbortController>();
+  private readonly deadlines = new Map<string, number>();
   private readonly activeRunPromises = new Map<string, Promise<void>>();
   private readonly deletedTaskIds = new Set<string>();
 
@@ -85,6 +86,24 @@ export class TaskService {
     return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
   }
 
+  private normalizeConstraints(
+    template: Task['template'],
+    goal: string,
+    constraints: ComparePlansConstraints,
+  ): ComparePlansConstraints {
+    const normalized = structuredClone(constraints);
+    if (template === 'web_research.v1' && !normalized.dimensions?.length) {
+      normalized.dimensions = inferTemplateAndDimensions(goal).dimensions;
+    }
+    return normalized;
+  }
+
+  private assertModelCapability(template: Task['template']): void {
+    if (template === 'web_research.v1' && !this.modelAdapter.extractPageResearch) {
+      throw new RuntimeError('INVALID_INPUT', 'The selected model does not support web research.');
+    }
+  }
+
   /**
    * Creates a task and starts its first run.
    * Enforces per-(principalId, requestId) idempotency (T10).
@@ -101,17 +120,27 @@ export class TaskService {
       );
     }
 
-    const inputHash = this.hashPayload({
+    if (!Number.isSafeInteger(budget.timeoutMs) || budget.timeoutMs <= 0 || budget.timeoutMs > 2_147_483_647) {
+      throw new RuntimeError('INVALID_INPUT', 'Invalid task timeout in milliseconds.');
+    }
+    const constraints = this.normalizeConstraints(input.template, input.goal, input.constraints);
+    const payload = {
       template: input.template,
       goal: input.goal,
       sources: input.sources,
-      constraints: input.constraints,
-    });
+      constraints,
+    };
+    const inputHash = this.hashPayload({ ...payload, budget });
 
     const idemKey = `${principal.id}:${input.requestId}`;
     const existing = this.store.idempotency.get(idemKey);
     if (existing) {
-      if (existing.inputHash !== inputHash) {
+      // Pre-budget records can still be replayed with their original limits.
+      const previous = this.store.getRun(existing.runId);
+      const legacyMatch =
+        existing.inputHash === this.hashPayload({ ...payload, constraints: input.constraints }) &&
+        previous && this.hashPayload({ ...DEFAULT_BUDGET, ...previous.budget }) === this.hashPayload(budget);
+      if (existing.inputHash !== inputHash && !legacyMatch) {
         throw new RuntimeError(
           'IDEMPOTENCY_CONFLICT',
           `requestId "${input.requestId}" already used with different payload.`,
@@ -120,6 +149,7 @@ export class TaskService {
       return { taskId: existing.taskId, runId: existing.runId };
     }
 
+    this.assertModelCapability(input.template);
     const taskId = this.nextId('task');
     const runId = this.nextId('run');
 
@@ -151,7 +181,7 @@ export class TaskService {
       requestId: input.requestId,
       principalId: principal.id,
       inputHash,
-      constraints: structuredClone(input.constraints),
+      constraints,
       status: 'created',
       budget,
       usage: {
@@ -175,7 +205,7 @@ export class TaskService {
     });
     this.store.appendEvent(runId, 'run.status_changed', { status: 'created' });
 
-    const execPromise = this.executeRun(task, run, principal, { reuseFacts: false });
+    const execPromise = this.executeRun(task, run, principal);
     this.activeRunPromises.set(runId, execPromise);
 
     return { taskId, runId };
@@ -215,10 +245,11 @@ export class TaskService {
       throw new RuntimeError('NOT_FOUND', `No previous run for task: ${taskId}`);
     }
 
-    const nextConstraints: ComparePlansConstraints = {
+    this.assertModelCapability(task.template);
+    const nextConstraints = this.normalizeConstraints(task.template, task.goal, {
       ...latestRun.constraints,
       ...input.changes,
-    };
+    });
     const nextSources = input.sources ?? task.sources;
     if (input.sources) {
       task.sources = nextSources;
@@ -238,6 +269,7 @@ export class TaskService {
       constraints: nextConstraints,
       status: 'created',
       budget: structuredClone(latestRun.budget),
+      sourceFacts: input.reuseFacts === false ? [] : latestRun.sourceFacts,
       usage: {
         modelCalls: 0,
         inputTokens: 0,
@@ -252,12 +284,10 @@ export class TaskService {
     this.store.appendEvent(runId, 'run.status_changed', {
       status: 'created',
       parentRunId: latestRun.id,
-      reuseFacts: Boolean(input.reuseFacts),
-    });
-
-    const execPromise = this.executeRun(task, newRun, principal, {
       reuseFacts: input.reuseFacts ?? true,
     });
+
+    const execPromise = this.executeRun(task, newRun, principal);
     this.activeRunPromises.set(runId, execPromise);
 
     return { runId };
@@ -308,6 +338,8 @@ export class TaskService {
       run.status === 'verifying' ||
       run.status === 'created'
     ) {
+      this.checkpointTime(run);
+      this.cancelActiveSteps(runId);
       run.status = 'paused';
       this.store.saveRun(run);
       this.store.appendEvent(runId, 'run.status_changed', { status: 'paused' });
@@ -337,6 +369,8 @@ export class TaskService {
       return { status: run.status };
     }
 
+    this.checkpointTime(run);
+    this.cancelActiveSteps(runId);
     run.status = 'cancelled';
     run.finishedAt = new Date().toISOString();
     this.store.saveRun(run);
@@ -398,6 +432,8 @@ export class TaskService {
       ) {
         const controller = this.abortControllers.get(run.id);
         controller?.abort();
+        this.checkpointTime(run);
+        this.cancelActiveSteps(run.id);
         run.status = 'paused';
         this.store.saveRun(run);
         this.store.appendEvent(run.id, 'run.status_changed', {
@@ -427,6 +463,9 @@ export class TaskService {
       return run;
     }
 
+    this.assertModelCapability(task.template);
+    run.constraints = this.normalizeConstraints(task.template, task.goal, run.constraints);
+    this.cancelActiveSteps(runId);
     // Clear paused state before launching execution so isHalted() allows step progression
     run.status = 'running';
     this.store.saveRun(run);
@@ -435,7 +474,7 @@ export class TaskService {
       reason: 'resumed_by_user',
     });
 
-    const execPromise = this.executeRun(task, run, principal, { reuseFacts: true });
+    const execPromise = this.executeRun(task, run, principal);
     this.activeRunPromises.set(runId, execPromise);
     await execPromise;
     return this.store.getRun(runId)!;
@@ -457,6 +496,7 @@ export class TaskService {
       if (controller) {
         controller.abort();
         this.abortControllers.delete(run.id);
+        this.deadlines.delete(run.id);
       }
     }
     this.permissions.revokeTaskGrants(taskId);
@@ -491,9 +531,25 @@ export class TaskService {
     return st === 'cancelled' || st === 'paused';
   }
 
+  private cancelActiveSteps(runId: string): void {
+    for (const step of this.store.getSteps(runId)) {
+      if (step.status === 'running' || step.status === 'pending' || step.status === 'waiting_user') {
+        this.store.saveStep({ ...step, status: 'cancelled' });
+      }
+    }
+  }
+
+  private checkpointTime(run: Run): void {
+    const deadline = this.deadlines.get(run.id);
+    if (deadline !== undefined) {
+      run.elapsedMs = Math.max(0, run.budget.timeoutMs - (deadline - Date.now()));
+    }
+  }
+
   private setRunStatus(run: Run, status: RunStatus): void {
     if (this.isTaskDeleted(run.taskId)) return;
     if (this.isHalted(run.id) && status !== 'cancelled' && status !== 'paused') return;
+    this.checkpointTime(run);
     run.status = status;
     if (
       status === 'succeeded' ||
@@ -507,32 +563,81 @@ export class TaskService {
     this.store.appendEvent(run.id, 'run.status_changed', { status });
   }
 
+  private sourceHash(source: SourceRef): string {
+    return this.hashPayload([source.sourceId, source.url, source.documentVersion]);
+  }
+
+  private reusableBatches(task: Task, run: Run): NonNullable<Run['sourceFacts']> {
+    // Only reuse complete batches selected by this run. Older task-wide facts may
+    // belong to a failed refresh, a different document, or a previous artifact.
+    return (run.sourceFacts ?? []).filter((batch) => {
+      const source = task.sources.find((s) => s.sourceId === batch.sourceId);
+      if (!source || this.sourceHash(source) !== batch.sourceHash || !batch.factIds.length) {
+        return false;
+      }
+      const facts = batch.factIds.map((id) => this.store.facts.get(id));
+      if (facts.some((f) => f?.taskId !== task.id || f.sourceId !== source.sourceId)) return false;
+      if (task.template !== 'web_research.v1') return true;
+
+      // SQLite intentionally erases research prose. Empty values are not findings.
+      const dimensions = run.constraints.dimensions ?? inferTemplateAndDimensions(task.goal).dimensions;
+      const fields = new Set(
+        facts
+          .filter((f) => typeof f?.value === 'string' && f.value.trim())
+          .map((f) => f?.fieldName),
+      );
+      return (
+        fields.has('research_overview') &&
+        dimensions.every((dim) => fields.has(`research_dim:${dim}`))
+      );
+    });
+  }
+
+  private saveUsage(run: Run, tracker: BudgetTracker): void {
+    this.checkpointTime(run);
+    const usage = tracker.getUsage();
+    run.usage = {
+      // Dispatched calls consume quota even when interrupted before settlement.
+      modelCalls: usage.reservedModelCalls,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      estimatedCostUsd: usage.estimatedCostUsd,
+    };
+    this.store.saveRun(run);
+  }
+
   private async executeRun(
     task: Task,
     run: Run,
     principal: Principal,
-    options: { reuseFacts: boolean },
   ): Promise<void> {
     const controller = new AbortController();
     this.abortControllers.set(run.id, controller);
-    const budgetTracker = new BudgetTracker(run.budget);
+    const budgetTracker = new BudgetTracker(run.budget, run.usage);
+    const remaining = Math.max(0, run.budget.timeoutMs - (run.elapsedMs ?? 0));
+    const deadline = Date.now() + remaining;
+    this.deadlines.set(run.id, deadline);
+    const expire = () => {
+      if (controller.signal.aborted || this.isHalted(run.id)) return;
+      controller.abort();
+      this.cancelActiveSteps(run.id);
+      this.store.appendEvent(run.id, 'budget.exceeded', { reason: 'timeout', timeoutMs: run.budget.timeoutMs });
+      this.setRunStatus(run, 'failed');
+    };
+    const timer = setTimeout(expire, remaining);
+    const stopped = new Promise<void>((resolve) => {
+      controller.signal.addEventListener('abort', () => resolve(), { once: true });
+    });
 
     try {
+      if (!remaining) return expire();
       this.setRunStatus(run, 'planning');
 
-      const existingFacts = this.store.listFactsForTask(task.id);
-      const sourcesWithFacts = new Set(existingFacts.map((f) => f.sourceId));
-      const sourcesToFetch = options.reuseFacts
-        ? task.sources.filter((s) => !sourcesWithFacts.has(s.sourceId))
-        : task.sources;
+      run.sourceFacts = this.reusableBatches(task, run);
+      const succeededSourceIds = new Set(run.sourceFacts.map((batch) => batch.sourceId));
+      const sourcesToFetch = task.sources.filter((s) => !succeededSourceIds.has(s.sourceId));
 
       this.setRunStatus(run, 'running');
-
-      const succeededSourceIds = new Set<string>(
-        task.sources
-          .filter((s) => options.reuseFacts && sourcesWithFacts.has(s.sourceId))
-          .map((s) => s.sourceId),
-      );
 
       // Process sources with bounded concurrency (default maxConcurrency = 3)
       const queue = [...sourcesToFetch];
@@ -541,6 +646,7 @@ export class TaskService {
       const worker = async () => {
         while (queue.length > 0) {
           if (controller.signal.aborted || this.isHalted(run.id)) return;
+          if (Date.now() >= deadline) return expire();
           const source = queue.shift();
           if (!source) return;
 
@@ -558,20 +664,13 @@ export class TaskService {
         }
       };
 
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      // Some adapters ignore AbortSignal. Stop waiting, and discard their late results.
+      await Promise.race([Promise.all(Array.from({ length: workerCount }, () => worker())), stopped]);
+      if (Date.now() >= deadline) return expire();
 
       if (controller.signal.aborted || this.isHalted(run.id) || this.isTaskDeleted(task.id)) {
         return;
       }
-
-      const usage = budgetTracker.getUsage();
-      run.usage = {
-        modelCalls: usage.modelCalls,
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
-        estimatedCostUsd: usage.estimatedCostUsd,
-      };
-      this.store.saveRun(run);
 
       if (succeededSourceIds.size === 0) {
         this.setRunStatus(run, 'failed');
@@ -579,6 +678,7 @@ export class TaskService {
       }
 
       this.setRunStatus(run, 'verifying');
+      if (controller.signal.aborted || this.isHalted(run.id)) return;
 
       // Deterministic synthesis/calculation step (0 LLM calls)
       const isResearch = task.template === 'web_research.v1';
@@ -599,9 +699,12 @@ export class TaskService {
         stepId: calcStep.id,
         kind: calcStep.kind,
       });
+      if (controller.signal.aborted || this.isHalted(run.id)) return;
 
       const artifactId = this.nextId('artifact');
-      const allFacts = this.store.listFactsForTask(task.id);
+      const allFacts = run.sourceFacts.flatMap((batch) =>
+        batch.factIds.map((id) => this.store.facts.get(id)!),
+      );
       const verifiedOrderedIds = task.sources
         .map((s) => s.sourceId)
         .filter((id) => succeededSourceIds.has(id));
@@ -634,6 +737,7 @@ export class TaskService {
         return;
       }
 
+      if (Date.now() >= deadline) return expire();
       const artifact: Artifact = {
         id: artifactId,
         runId: run.id,
@@ -655,6 +759,7 @@ export class TaskService {
         stepId: calcStep.id,
         kind: calcStep.kind,
       });
+      if (controller.signal.aborted || this.isHalted(run.id)) return;
       this.store.appendEvent(run.id, 'artifact.created', {
         artifactId: artifact.id,
         scope: artifact.scope,
@@ -666,7 +771,11 @@ export class TaskService {
         evalResult.summaryJson.missing_sources.length === 0 ? 'succeeded' : 'partial',
       );
     } finally {
-      this.abortControllers.delete(run.id);
+      clearTimeout(timer);
+      if (this.abortControllers.get(run.id) === controller) {
+        this.abortControllers.delete(run.id);
+        this.deadlines.delete(run.id);
+      }
     }
   }
 
@@ -717,16 +826,14 @@ export class TaskService {
 
     let captured;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (signal.aborted || this.isHalted(run.id)) return false;
       captureStep.attempts = attempt;
       try {
         captured = await this.browserEngine.captureVisibleText(source.sourceId, signal);
         break;
       } catch (err) {
-        if (signal.aborted || this.isHalted(run.id)) {
-          captureStep.status = 'cancelled';
-          this.store.saveStep(captureStep);
-          return false;
-        }
+        // The cancelling path settles the step, even if the adapter never returns.
+        if (signal.aborted || this.isHalted(run.id)) return false;
         const isTransient = err instanceof Error && err.name === 'TransientError';
         if (!isTransient || attempt === 2) {
           captureStep.status = 'failed';
@@ -752,6 +859,7 @@ export class TaskService {
         sourceId: source.sourceId,
         reason: 'document_version_changed',
       });
+      if (this.isTaskDeleted(task.id)) return false;
       captureStep.status = 'failed';
       captureStep.errorCode = 'DOCUMENT_VERSION_CHANGED';
       this.store.saveStep(captureStep);
@@ -766,6 +874,7 @@ export class TaskService {
         sourceId: source.sourceId,
         reason: 'prompt_injection_ignored',
       });
+      if (this.isTaskDeleted(task.id)) return false;
     }
 
     const snapshot: Snapshot = {
@@ -790,6 +899,10 @@ export class TaskService {
       sourceId: source.sourceId,
       sourceTitle: captured.title || source.title,
     });
+    if (signal.aborted || this.isHalted(run.id)) return false;
+
+    // Timers may be delayed by synchronous page processing.
+    if (Date.now() >= (this.deadlines.get(run.id) ?? Infinity)) return false;
 
     // 3. Reserve model budget & run extraction (T10)
     const extractStep: Step = {
@@ -811,6 +924,7 @@ export class TaskService {
       sourceTitle: captured.title || source.title,
     });
 
+    if (signal.aborted || this.isHalted(run.id)) return false;
     try {
       budgetTracker.reserveModelCall();
     } catch {
@@ -824,8 +938,11 @@ export class TaskService {
       return false;
     }
 
+    this.saveUsage(run, budgetTracker);
     try {
-      if (task.template === 'web_research.v1' && this.modelAdapter.extractPageResearch) {
+      let factIds: string[];
+      if (task.template === 'web_research.v1') {
+        if (!this.modelAdapter.extractPageResearch) throw new Error('Research unsupported');
         const dims =
           run.constraints.dimensions ?? inferTemplateAndDimensions(task.goal).dimensions;
         const response = await this.modelAdapter.extractPageResearch({
@@ -836,16 +953,10 @@ export class TaskService {
           signal,
         });
 
-        if (signal.aborted || this.isHalted(run.id) || this.isTaskDeleted(task.id)) {
-          if (!this.isTaskDeleted(task.id)) {
-            extractStep.status = 'cancelled';
-            this.store.saveStep(extractStep);
-          }
-          return false;
-        }
+        if (signal.aborted || this.isHalted(run.id)) return false;
 
         budgetTracker.settleModelCall(response.usage);
-        this.persistResearchFacts(task.id, snapshot, response.research);
+        factIds = this.persistResearchFacts(task.id, snapshot, response.research);
       } else {
         const response = await this.modelAdapter.extractPlanFacts({
           sourceId: source.sourceId,
@@ -855,19 +966,19 @@ export class TaskService {
         });
 
         // Refuse late writes if run was cancelled, paused, or task deleted mid-flight (T09)
-        if (signal.aborted || this.isHalted(run.id) || this.isTaskDeleted(task.id)) {
-          if (!this.isTaskDeleted(task.id)) {
-            extractStep.status = 'cancelled';
-            this.store.saveStep(extractStep);
-          }
-          return false;
-        }
+        if (signal.aborted || this.isHalted(run.id)) return false;
 
         budgetTracker.settleModelCall(response.usage);
-        this.persistCandidateFacts(task.id, snapshot, response.candidate);
+        factIds = this.persistCandidateFacts(task.id, snapshot, response.candidate);
       }
 
       if (this.isTaskDeleted(task.id)) return false;
+      run.sourceFacts!.push({
+        sourceId: source.sourceId,
+        sourceHash: this.sourceHash(source),
+        factIds,
+      });
+      this.saveUsage(run, budgetTracker);
       extractStep.status = 'succeeded';
       this.store.saveStep(extractStep);
       this.store.appendEvent(run.id, 'step.succeeded', {
@@ -878,8 +989,8 @@ export class TaskService {
       });
       return true;
     } catch {
-      if (this.isTaskDeleted(task.id)) return false;
-      extractStep.status = signal.aborted || this.isHalted(run.id) ? 'cancelled' : 'failed';
+      if (signal.aborted || this.isHalted(run.id)) return false;
+      extractStep.status = 'failed';
       extractStep.errorCode = 'EXTRACT_ERROR';
       this.store.saveStep(extractStep);
       this.store.appendEvent(run.id, 'step.failed', {
@@ -897,17 +1008,12 @@ export class TaskService {
     taskId: string,
     snapshot: Snapshot,
     research: ExtractedPageResearch,
-  ): void {
-    // Clear prior research facts for this source on re-fetch
-    for (const [id, existing] of [...this.store.facts.entries()]) {
-      if (
-        existing.taskId === taskId &&
-        existing.sourceId === snapshot.sourceId &&
-        existing.fieldName.startsWith('research_')
-      ) {
-        this.store.facts.delete(id);
-      }
-    }
+  ): string[] {
+    const factIds: string[] = [];
+    const saveFact = (fact: Fact) => {
+      this.store.saveFact(fact);
+      factIds.push(fact.id);
+    };
 
     const createEvidenceIfFound = (fieldName: string, quote?: string): string[] => {
       if (!quote) return [];
@@ -933,7 +1039,7 @@ export class TaskService {
 
     const overviewEv = createEvidenceIfFound('research_overview', research.overviewQuote);
 
-    this.store.saveFact({
+    saveFact({
       id: this.nextId('fact'),
       taskId,
       sourceId: snapshot.sourceId,
@@ -943,7 +1049,7 @@ export class TaskService {
       verificationStatus: 'supported',
     });
 
-    this.store.saveFact({
+    saveFact({
       id: this.nextId('fact'),
       taskId,
       sourceId: snapshot.sourceId,
@@ -955,7 +1061,7 @@ export class TaskService {
 
     for (const item of research.items) {
       const dimEv = createEvidenceIfFound(`research_dim:${item.dimension}`, item.quote);
-      this.store.saveFact({
+      saveFact({
         id: this.nextId('fact'),
         taskId,
         sourceId: snapshot.sourceId,
@@ -967,7 +1073,7 @@ export class TaskService {
     }
 
     for (const q of research.openQuestions) {
-      this.store.saveFact({
+      saveFact({
         id: this.nextId('fact'),
         taskId,
         sourceId: snapshot.sourceId,
@@ -977,13 +1083,14 @@ export class TaskService {
         verificationStatus: 'unknown',
       });
     }
+    return factIds;
   }
 
   private persistCandidateFacts(
     taskId: string,
     snapshot: Snapshot,
     candidate: ExtractedPlanCandidate,
-  ): void {
+  ): string[] {
     const createEvidenceIfFound = (fieldName: string, quote?: string): string[] => {
       if (!quote) return [];
       const match = locateQuoteInText(snapshot.visibleText, quote);
@@ -1078,11 +1185,10 @@ export class TaskService {
       });
     }
 
-    for (const f of factsToSave) {
-      this.store.saveFact({
-        id: this.nextId('fact'),
-        ...f,
-      });
-    }
+    return factsToSave.map((f) => {
+      const id = this.nextId('fact');
+      this.store.saveFact({ id, ...f });
+      return id;
+    });
   }
 }

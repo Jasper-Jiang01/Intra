@@ -14,7 +14,7 @@ import {
   type Principal,
   type SecurityAlertEvent,
 } from '@intra/permissions';
-import { BrokerPairingManager } from './broker-pairing.ts';
+import { BrokerPairingManager, type PairingRequestOptions } from './broker-pairing.ts';
 import {
   enhanceAuditMetadata,
   ZeroBodyLineageGraph,
@@ -87,6 +87,7 @@ export class EphemeralDeliveryBroker {
   private frozen = false;
 
   private readonly requests = new Map<string, ReadRequestSummary>();
+  private readonly pendingPreviews = new Map<string, symbol>();
   private readonly candidates = new Map<string, InMemoryCandidate>();
   private readonly lockedPayloads = new Map<string, LockedDeliveryEntry>();
   private readonly evidenceAnchors = new Map<string, LocalEvidenceAnchor>();
@@ -354,16 +355,12 @@ export class EphemeralDeliveryBroker {
 
   // ===== 1. Client Pairing & Revocation (T13, delegated to BrokerPairingManager) =====
 
-  requestPairing(input: {
-    clientLabel?: string;
-    waitTimeoutMs?: number;
-  }): Promise<{
-    pairingId: string;
-    status: 'pending_user' | 'paired' | 'rejected';
-    authToken?: string;
-    clientId?: string;
-  }> {
+  requestPairing(input: PairingRequestOptions) {
     return this.pairing.requestPairing(input);
+  }
+
+  confirmPairingInstall(pairingId: string, signal: AbortSignal) {
+    return this.pairing.confirmPairingInstall(pairingId, signal);
   }
 
   getPairingStatus(pairingId: string): {
@@ -380,7 +377,7 @@ export class EphemeralDeliveryBroker {
     approved: boolean,
     overrideLabel?: string,
     options?: { scopes?: readonly ClientScope[] },
-  ): { approved: boolean; clientId?: string; token?: string; label?: string; scopes?: ClientScope[] } {
+  ) {
     return this.pairing.confirmPairing(pairingId, approved, overrideLabel, options);
   }
 
@@ -436,6 +433,7 @@ export class EphemeralDeliveryBroker {
       purpose: string;
       requestedFields?: string[];
       waitTimeoutMs?: number;
+      signal?: AbortSignal;
     },
   ): Promise<{ requestId: string; status: DeliveryRequestStatus; recipient: string }> {
     if (this.frozen) {
@@ -492,7 +490,20 @@ export class EphemeralDeliveryBroker {
         ? Math.min(input.waitTimeoutMs, MAX_LONG_POLL_MS)
         : DEFAULT_LONG_POLL_MS;
 
-    const finalState = await this.waitForNonWaitingStatus(requestId, waitMs);
+    // Only the initial blocking call owns the pending request. Once its ID
+    // has been returned, a disconnected status poll must not cancel it.
+    const signal = waitMs > 0 ? input.signal : undefined;
+    const abandon = () => {
+      if (summary.status === 'waiting_user') this.cancelByClient(principal, requestId);
+    };
+    if (signal?.aborted) abandon();
+    else signal?.addEventListener('abort', abandon, { once: true });
+    let finalState: ReadRequestSummary;
+    try {
+      finalState = await this.waitForNonWaitingStatus(requestId, waitMs);
+    } finally {
+      signal?.removeEventListener('abort', abandon);
+    }
     return {
       requestId,
       status: finalState.status,
@@ -615,10 +626,18 @@ export class EphemeralDeliveryBroker {
       };
     }
 
-    const { result: extracted, usedProfile } = await this.extractForTab(tabId, extractionMode);
+    const operation = Symbol();
+    this.pendingPreviews.set(requestId, operation);
+    const { result: extracted, usedProfile } = await this.extractForTab(tabId, extractionMode)
+      .catch((error) => {
+        if (this.pendingPreviews.get(requestId) === operation) this.pendingPreviews.delete(requestId);
+        throw error;
+      });
+    const superseded = this.pendingPreviews.get(requestId) !== operation;
+    if (!superseded) this.pendingPreviews.delete(requestId);
 
-    if (this.frozen || req.status !== 'waiting_user') {
-      this.candidates.delete(requestId);
+    if (superseded || this.frozen || req.status !== 'waiting_user') {
+      if (!superseded) this.candidates.delete(requestId);
       return {
         requestId,
         principalId: req.principalId,
@@ -736,7 +755,7 @@ export class EphemeralDeliveryBroker {
     const evidenceId = prevCandidate?.evidenceId ?? this.nextEvidenceId();
 
     const defaultKeys = extracted.fields.map((f) => f.key);
-    const selectedKeys = customSelectedKeys
+    const finalSelectedKeys = customSelectedKeys
       ? defaultKeys.filter((k) => customSelectedKeys.includes(k))
       : req.requestedFields.length > 0
         ? defaultKeys.filter(
@@ -748,7 +767,9 @@ export class EphemeralDeliveryBroker {
           )
         : defaultKeys;
 
-    const finalSelectedKeys = selectedKeys.length > 0 ? selectedKeys : defaultKeys;
+    const unavailable = req.requestedFields.filter((requested) =>
+      !extracted.fields.some((f) => f.key === requested || f.label === requested),
+    );
     const chosenItems = extracted.fields.filter((f) => finalSelectedKeys.includes(f.key));
     const uncheckedLabels = extracted.fields
       .filter((f) => !finalSelectedKeys.includes(f.key))
@@ -775,7 +796,7 @@ export class EphemeralDeliveryBroker {
       fields: fieldsMap,
       fieldItems: chosenItems,
       excludedCategories,
-      missingFields: extracted.missingFields,
+      missingFields: [...new Set([...extracted.missingFields, ...unavailable])],
       truncatedFields: extracted.truncatedFields,
       approvedAt: '', // Populated atomically on approveOnce
     };
@@ -1067,8 +1088,7 @@ export class EphemeralDeliveryBroker {
 
     // Re-check that request wasn't cancelled concurrently during async DOM re-extraction (`T18`)
     const latestReq = this.requests.get(requestId);
-    if (!latestReq || latestReq.status !== 'waiting_user') {
-      this.wipeRequestMemory(requestId);
+    if (!latestReq || latestReq.status !== 'waiting_user' || this.candidates.get(requestId) !== cand) {
       return { ok: false, reason: 'CANCELLED_DURING_APPROVAL' };
     }
 
@@ -1076,6 +1096,9 @@ export class EphemeralDeliveryBroker {
       ? [...(await engine.getSessionTaints(cand.tabId))]
       : [];
 
+    if (req.status !== 'waiting_user' || this.candidates.get(requestId) !== cand) {
+      return { ok: false, reason: 'CANCELLED_DURING_APPROVAL' };
+    }
     const approvedPayload: ApprovedDeliveryPayload = {
       ...structuredClone(cand.payload),
       approvedAt: new Date().toISOString(),
@@ -1219,7 +1242,7 @@ export class EphemeralDeliveryBroker {
   ): { requestId: string; status: DeliveryRequestStatus } {
     const req = this.assertRequestOwner(principal, requestId);
     this.wipeRequestMemory(requestId);
-    if (req.status !== 'consumed' && req.status !== 'rejected') {
+    if (req.status === 'waiting_user' || req.status === 'approved_ready') {
       req.status = 'cancelled';
       req.handoffReason = undefined;
       req.updatedAt = new Date().toISOString();
@@ -1557,6 +1580,7 @@ export class EphemeralDeliveryBroker {
    */
   wipeUnapprovedCandidates(): number {
     const count = this.candidates.size;
+    this.pendingPreviews.clear();
     if (count > 0) {
       this.candidates.clear();
       this.options.onStateChanged?.();
@@ -1565,8 +1589,13 @@ export class EphemeralDeliveryBroker {
   }
 
   clearLocalRecords(): void {
-    for (const requestId of [...this.candidates.keys(), ...this.lockedPayloads.keys()]) {
-      this.wipeRequestMemory(requestId);
+    for (const req of this.requests.values()) {
+      if (req.status !== 'waiting_user' && req.status !== 'approved_ready') continue;
+      this.wipeRequestMemory(req.requestId);
+      req.status = 'cancelled';
+      req.handoffReason = undefined;
+      req.updatedAt = new Date().toISOString();
+      this.notifyRequestWaiters(req);
     }
     this.evidenceAnchors.clear();
     this.activityFeed.length = 0;
@@ -1593,6 +1622,7 @@ export class EphemeralDeliveryBroker {
   }
 
   private wipeRequestMemory(requestId: string): void {
+    this.pendingPreviews.delete(requestId);
     this.candidates.delete(requestId);
     this.lockedPayloads.delete(requestId);
   }

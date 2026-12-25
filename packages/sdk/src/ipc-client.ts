@@ -16,6 +16,8 @@ import type {
 
 export interface IntraIpcClientOptions {
   socketPath?: string;
+  /** Transport deadline for a single socket request, including any long poll. */
+  requestTimeoutMs?: number;
   sendRawLine?: (jsonLine: string) => Promise<string>;
   authToken?: string;
   agentId: string;
@@ -68,7 +70,22 @@ export class IntraIpcClient {
       let buffer = '';
       socket.setEncoding('utf8');
 
-      socket.once('error', (err) => reject(err));
+      const timeoutMs = this.options.requestTimeoutMs ??
+        (method === 'runs.waitForCompletion' ? 130_000 : 65_000);
+      let settled = false;
+      const finish = (error?: unknown, result?: T) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        if (error !== undefined) reject(error);
+        else resolve(result as T);
+      };
+      const timer = setTimeout(() => finish(new Error('IPC request timed out.')), timeoutMs);
+      const disconnected = () => finish(new Error('IPC connection closed before a response.'));
+      socket.once('error', finish);
+      socket.once('end', disconnected);
+      socket.once('close', disconnected);
       socket.once('connect', () => {
         socket.write(`${payload}\n`);
       });
@@ -78,7 +95,6 @@ export class IntraIpcClient {
         const nl = buffer.indexOf('\n');
         if (nl !== -1) {
           const line = buffer.slice(0, nl).trim();
-          socket.end();
           try {
             const resp = JSON.parse(line) as IpcRpcResponse;
             if (!resp.ok) {
@@ -86,12 +102,12 @@ export class IntraIpcClient {
                 code?: string;
               };
               err.code = resp.error?.code;
-              reject(err);
+              finish(err);
             } else {
-              resolve(resp.result as T);
+              finish(undefined, resp.result as T);
             }
           } catch (parseErr) {
-            reject(parseErr);
+            finish(parseErr);
           }
         }
       });

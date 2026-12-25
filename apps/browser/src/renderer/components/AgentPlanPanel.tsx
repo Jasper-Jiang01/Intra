@@ -41,6 +41,7 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
   const { t } = useI18n();
   const isRunning = session.status === 'running';
   const isPaused = session.takeoverActive || session.status === 'paused_human';
+  const resumeLabel = t(session.demoResultPending ? 'plan.confirmDemo' : 'plan.handBack');
   const hasBlocked = session.steps.some((s) => s.status === 'blocked' || s.status === 'failed');
 
   const [tick, setTick] = useState(0);
@@ -80,7 +81,8 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
     const stepActor = (step.actor ?? session.actor).trim() || 'Intra AI';
     return {
       id: step.id,
-      label: step.title,
+      label: step.status === 'interrupted' ? t('plan.interrupted') : step.title,
+      interrupted: step.status === 'interrupted',
       done: step.status === 'done',
       working: step.status === 'running' || step.status === 'pending',
       paused: step.status === 'paused_human',
@@ -115,7 +117,7 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
       ? 'in-review'
       : session.status === 'completed'
         ? 'done'
-        : 'todo';
+        : session.status === 'stopped' ? 'stopped' : 'todo';
 
   const securityState: TaskSecurityState = isPaused ? 'paused' : hasBlocked ? 'blocked' : 'safe';
 
@@ -132,7 +134,7 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
       ? [{ id: 'multi-demo', label: t('plan.runMultiAgentDemo'), onSelect: onRunMultiAgentDemo }]
       : []),
     isPaused
-      ? { id: 'resume', label: t('plan.handBack'), onSelect: onResume }
+      ? { id: 'resume', label: resumeLabel, onSelect: onResume }
       : { id: 'takeover', label: t('perm.humanTakeover'), onSelect: onTakeOver },
     ...(isRunning || isPaused
       ? [{ id: 'stop', label: t('plan.stopCurrent'), onSelect: onStop }]
@@ -168,7 +170,7 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
           <span>{session.pauseReason}</span>
           <div>
             <Button size="sm" variant="primary" icon={<Play size={11.5} />} onClick={onResume}>
-              {t('plan.handBack')}
+              {resumeLabel}
             </Button>
           </div>
         </div>

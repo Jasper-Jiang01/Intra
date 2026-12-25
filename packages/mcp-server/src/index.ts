@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -93,13 +94,15 @@ export function discoverIntraSocketPath(
   return candidateSockets[0]!;
 }
 
-/**
- * Converged v0.1 5-tool read-only single-use MCP surface derived from `INTRA_TOOL_SCHEMA`.
- * Deliberately excludes tab enumeration (`list_tabs`) and external navigation (`open_tab`) (`T14`).
- */
-export const INTRA_MCP_TOOLS: McpToolDefinition[] = INTRA_TOOL_SCHEMA.map(
-  ({ name, description, inputSchema }) => ({ name, description, inputSchema }),
-);
+function toolDefinition({ name, description, inputSchema }: McpToolDefinition): McpToolDefinition {
+  return { name, description, inputSchema };
+}
+
+/** Full supported catalog for documentation and release checks. Discovery is pairing-specific. */
+export const INTRA_MCP_TOOLS = INTRA_TOOL_SCHEMA.map(toolDefinition);
+const READ_AIRLOCK_TOOLS = INTRA_TOOL_SCHEMA
+  .filter((tool) => tool.scope === 'read_airlock')
+  .map(toolDefinition);
 
 export * from './schema.ts';
 export * from './cli-runner.ts';
@@ -169,7 +172,11 @@ export class IntraMcpServer {
     this.options = options;
   }
 
-  private async callIpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+  private async callIpc(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs?: number,
+  ): Promise<unknown> {
     this.reqSeq += 1;
     const id = `mcp_ipc_${Date.now()}_${this.reqSeq}`;
     const linePayload = JSON.stringify({
@@ -185,7 +192,7 @@ export class IntraMcpServer {
 
     const rawResp = this.options.sendRawLine
       ? await this.options.sendRawLine(linePayload)
-      : await sendRawUnixSocketRpc(this.options.socketPath ?? '', linePayload);
+      : await sendRawUnixSocketRpc(this.options.socketPath ?? '', linePayload, timeoutMs);
 
     const parsed = JSON.parse(rawResp) as RawIpcEnvelope;
     if (!parsed.ok) {
@@ -196,6 +203,23 @@ export class IntraMcpServer {
       throw err;
     }
     return parsed.result;
+  }
+
+  private async listTools(): Promise<McpToolDefinition[]> {
+    if (!this.options.authToken) return READ_AIRLOCK_TOOLS;
+    // Never cache a grant across requests. Revocation must affect an already running stdio server.
+    try {
+      const capabilities = await this.callIpc('pairing.getCapabilities', {}, 2_000);
+      if (
+        capabilities && typeof capabilities === 'object' &&
+        'browserActions' in capabilities && capabilities.browserActions === true
+      ) {
+        return INTRA_MCP_TOOLS;
+      }
+    } catch {
+      // Older hosts, offline hosts and revoked clients cannot confirm the opt-in scope.
+    }
+    return READ_AIRLOCK_TOOLS;
   }
 
   async handleJsonRpcMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
@@ -238,7 +262,7 @@ export class IntraMcpServer {
             jsonrpc: '2.0',
             id: req.id,
             result: {
-              tools: INTRA_MCP_TOOLS,
+              tools: await this.listTools(),
             },
           };
 
@@ -476,7 +500,17 @@ export function installMcpConfig(
 
   let existing: Record<string, unknown> = {};
   if (existsSync(configPath)) {
-    existing = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    try {
+      existing = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    } catch {
+      // JSON.parse errors can contain fragments of client configuration, including tokens.
+      throw new Error(`Cannot read MCP config as JSON: ${configPath}`);
+    }
+    if (!existing || typeof existing !== 'object' || Array.isArray(existing) ||
+        ('mcpServers' in existing && (!existing.mcpServers ||
+         typeof existing.mcpServers !== 'object' || Array.isArray(existing.mcpServers)))) {
+      throw new Error(`Invalid MCP config structure: ${configPath}`);
+    }
   }
 
   const mcpServers =
@@ -502,11 +536,18 @@ export function installMcpConfig(
   };
 
   mkdirSync(path.dirname(configPath), { recursive: true });
-  writeFileSync(configPath, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+  // Replace atomically in the destination directory so a failed write never truncates a
+  // user's existing servers. Follow an existing config symlink instead of replacing it.
+  const destination = existsSync(configPath) ? realpathSync(configPath) : configPath;
+  const tempPath = path.join(path.dirname(destination), `.intra-${randomUUID()}.tmp`);
   try {
-    chmodSync(configPath, 0o600);
-  } catch {
-    // Ignore non-POSIX chmod errors
+    writeFileSync(tempPath, `${JSON.stringify(merged, null, 2)}\n`, {
+      flag: 'wx', mode: 0o600, flush: true,
+    });
+    renameSync(tempPath, destination);
+  } catch (err) {
+    rmSync(tempPath, { force: true });
+    throw err;
   }
 
   return { configPath, serverName: 'intra' };

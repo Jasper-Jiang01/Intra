@@ -10,6 +10,7 @@ import {
   buildDomHighlightQuoteScript,
   buildDomInteractiveRefsScript,
   buildDomPreviewRefCursorScript,
+  buildDomRefOverlayScript,
   buildDomScrollScript,
   buildDomSemanticLandmarkScript,
   classifyExtractionFailure,
@@ -45,6 +46,8 @@ interface ManagedTab {
   faviconUrl?: string;
   faviconRequestSeq: number;
   docSeq: number;
+  findRequestId?: number;
+  hasAirlockOverlay?: boolean;
   selectedForTask: boolean;
   leasedByAgents: Set<string>;
 }
@@ -333,6 +336,7 @@ export class ElectronTabManager implements BrowserEngine {
     });
 
     wc.on('found-in-page', (_e, result) => {
+      if (managed.findRequestId !== result.requestId || this.activeTabId !== id) return;
       this.onFindResult?.({
         tabId: id,
         activeMatchOrdinal: result.activeMatchOrdinal,
@@ -529,13 +533,15 @@ export class ElectronTabManager implements BrowserEngine {
     if (wc.isDestroyed()) return;
     const trimmed = query;
     if (!trimmed) {
+      managed.findRequestId = undefined;
       wc.stopFindInPage('clearSelection');
       this.onFindResult?.({ tabId, activeMatchOrdinal: 0, matches: 0 });
       return;
     }
-    wc.findInPage(trimmed, {
+    managed.findRequestId = wc.findInPage(trimmed, {
       forward: options?.forward ?? true,
-      findNext: options?.findNext ?? false,
+      // In Electron this flag starts a new find session, unlike "next match".
+      findNext: options?.findNext ?? true,
     });
   }
 
@@ -544,6 +550,7 @@ export class ElectronTabManager implements BrowserEngine {
     if (!managed) return;
     const wc = managed.view.webContents;
     if (wc.isDestroyed()) return;
+    managed.findRequestId = undefined;
     wc.stopFindInPage('clearSelection');
   }
 
@@ -921,6 +928,12 @@ export class ElectronTabManager implements BrowserEngine {
     return result;
   }
 
+  async clearAirlockOverlays(): Promise<void> {
+    await Promise.all([...this.tabs.values()]
+      .filter((tab) => tab.hasAirlockOverlay)
+      .map((tab) => this.setAirlockOverlay(tab.id, 'clear')));
+  }
+
   async setAirlockOverlay(
     sourceId: string,
     mode: 'auto' | 'landmark' | 'clear',
@@ -931,6 +944,7 @@ export class ElectronTabManager implements BrowserEngine {
     if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
       return { includedCount: 0, excludedCount: 0 };
     }
+    managed.hasAirlockOverlay = mode !== 'clear';
     try {
       const res = await this.executeInIsolatedWorld<{
         includedCount?: number;
@@ -1180,6 +1194,30 @@ export class ElectronTabManager implements BrowserEngine {
       buildDomScrollScript(direction, amount, actorLabel),
     );
     return { ok: Boolean(res?.ok) };
+  }
+
+  async setRefOverlay(
+    sourceId: string,
+    enabled: boolean,
+  ): Promise<{ ok: boolean; safeCount: number; lockedCount: number }> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return { ok: false, safeCount: 0, lockedCount: 0 };
+    }
+    try {
+      const res = await this.executeInIsolatedWorld<{
+        ok?: boolean;
+        safeCount?: number;
+        lockedCount?: number;
+      }>(managed.view.webContents, buildDomRefOverlayScript(enabled));
+      return {
+        ok: Boolean(res?.ok),
+        safeCount: Number(res?.safeCount ?? 0),
+        lockedCount: Number(res?.lockedCount ?? 0),
+      };
+    } catch {
+      return { ok: false, safeCount: 0, lockedCount: 0 };
+    }
   }
 
   async clearAgentCursor(sourceId: string): Promise<void> {

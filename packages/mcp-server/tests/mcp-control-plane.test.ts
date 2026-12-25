@@ -185,6 +185,24 @@ describe('Converged 5-Tool @intra/mcp Protocol & Long-Poll Handshake', () => {
     ]);
   });
 
+  it('shows only baseline tools without a token or a positive capability response', async () => {
+    const legacy = async () => JSON.stringify({ ok: false, error: { code: 'PERMISSION_DENIED' } });
+    const invalid = async () => JSON.stringify({ ok: true, result: { browserActions: 'true' } });
+    const offline = async () => { throw new Error('offline'); };
+    const noToken = new IntraMcpServer({});
+    for (const mcp of [
+      noToken,
+      ...[legacy, invalid, offline].map((sendRawLine) =>
+        new IntraMcpServer({ authToken: 'local-fixture', sendRawLine }),
+      ),
+    ]) {
+      const response = await mcp.handleJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      const tools = (response?.result as { tools: Array<{ name: string }> }).tools;
+      expect(tools).toHaveLength(5);
+      expect(tools.map((tool) => tool.name)).not.toContain('intra_observe_page');
+    }
+  });
+
   it('clearly separates default read_airlock (5) and opt-in browser_actions (5) in CLI help', () => {
     const help = renderCliHelp();
     expect(help).not.toContain('Converged read-only MCP tools (10)');

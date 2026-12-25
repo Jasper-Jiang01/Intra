@@ -3,6 +3,7 @@ import type { McpToolDefinition } from './index.ts';
 export const INTRA_SCHEMA_VERSION = '0.2.0';
 
 export interface IntraToolSpec extends McpToolDefinition {
+  scope: 'read_airlock' | 'browser_actions';
   usageExample: string;
   securityNotes: string[];
 }
@@ -17,6 +18,7 @@ export interface IntraToolSpec extends McpToolDefinition {
 export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   {
     name: 'intra_request_read',
+    scope: 'read_airlock',
     description:
       'Request one-time read of allowlisted diagnostic fields from the error record selected by the developer in Intra. Pops open Intra for full-content preview and "Allow Once" confirmation. Returns { requestId, status }. When status is "approved_ready", immediately call intra_get_result(requestId) once to consume the snapshot.',
     inputSchema: {
@@ -51,6 +53,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_get_status',
+    scope: 'read_airlock',
     description:
       'Check the approval/login progress of a pending read request (waiting_user, approved_ready, consumed, rejected, or cancelled).',
     inputSchema: {
@@ -76,6 +79,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_get_result',
+    scope: 'read_airlock',
     description:
       'Consume and retrieve the developer-approved single-use diagnostic payload for requestId. Strict single-use: the snapshot is permanently wiped from Intra memory immediately upon retrieval, and any second call will be rejected.',
     inputSchema: {
@@ -97,6 +101,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_cancel_request',
+    scope: 'read_airlock',
     description:
       'Cancel a pending or unconsumed read request and immediately purge any candidate snapshot in Intra memory.',
     inputSchema: {
@@ -117,6 +122,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_locate_evidence',
+    scope: 'read_airlock',
     description:
       'Highlight and jump back to the original error record in Intra using the local evidence identifier (e.g. "E1"). Returns an explicit staleness notice if the original tab was closed or switched to a different record.',
     inputSchema: {
@@ -137,6 +143,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_observe_page',
+    scope: 'browser_actions',
     description:
       'Observe the active isolated browser page in Intra, returning sanitized visible text, a stateFingerprint, and compact interactive element refs (@1, @2, ...). High-risk controls (submit/delete/pay/password) are marked locked: true.',
     inputSchema: {
@@ -157,6 +164,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_navigate',
+    scope: 'browser_actions',
     description:
       'Navigate the visible controlled tab in Intra to an http(s) URL so the user can watch in real time. Enforces PolicyEngine deny rules and clears prior @N refs.',
     inputSchema: {
@@ -182,6 +190,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_click',
+    scope: 'browser_actions',
     description:
       'Safely click a non-destructive interactive element referenced by @N using the current stateFingerprint. Visually highlights the target in Intra so the user can watch. Locked controls (submit/delete/pay/password) pause for human takeover.',
     inputSchema: {
@@ -211,6 +220,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_fill',
+    scope: 'browser_actions',
     description:
       'Fill a draft value into a non-sensitive input/textarea referenced by @N using the current stateFingerprint. Never submits forms and hard-blocks password/secret fields.',
     inputSchema: {
@@ -244,6 +254,7 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   },
   {
     name: 'intra_scroll',
+    scope: 'browser_actions',
     description:
       'Scroll the visible controlled page in Intra (down, up, top, or bottom) with a visible floating indicator.',
     inputSchema: {
@@ -316,10 +327,10 @@ ${toolLines}
 }
 
 export function renderCliHelp(): string {
-  const readAirlockNames = INTRA_TOOL_SCHEMA.slice(0, 5)
+  const readAirlockNames = INTRA_TOOL_SCHEMA.filter((tool) => tool.scope === 'read_airlock')
     .map((t) => t.name)
     .join(', ');
-  const actionNames = INTRA_TOOL_SCHEMA.slice(5)
+  const actionNames = INTRA_TOOL_SCHEMA.filter((tool) => tool.scope === 'browser_actions')
     .map((t) => t.name)
     .join(', ');
   return `Intra MCP Control Plane CLI (v${INTRA_SCHEMA_VERSION})

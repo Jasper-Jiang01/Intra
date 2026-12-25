@@ -45,10 +45,7 @@ import type {
   ShellShortcutAction,
   TaskListEntry,
 } from '../shared/ipc-types.ts';
-import {
-  AgentChatComposerPanel,
-  type ActiveModelDestination,
-} from '@/components/AgentChatComposerPanel';
+import { AgentChatComposerPanel } from '@/components/AgentChatComposerPanel';
 import { AgentPlanPanel } from '@/components/AgentPlanPanel';
 import { ApprovalPreviewDrawer } from '@/components/ApprovalPreviewDrawer';
 import { CompareMatrixView } from '@/components/CompareMatrixView';
@@ -87,6 +84,13 @@ export function App() {
   const [chatOpen, setChatOpen] = useState(true);
   const [leftSidebarCollapsed, setLeftSidebarCollapsed] = useState(false);
   const [sidebarMode, setSidebarMode] = useState<'airlock' | 'lab'>('airlock');
+  const [refOverlay, setRefOverlay] = useState<{
+    tabId: string;
+    documentVersion: string;
+    safeCount: number;
+    lockedCount: number;
+  } | null>(null);
+  const refOverlayTabId = refOverlay?.tabId;
   const [activePartition, setActivePartition] = useState<'browsing' | 'prod' | 'staging'>('browsing');
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -107,6 +111,7 @@ export function App() {
 
   // Model & API Key Settings modal (defaults to MCP & enterprise policy tab)
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [approvalModalOpen, setApprovalModalOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'model' | 'dev'>('dev');
   const [settings, setSettings] = useState<ModelSettingsView | null>(null);
   const [selectedPresetId, setSelectedPresetId] = useState<string>('fixture');
@@ -152,6 +157,7 @@ export function App() {
     visible: boolean;
   } | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const seenPendingIdsRef = useRef<Set<string>>(new Set());
 
   const refreshTasks = useCallback(
     async (selectTaskId?: string | null, selectRunId?: string) => {
@@ -274,6 +280,19 @@ export function App() {
   }, [closeSettingsModal]);
 
   useEffect(() => {
+    const handleControlPlaneUpdate = (nextState: AccessControlStateView) => {
+      setAccessControl(nextState);
+      const currentIds = [
+        ...nextState.pendingPairings.map((p) => p.pairingId),
+        ...nextState.waitingRequests.map((r) => r.requestId),
+      ];
+      const hasNewPending = currentIds.some((id) => !seenPendingIdsRef.current.has(id));
+      seenPendingIdsRef.current = new Set(currentIds);
+      if (hasNewPending) {
+        setApprovalModalOpen(true);
+      }
+    };
+
     void (async () => {
       const init = await window.intra.tabs.list();
       setTabs(init.tabs);
@@ -294,7 +313,7 @@ export function App() {
       setTaskEntries(existing);
 
       const cp = await window.intra.accessControl.getState();
-      setAccessControl(cp);
+      handleControlPlaneUpdate(cp);
 
       const sess = await window.intra.agentSession.getState();
       setAgentSession(sess);
@@ -337,11 +356,7 @@ export function App() {
     });
 
     const unsubControlPlane = window.intra.accessControl.onStateUpdated((nextState) => {
-      setAccessControl(nextState);
-      if (nextState.pendingPairings.length > 0 || nextState.waitingRequests.length > 0) {
-        setSidebarMode('airlock');
-        setChatOpen(true);
-      }
+      handleControlPlaneUpdate(nextState);
     });
 
     const unsubAgentSession = window.intra.agentSession.onStateUpdated((nextSession) => {
@@ -422,6 +437,21 @@ export function App() {
     [surface, tabs],
   );
 
+  useEffect(() => {
+    if (!refOverlay) return;
+    const tab = tabs.find((entry) => entry.id === refOverlay.tabId);
+    if (!tab || tab.isLoading || tab.documentVersion !== refOverlay.documentVersion) {
+      setRefOverlay(null);
+      if (tab) void window.intra.tabs.setRefOverlay(tab.id, false);
+    }
+  }, [tabs, refOverlay]);
+
+  useEffect(() => {
+    if (!findOpen || !activeWebTab || activeWebTab.isNewTab || activeWebTab.isLoading) return;
+    setFindMatch({ active: 0, total: 0 });
+    void window.intra.tabs.findInPage(activeWebTab.id, findQuery, { forward: true, findNext: true });
+  }, [findOpen, findQuery, activeWebTab?.id, activeWebTab?.documentVersion, activeWebTab?.isLoading]);
+
   const realWebTabs = useMemo(() => tabs.filter((t) => !t.isNewTab), [tabs]);
   const selectedTabs = useMemo(() => realWebTabs.filter((t) => t.selectedForTask), [realWebTabs]);
 
@@ -431,6 +461,7 @@ export function App() {
       surface?.kind === 'web' &&
       Boolean(activeWebTab && !activeWebTab.isNewTab) &&
       !settingsOpen &&
+      !approvalModalOpen &&
       Boolean(el);
 
     const next =
@@ -461,7 +492,21 @@ export function App() {
 
     lastSentBoundsRef.current = next;
     void window.intra.tabs.setViewportBounds(next);
-  }, [activeWebTab, settingsOpen, surface]);
+  }, [activeWebTab, settingsOpen, approvalModalOpen, surface]);
+
+  useEffect(() => {
+    if (
+      approvalModalOpen &&
+      accessControl.pendingPairings.length === 0 &&
+      accessControl.waitingRequests.length === 0
+    ) {
+      setApprovalModalOpen(false);
+    }
+  }, [
+    approvalModalOpen,
+    accessControl.pendingPairings.length,
+    accessControl.waitingRequests.length,
+  ]);
 
   useEffect(() => {
     const start = performance.now();
@@ -908,6 +953,13 @@ export function App() {
   };
   switchSpaceRef.current = switchSpace;
 
+  const handleNewTab = async () => {
+    if (findOpen) closeFindBar();
+    const created = await window.intra.tabs.create(undefined, activePartitionRef.current);
+    setSurface({ kind: 'web', tabId: created.id });
+    setAddressInput('');
+  };
+
   const handleReopenClosedTab = async () => {
     const reopened = await window.intra.tabs.reopenClosed();
     if (!reopened) {
@@ -924,7 +976,7 @@ export function App() {
   shortcutHandlerRef.current = (action) => {
     switch (action) {
       case 'new-tab':
-        void window.intra.tabs.create(undefined, activePartitionRef.current);
+        void handleNewTab();
         break;
       case 'close-tab':
         if (surface?.kind === 'web' && activeWebTab) {
@@ -990,33 +1042,13 @@ export function App() {
     }
   };
 
-  const activeModelDestination = useMemo<ActiveModelDestination>(() => {
-    if (!settings || settings.mode !== 'byok') {
-      return {
-        kind: 'local_offline',
-        modelName: t('models.fixture.name'),
-      };
+  const handleResumeOrConfirm = () => {
+    if (agentSession.demoResultPending) {
+      void window.intra.agentSession.confirmDemoResult(agentSession.sessionId);
+    } else {
+      void window.intra.agentSession.resume();
     }
-    let endpointHost = settings.baseUrl;
-    let isLocal = false;
-    try {
-      const parsed = new URL(settings.baseUrl);
-      endpointHost = parsed.host;
-      isLocal =
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === '::1' ||
-        parsed.hostname === '[::1]';
-    } catch {
-      isLocal = /^(https?:\/\/)?(localhost|127\.0\.0\.1|\[::1\])/i.test(settings.baseUrl);
-    }
-    const activePreset = orderedChatModels.find((m) => m.id === selectedPresetId);
-    return {
-      kind: isLocal ? 'local_ollama' : 'cloud_byok',
-      modelName: activePreset?.name ?? settings.modelId,
-      endpointHost,
-    };
-  }, [settings, orderedChatModels, selectedPresetId, t]);
+  };
 
   const handleToggleKillSwitch = async () => {
     const nextFrozen = !accessControl.frozen;
@@ -1081,11 +1113,9 @@ export function App() {
           aiTargetTabId={aiTargetTabId}
           viewportFrameState={viewportFrameState}
           activeAgentColor={activeAgentBrand.color}
-          activePartition={activePartition}
+          onNewTab={() => void handleNewTab()}
           onReopenClosedTab={() => void handleReopenClosedTab()}
-          currentTaskEntry={currentTaskEntry}
           onSwitchToWebTab={(tabId) => void switchToWebTab(tabId)}
-          onSwitchToTaskTab={(taskId) => void switchToTaskTab(taskId)}
         />
 
         {/* Column 2: Center Browser Stage with its own 44px header */}
@@ -1255,14 +1285,7 @@ export function App() {
                 className="find-bar-input"
                 value={findQuery}
                 placeholder={t('find.placeholder')}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setFindQuery(next);
-                  void window.intra.tabs.findInPage(activeWebTab.id, next, {
-                    forward: true,
-                    findNext: false,
-                  });
-                }}
+                onChange={(e) => setFindQuery(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') {
                     e.preventDefault();
@@ -1271,7 +1294,7 @@ export function App() {
                     e.preventDefault();
                     void window.intra.tabs.findInPage(activeWebTab.id, findQuery, {
                       forward: !e.shiftKey,
-                      findNext: true,
+                      findNext: false,
                     });
                   }
                 }}
@@ -1293,7 +1316,7 @@ export function App() {
                 onClick={() =>
                   void window.intra.tabs.findInPage(activeWebTab.id, findQuery, {
                     forward: false,
-                    findNext: true,
+                    findNext: false,
                   })
                 }
               >
@@ -1309,7 +1332,7 @@ export function App() {
                 onClick={() =>
                   void window.intra.tabs.findInPage(activeWebTab.id, findQuery, {
                     forward: true,
-                    findNext: true,
+                    findNext: false,
                   })
                 }
               >
@@ -1390,13 +1413,19 @@ export function App() {
                           currentWaitingReq.requestId,
                           activeWebTab.id,
                         );
-                        setSidebarMode('airlock');
-                        setChatOpen(true);
+                        setApprovalModalOpen(true);
                       }}
                     >
                       {t('approval.loginDoneRefresh')}
                     </Button>
                   )}
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => setApprovalModalOpen(true)}
+                >
+                  {locale === 'en' ? 'Review' : '审查预览'}
+                </Button>
                 <Button
                   size="sm"
                   variant="secondary"
@@ -1463,9 +1492,9 @@ export function App() {
                   size="sm"
                   variant="primary"
                   icon={<Play size={11} />}
-                  onClick={() => void window.intra.agentSession.resume()}
+                  onClick={handleResumeOrConfirm}
                 >
-                  {t('liveBar.handBackContinue')}
+                  {t(agentSession.demoResultPending ? 'plan.confirmDemo' : 'liveBar.handBackContinue')}
                 </Button>
                 <Button
                   size="sm"
@@ -1628,6 +1657,10 @@ export function App() {
           {/* Full-Width Comparison Matrix View */}
           {surface?.kind === 'task' && currentTaskEntry && (
             <CompareMatrixView
+              key={currentTaskEntry.task.id}
+              tabs={visibleTabs}
+              frozen={Boolean(accessControl.frozen)}
+              onRunStarted={(runId) => refreshTasks(currentTaskEntry.task.id, runId)}
               currentTaskEntry={currentTaskEntry}
               currentRun={currentRun}
               activeArtifact={activeArtifact}
@@ -1667,6 +1700,18 @@ export function App() {
               />
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                {accessControl.pendingPairings.length + accessControl.waitingRequests.length > 0 && (
+                  <button
+                    type="button"
+                    className="approval-pending-pill"
+                    onClick={() => setApprovalModalOpen(true)}
+                    title={locale === 'en' ? 'Review pending request' : '查看待审查请求'}
+                  >
+                    {locale === 'en'
+                      ? `${accessControl.pendingPairings.length + accessControl.waitingRequests.length} pending`
+                      : `待审 ${accessControl.pendingPairings.length + accessControl.waitingRequests.length}`}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleToggleKillSwitch()}
@@ -1809,11 +1854,13 @@ export function App() {
                   activeTab={activeWebTab}
                   frozen={Boolean(accessControl.frozen)}
                   isModelConfigured={settings?.mode === 'byok'}
-                  modelDestination={activeModelDestination}
                   onSend={(goal, opts) => void handleSendAgentChat(goal, opts)}
+                  onSteer={agentSession.canSteer
+                    ? (hint) => void window.intra.agentSession.steer(hint)
+                    : undefined}
                   onTakeOver={() => void window.intra.agentSession.takeOver()}
                   onStop={() => void window.intra.agentSession.stop()}
-                  onResume={() => void window.intra.agentSession.resume()}
+                  onResume={handleResumeOrConfirm}
                   onClear={() => void window.intra.agentSession.clear()}
                   onFocusSource={(tabId, quote) => void window.intra.tabs.focusQuote(tabId, quote)}
                   onOpenModelSettings={() => {
@@ -1821,6 +1868,33 @@ export function App() {
                     setSettingsOpen(true);
                   }}
                   onOpenCollabTab={() => setSidebarMode('airlock')}
+                  refOverlayActive={Boolean(activeWebTab && refOverlayTabId === activeWebTab.id)}
+                  refOverlaySummary={
+                    activeWebTab && refOverlayTabId === activeWebTab.id && refOverlay
+                      ? locale === 'en'
+                        ? `Showing ${refOverlay.safeCount} safe & ${refOverlay.lockedCount} locked controls`
+                        : `已标注 ${refOverlay.safeCount} 个安全控件 / ${refOverlay.lockedCount} 个红锁控件`
+                      : undefined
+                  }
+                  onToggleRefOverlay={() => {
+                    if (!activeWebTab || activeWebTab.isNewTab) return;
+                    const nextEnable = refOverlayTabId !== activeWebTab.id;
+                    if (refOverlayTabId && refOverlayTabId !== activeWebTab.id) {
+                      void window.intra.tabs.setRefOverlay(refOverlayTabId, false);
+                    }
+                    void window.intra.tabs.setRefOverlay(activeWebTab.id, nextEnable).then((res) => {
+                      if (nextEnable && res.ok) {
+                        setRefOverlay({
+                          tabId: activeWebTab.id,
+                          documentVersion: activeWebTab.documentVersion,
+                          safeCount: res.safeCount,
+                          lockedCount: res.lockedCount,
+                        });
+                      } else {
+                        setRefOverlay(null);
+                      }
+                    });
+                  }}
                   pendingReadRequests={accessControl.waitingRequests.map((req) => {
                     const tab = tabs.find((x) => x.id === req.selectedTabId);
                     return {
@@ -1830,35 +1904,26 @@ export function App() {
                       reason: req.purpose || t('liveBar.currentPageFallback'),
                     };
                   })}
-                  onReviewReadRequest={() => setSidebarMode('airlock')}
+                  onReviewReadRequest={() => setApprovalModalOpen(true)}
                   onRejectReadRequest={(requestId) => {
                     void window.intra.accessControl.rejectOrStop(requestId, 'rejected');
                   }}
                 />
               </div>
               {sidebarMode === 'airlock' ? (
-                <>
-                  <ApprovalPreviewDrawer
-                    state={accessControl}
-                    tabs={tabs}
-                    activeTabId={activeWebTab?.id ?? null}
-                  />
-
-                  {/* Module 1: Full-height Fusion AgentTaskCard */}
-                  <AgentPlanPanel
-                    session={agentSession}
-                    onTakeOver={() => void window.intra.agentSession.takeOver()}
-                    onResume={() => void window.intra.agentSession.resume()}
-                    onStop={() => void window.intra.agentSession.stop()}
-                    onRewind={(stepId) => void window.intra.agentSession.rewind(stepId)}
-                    onClear={() => void window.intra.agentSession.clear()}
-                    onRunMultiAgentDemo={() =>
-                      void window.intra.agentSession.runMultiAgentDemo(
-                        activeWebTab?.isNewTab ? undefined : activeWebTab?.id,
-                      )
-                    }
-                  />
-                </>
+                <AgentPlanPanel
+                  session={agentSession}
+                  onTakeOver={() => void window.intra.agentSession.takeOver()}
+                  onResume={handleResumeOrConfirm}
+                  onStop={() => void window.intra.agentSession.stop()}
+                  onRewind={(stepId) => void window.intra.agentSession.rewind(stepId)}
+                  onClear={() => void window.intra.agentSession.clear()}
+                  onRunMultiAgentDemo={() =>
+                    void window.intra.agentSession.runMultiAgentDemo(
+                      activeWebTab?.isNewTab ? undefined : activeWebTab?.id,
+                    )
+                  }
+                />
               ) : null}
             </div>
           </div>
@@ -1894,6 +1959,39 @@ export function App() {
           setChatOpen(true);
         }}
       />
+
+      {approvalModalOpen &&
+        (accessControl.pendingPairings.length > 0 ||
+          accessControl.waitingRequests.length > 0) && (
+          <div
+            className="approval-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={locale === 'en' ? 'Review pending request' : '审查待处理请求'}
+            onClick={() => setApprovalModalOpen(false)}
+          >
+            <div className="approval-modal-dialog" onClick={(e) => e.stopPropagation()}>
+              <div className="approval-modal-head">
+                <span>{locale === 'en' ? 'Pending approval' : '待审查请求'}</span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={t('common.close')}
+                  onClick={() => setApprovalModalOpen(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="approval-modal-body">
+                <ApprovalPreviewDrawer
+                  state={accessControl}
+                  tabs={tabs}
+                  activeTabId={activeWebTab?.id ?? null}
+                />
+              </div>
+            </div>
+          </div>
+        )}
 
       <Toaster position="bottom-right" />
     </div>

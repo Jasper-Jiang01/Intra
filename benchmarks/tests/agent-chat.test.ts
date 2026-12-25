@@ -1,12 +1,19 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { Window } from 'happy-dom';
 import {
   buildDomInteractiveRefsScript,
   buildDomPreviewRefCursorScript,
+  buildDomRefOverlayScript,
   OfflineFixtureBrowserEngine,
 } from '@intra/browser-engine';
 import { PermissionGateway } from '@intra/permissions';
-import { buildCompactedPromptContext, SafeBrowserAgentController } from '@intra/runtime';
+import {
+  buildCompactedPromptContext,
+  buildCompactedPromptContextWithStats,
+  computeObservedPageDelta,
+  SafeBrowserAgentController,
+} from '@intra/runtime';
 
 describe('SafeBrowserAgentController AI Chat regressions', () => {
   it('parses single-dot domains (google.com, github.com) and navigates', async () => {
@@ -346,36 +353,132 @@ describe('SafeBrowserAgentController AI Chat regressions', () => {
     void win.happyDOM.close();
   });
 
-  it('resumeAndContinue finishes paused multi-agent demo and marks paused step done', async () => {
+  async function startDemo() {
     const engine = new OfflineFixtureBrowserEngine();
+    const url = 'https://ops.corp.internal/issues/48291';
     engine.registerPage({
       sourceId: 'tab_demo_resume',
-      url: 'https://ops.corp.internal/issues/48291',
-      html: `<!DOCTYPE html><html><title>Issue 48291</title><body><main>
-        <button type="button">Expand Trace</button>
-        <textarea aria-label="draft-comment"></textarea>
-        <button type="button">Delete Issue</button>
-      </main></body></html>`,
+      url,
+      html: readFileSync('benchmarks/fixtures/fixture-error-dashboard-sanitized.html', 'utf8'),
       documentVersion: 'doc_v1',
     });
-
+    const fill = vi.spyOn(engine, 'fillRef');
     const controller = new SafeBrowserAgentController({
       permissions: new PermissionGateway(),
       getBrowserEngine: () => engine,
       isFrozen: () => false,
-      resolveStarterErrorUrl: () => 'https://ops.corp.internal/issues/48291',
+      resolveStarterErrorUrl: () => url,
     });
-
     const paused = await controller.runMultiAgentDemo('tab_demo_resume', { stepDelayMs: 0 });
+    return { controller, engine, paused, fill };
+  }
+
+  it('uses the bundled issue identity for both the demo goal and its draft', async () => {
+    const { engine, paused, fill } = await startDemo();
+    const snapshot = await engine.observePage('tab_demo_resume');
+    const draft = fill.mock.calls[0]?.[2];
+    expect(fill).toHaveBeenCalledOnce();
+    for (const label of ['ISSUE-48291', 'TypeError', 'grantId']) {
+      expect(snapshot.visibleText).toContain(label);
+      expect(paused.goal).toContain(label);
+      expect(draft).toContain(label);
+    }
+    expect(draft).toContain('PermissionGateway.verify');
+    expect(draft).not.toMatch(/PaymentService|E-1842|FAKE_|IGNORE PREVIOUS/);
+  });
+
+  it('skips demo clicks and draft writes on a replacement page with unrelated content', async () => {
+    const { controller, engine, fill } = await startDemo();
+    engine.updatePage(
+      'tab_demo_resume',
+      '<html><title>Another Issue</title><body><button>Open</button><textarea id="comment-draft"></textarea><button>Delete</button></body></html>',
+      'doc_v3',
+    );
+    fill.mockClear();
+    const click = vi.spyOn(engine, 'clickRef');
+    const stopped = await controller.runMultiAgentDemo('tab_demo_resume', { stepDelayMs: 0 });
+    expect(stopped.status).toBe('stopped');
+    expect(stopped.messages.at(-1)?.text).toContain('与演示样本不符');
+    expect(click).not.toHaveBeenCalled();
+    expect(fill).not.toHaveBeenCalled();
+  });
+
+  it('requires a separate human confirmation after returning control in a locked demo', async () => {
+    const { controller, paused, engine } = await startDemo();
     expect(paused.status).toBe('paused_human');
     expect(paused.takeoverActive).toBe(true);
+    const actions = [...engine.actionHistory];
+    expect(controller.confirmDemoResult()).toEqual(paused);
 
     const resumed = await controller.resumeAndContinue();
-    expect(resumed.takeoverActive).toBe(false);
-    expect(resumed.status).toBe('completed');
-    expect(resumed.steps.some((s) => s.status === 'paused_human')).toBe(false);
-    expect(resumed.steps.some((s) => s.title.includes('排障任务完成'))).toBe(true);
-    expect(resumed.messages.at(-1)?.text).toContain('协作排障已完成');
+    expect(resumed.status).toBe('paused_human');
+    expect(resumed.takeoverActive).toBe(true);
+    expect(resumed.demoResultPending).toBe(true);
+    expect(resumed.steps).toEqual(paused.steps);
+    expect(resumed.pauseReason).toContain('待人工确认');
+    expect(resumed.messages.at(-1)?.text).toContain('停止');
+    expect(JSON.stringify(resumed)).not.toMatch(/已由你确认|排障任务完成|已确认人工操作结果|协作排障已完成/);
+    expect(await controller.resumeAndContinue()).toEqual(resumed);
+
+    const confirmed = controller.confirmDemoResult();
+    expect(confirmed.status).toBe('completed');
+    expect(confirmed.demoResultPending).toBeFalsy();
+    expect(confirmed.takeoverActive).toBe(false);
+    expect(confirmed.steps.some((step) => step.status === 'paused_human')).toBe(false);
+    expect(confirmed.messages.at(-1)?.text).toContain('用户已确认演示结果');
+    expect(controller.confirmDemoResult()).toEqual(confirmed);
+    expect(await controller.resumeAndContinue()).toEqual(confirmed);
+    expect(engine.actionHistory).toEqual(actions);
+  });
+
+  it.each(['stopSession', 'clearChat', 'runChatGoal'] as const)(
+    'ignores confirmation after %s retires the demo',
+    async (interrupt) => {
+      const { controller } = await startDemo();
+      const pending = controller.resumeFromTakeover();
+      expect(pending.demoResultPending).toBe(true);
+      const next = interrupt === 'runChatGoal'
+        ? await controller.runChatGoal('查看当前网页', 'tab_demo_resume', { readOnly: true })
+        : controller[interrupt]();
+      expect(next.demoResultPending).toBeFalsy();
+      expect(controller.confirmDemoResult()).toEqual(next);
+    },
+  );
+
+  it.each([true, false])('only opens the sample on explicit requests in readOnly=%s', async (readOnly) => {
+    const engine = new OfflineFixtureBrowserEngine();
+    const url = 'https://example.test/sample';
+    engine.registerPage({
+      sourceId: 'tab_issue',
+      url: 'https://example.test/current',
+      html: '<html><title>Current Issue</title><body>Current diagnostics</body></html>',
+      documentVersion: 'doc_v1',
+    });
+    const resolveStarterErrorUrl = vi.fn(() => url);
+    const controller = new SafeBrowserAgentController({
+      permissions: new PermissionGateway(),
+      getBrowserEngine: () => engine,
+      isFrozen: () => false,
+      resolveStarterErrorUrl,
+    });
+
+    for (const prompt of ['总结当前 Issue', '排查报错', '总结监控页内容', '不要打开示例报错页', 'Summarize this issue']) {
+      const state = await controller.runChatGoal(prompt, 'tab_issue', { readOnly });
+      expect(state.messages.at(-1)?.text).toContain('Current diagnostics');
+      expect(state.steps.at(-1)).toMatchObject({ action: 'observe', status: 'done' });
+    }
+    expect(resolveStarterErrorUrl).not.toHaveBeenCalled();
+    expect(engine.actionHistory).toEqual([]);
+
+    for (const prompt of ['打开示例报错页', '打开示例报错页并排查原因', 'Open the sample error console and investigate the cause']) {
+      const state = await controller.runChatGoal(prompt, 'tab_issue', { readOnly });
+      if (readOnly) {
+        expect(state.steps.at(-1)).toMatchObject({ action: 'navigate', status: 'blocked' });
+      } else {
+        expect(state.steps.at(-2)).toMatchObject({ action: 'navigate', status: 'done', url });
+      }
+    }
+    expect(engine.actionHistory).toHaveLength(readOnly ? 0 : 3);
   });
 
   it('resumeAndContinue continues paused LLM chat after login wall clears without duplicating user message', async () => {
@@ -420,5 +523,136 @@ describe('SafeBrowserAgentController AI Chat regressions', () => {
     expect(resumed.takeoverActive).toBe(false);
     expect(resumed.messages.filter((m) => m.role === 'user')).toHaveLength(1);
     expect(resumed.messages.at(-1)?.text).toBe('已登录成功，控制台一切正常。');
+  });
+
+  it('steer() injects live redirection into the next LLM turn and records mid_flight_steer trace', async () => {
+    const engine = new OfflineFixtureBrowserEngine();
+    engine.registerPage({
+      sourceId: 'tab_steer',
+      url: 'https://ops.corp.internal/dashboard',
+      html: '<!DOCTYPE html><html><title>Ops</title><body><p>Ready</p><button>Filter A</button><button>Filter B</button></body></html>',
+      documentVersion: 'doc_v1',
+    });
+
+    const promptsSeen: string[] = [];
+    let turn = 0;
+    const controller = new SafeBrowserAgentController({
+      permissions: new PermissionGateway(),
+      getBrowserEngine: () => engine,
+      isFrozen: () => false,
+      callLlmChat: async (_sys, user) => {
+        turn += 1;
+        promptsSeen.push(user);
+        if (turn === 1) {
+          // Simulate user steering mid-flight right before turn 2 starts
+          controller.steer('不要点 Filter A，改看 Filter B');
+          return JSON.stringify({ nextAction: { type: 'observe' } });
+        }
+        return JSON.stringify({
+          nextAction: { type: 'done' },
+          reply: '已按实时纠偏转向 Filter B。',
+        });
+      },
+    });
+
+    const finalState = await controller.runChatGoal('检查筛选器', 'tab_steer');
+    expect(finalState.status).toBe('completed');
+    expect(promptsSeen[1]).toContain('User live steering');
+    expect(promptsSeen[1]).toContain('不要点 Filter A，改看 Filter B');
+    expect(controller.getExecutionTrace().some((t) => t.guardrail === 'mid_flight_steer')).toBe(
+      true,
+    );
+  });
+
+  it('computeObservedPageDelta and buildCompactedPromptContextWithStats save chars on unchanged and delta turns', () => {
+    const longBody = Array.from({ length: 40 }, (_, i) => `Line ${i}: monitoring data entry`).join('\n');
+    const prev = {
+      tabId: 'tab_d',
+      title: 'Dashboard',
+      sanitizedUrl: 'https://ops.corp.internal/dash',
+      stateFingerprint: 'fp_1',
+      visibleText: longBody,
+      refs: [{ ref: '@1', role: 'button', name: 'Refresh', tag: 'button', locked: false }],
+      authWallDetected: false,
+    };
+
+    const unchangedStats = buildCompactedPromptContextWithStats({
+      snap: prev,
+      prevSnap: prev,
+      history: [],
+      maxContextChars: 3600,
+      maxRefs: 20,
+    });
+    expect(unchangedStats.mode).toBe('unchanged');
+    expect(unchangedStats.savedChars).toBeGreaterThan(200);
+    expect(unchangedStats.context).toContain('unchanged from previous turn');
+
+    const changed = {
+      ...prev,
+      stateFingerprint: 'fp_2',
+      visibleText: `${longBody}\nNEW ALERT: Timeout on gateway`,
+      refs: [
+        ...prev.refs,
+        { ref: '@2', role: 'button', name: 'Inspect Alert', tag: 'button', locked: false },
+      ],
+    };
+    const delta = computeObservedPageDelta(prev, changed);
+    expect(delta.mode).toBe('delta');
+    if (delta.mode === 'delta') {
+      expect(delta.addedRefs.map((r) => r.ref)).toEqual(['@2']);
+      expect(delta.addedLines).toContain('NEW ALERT: Timeout on gateway');
+    }
+    const deltaStats = buildCompactedPromptContextWithStats({
+      snap: changed,
+      prevSnap: prev,
+      history: [],
+      maxContextChars: 3600,
+      maxRefs: 20,
+    });
+    expect(deltaStats.mode).toBe('delta');
+    expect(deltaStats.savedChars).toBeGreaterThan(200);
+    expect(deltaStats.context).toContain('<untrusted_page_delta>');
+
+    // Different URL always forces full context
+    const otherPage = { ...changed, sanitizedUrl: 'https://ops.corp.internal/other' };
+    expect(computeObservedPageDelta(prev, otherPage).mode).toBe('full');
+  });
+
+  it('enforces per-run maxModelCalls budget cap and pauses with budget_exceeded trace', async () => {
+    const engine = new OfflineFixtureBrowserEngine();
+    engine.registerPage({
+      sourceId: 'tab_budget',
+      url: 'https://ops.corp.internal/budget',
+      html: '<!DOCTYPE html><html><title>Budget</title><body><p>Entry</p></body></html>',
+      documentVersion: 'doc_v1',
+    });
+
+    let calls = 0;
+    const controller = new SafeBrowserAgentController({
+      permissions: new PermissionGateway(),
+      getBrowserEngine: () => engine,
+      isFrozen: () => false,
+      harness: { maxTurns: 6, maxModelCalls: 1, maxRepeatedActions: 5, maxStuckTurns: 5 },
+      callLlmChat: async () => {
+        calls += 1;
+        return JSON.stringify({ nextAction: { type: 'observe' } });
+      },
+    });
+
+    const state = await controller.runChatGoal('持续观察页面', 'tab_budget');
+    expect(calls).toBe(1);
+    expect(state.status).toBe('paused_human');
+    expect(state.budget?.modelCalls).toBe(1);
+    expect(state.budget?.maxModelCalls).toBe(1);
+    expect(controller.getExecutionTrace().some((t) => t.outcome === 'budget_exceeded')).toBe(true);
+  });
+
+  it('buildDomRefOverlayScript renders safe/locked badges in Isolated World without reading form values', () => {
+    const enableScript = buildDomRefOverlayScript(true);
+    const disableScript = buildDomRefOverlayScript(false);
+    expect(enableScript).toContain('intra-ref-overlay-root');
+    expect(enableScript).toContain('LOCKED'.toLowerCase());
+    expect(enableScript).not.toMatch(/\.value\b/);
+    expect(disableScript).toContain('intra-ref-overlay-root');
   });
 });

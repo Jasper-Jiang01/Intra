@@ -375,7 +375,8 @@ export function SettingsModal({
                 variant="primary"
                 onClick={async () => {
                   onClose();
-                  await window.intra.accessControl.triggerSimulatedRead();
+                  const result = await window.intra.accessControl.triggerSimulatedRead().catch(() => null);
+                  if (!result?.ok) toast.error(t('approval.demoFailed'));
                   onOpenAirlockSidebar();
                 }}
               >

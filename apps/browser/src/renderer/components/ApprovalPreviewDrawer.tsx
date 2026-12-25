@@ -3,6 +3,7 @@ import { Check, KeyRound, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal
 import type { RedactionDiffEntry } from '@intra/browser-engine';
 import type { CandidatePreviewView, ClientScope } from '@intra/runtime';
 import type { AccessControlStateView, BrowserTabInfo } from '../../shared/ipc-types.ts';
+import { DEMO_CLIENT_ID } from '../../shared/ipc-types.ts';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/components/ui/toaster';
@@ -93,6 +94,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
   const { locale, t } = useI18n();
 
   const currentReq = state.waitingRequests[0];
+  const isDemo = currentReq?.principalId === DEMO_CLIENT_ID;
   const realTabs = tabs.filter((t) => !t.isNewTab);
   const selectedTab = realTabs.find(
     (tab) => tab.id === (livePreview?.tabId ?? activeTabId ?? realTabs[0]?.id),
@@ -178,7 +180,8 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
       );
       if (!res.ok) {
         if (res.preview) setLivePreview(res.preview);
-        toast(t('approval.staleApproveToast'));
+        if (res.reason === 'DEMO_DELIVERY_FAILED') toast.error(t('approval.demoFailed'));
+        else toast(t('approval.staleApproveToast'));
         return;
       }
       if (livePreview.tabId) {
@@ -186,7 +189,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
       }
       setEditingFields(false);
       toast.success(
-        t('approval.approvedLockedToast', {
+        t(res.simulatedRead ? 'approval.demoConsumed' : 'approval.approvedLockedToast', {
           evidenceId: livePreview.payload?.evidenceId ?? 'E1',
         }),
       );
@@ -211,7 +214,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (busy) return;
       const canApprove = Boolean(
-        livePreview?.payload && !livePreview.stale && !livePreview.extractionError,
+        livePreview?.payload?.fieldItems.length && !livePreview.stale && !livePreview.extractionError,
       );
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && canApprove) {
         e.preventDefault();
@@ -344,13 +347,13 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                   delete next[pair.pairingId];
                   return next;
                 });
-                const res = await window.intra.accessControl.confirmPairing(
-                  pair.pairingId,
-                  true,
-                  scopes,
-                );
-                if (res.approved) {
+                const res = await window.intra.accessControl
+                  .confirmPairing(pair.pairingId, true, scopes)
+                  .catch(() => null);
+                if (res?.approved) {
                   toast.success(t('approval.pairConnectedToast', { label: pair.requestedLabel }));
+                } else {
+                  toast.error(t('approval.pairFailedToast', { label: pair.requestedLabel }));
                 }
               }}
             >
@@ -541,7 +544,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
             >
               <span className="muted">{t('approval.qWho')}</span>
               <span style={{ fontWeight: 600 }}>
-                {t('approval.qWhoPaired', { client: currentReq.clientLabel })}
+                {isDemo ? currentReq.clientLabel : t('approval.qWhoPaired', { client: currentReq.clientLabel })}
               </span>
 
               <span className="muted">{t('approval.qWhy')}</span>
@@ -928,7 +931,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                       border: '1px solid var(--border)',
                       borderRadius: 9,
                       background: 'rgba(15, 23, 42, 0.025)',
-                      maxHeight: 280,
+                      maxHeight: 330,
                       overflowY: 'auto',
                       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
                       fontSize: 11,
@@ -1007,7 +1010,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
             </>
           )}
 
-          {/* Explicit External Model Data Destination Box */}
+          {/* Show the actual destination before approval. */}
           <div
             style={{
               padding: '8px 10px',
@@ -1021,9 +1024,11 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               gap: 3,
             }}
           >
-            <strong style={{ color: '#0369a1', fontSize: 11.5 }}>{t('approval.destTitle')}</strong>
+            <strong style={{ color: '#0369a1', fontSize: 11.5 }}>
+              {t(isDemo ? 'approval.demoTitle' : 'approval.destTitle')}
+            </strong>
             <span style={{ color: 'var(--text-secondary)' }}>
-              {t('approval.destExternalBody', { client: currentReq.clientLabel })}
+              {isDemo ? t('approval.demoBody') : t('approval.destExternalBody', { client: currentReq.clientLabel })}
             </span>
           </div>
 
@@ -1036,7 +1041,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               variant="primary"
               disabled={
                 busy ||
-                !livePreview?.payload ||
+                !livePreview?.payload?.fieldItems.length ||
                 livePreview.stale ||
                 Boolean(livePreview.extractionError)
               }

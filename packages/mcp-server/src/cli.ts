@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import net from 'node:net';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
   buildMcpClientConfigSnippet,
@@ -10,7 +12,6 @@ import {
   renderCliHelp,
   renderIntraSkillGuide,
   runIntraCliCommand,
-  sendRawUnixSocketRpc,
 } from './index.ts';
 
 const cliScriptPath = fileURLToPath(import.meta.url);
@@ -46,41 +47,80 @@ async function runInteractivePair() {
     `Requesting client pairing with Intra (${socketPath}) as "${label}"...\nPlease click [允许连接 / Confirm Pairing] in the Intra window.\n`,
   );
 
-  const reqLine = JSON.stringify({
-    id: `pair_cli_${Date.now()}`,
+  const waitTimeoutMs = 45_000;
+  const socket = net.createConnection(socketPath);
+  const lines = createInterface({ input: socket });
+  // Allow the host's human approval deadline to expire before the transport times out.
+  socket.setTimeout(waitTimeoutMs + 5_000, () => {
+    socket.destroy(new Error('Pairing timed out. Run intra-mcp pair again.'));
+  });
+  const requestId = `pair_cli_${Date.now()}`;
+  socket.write(`${JSON.stringify({
+    id: requestId,
     method: 'pairing.request',
-    params: {
-      clientLabel: label,
-      waitTimeoutMs: 45_000,
-    },
-  });
+    params: { clientLabel: label, waitTimeoutMs, confirmInstall: true },
+  })}\n`);
 
-  const respRaw = await sendRawUnixSocketRpc(socketPath, reqLine);
-  const parsed = JSON.parse(respRaw) as {
-    ok: boolean;
-    result?: { status: string; authToken?: string; clientId?: string };
-    error?: { message: string };
-  };
+  let installed: ReturnType<typeof installMcpConfig> | undefined;
+  try {
+    for await (const line of lines) {
+      const parsed = JSON.parse(line) as {
+        id: string;
+        ok: boolean;
+        result?: {
+          pairingId: string;
+          status: string;
+          authToken?: string;
+          clientId?: string;
+          reason?: string;
+        };
+        error?: { message: string };
+      };
+      const result = parsed.result;
+      if (parsed.id !== requestId || !parsed.ok || !result ||
+          (result.status !== 'install_required' && result.status !== 'paired')) {
+        const reason = result?.reason ?? result?.status ?? parsed.error?.message ?? 'invalid response';
+        throw new Error(`Pairing was not approved (${reason}). Run intra-mcp pair again.`);
+      }
 
-  if (!parsed.ok || parsed.result?.status !== 'paired' || !parsed.result.authToken) {
-    process.stderr.write(
-      `Pairing was not approved (${parsed.result?.status ?? parsed.error?.message ?? 'timeout'}).\n`,
-    );
-    process.exit(1);
+      if (!installed) {
+        // Older hosts return 'paired' immediately and do not understand pairing.installed.
+        if (!result.authToken) throw new Error('Missing pairing token.');
+        try {
+          installed = installMcpConfig({
+            target: rawTarget,
+            cliScriptPath: path.resolve(cliScriptPath),
+            socketPath,
+            authToken: result.authToken,
+            agentLabel: label,
+            configFilePath: readFlag('--config'),
+          });
+        } catch (err) {
+          if (result.status === 'paired') {
+            process.stderr.write('This older host has already issued a token. Revoke the client in Intra.\n');
+          }
+          throw err;
+        }
+        if (result.status === 'install_required') {
+          socket.write(`${JSON.stringify({
+            id: requestId,
+            method: 'pairing.installed',
+            params: { pairingId: result.pairingId },
+          })}\n`);
+          continue;
+        }
+      }
+      if (result.status !== 'paired' || !result.clientId) throw new Error('Missing pairing confirmation.');
+      process.stdout.write(
+        `Paired successfully (client: ${result.clientId}) and wrote MCP config to ${installed.configPath}\n`,
+      );
+      return;
+    }
+    throw new Error('Intra closed the connection before confirming pairing. Run intra-mcp pair again.');
+  } finally {
+    lines.close();
+    socket.destroy();
   }
-
-  const installed = installMcpConfig({
-    target: rawTarget,
-    cliScriptPath: path.resolve(cliScriptPath),
-    socketPath,
-    authToken: parsed.result.authToken,
-    agentLabel: label,
-    configFilePath: readFlag('--config'),
-  });
-
-  process.stdout.write(
-    `Paired successfully (client: ${parsed.result.clientId}) and wrote MCP config to ${installed.configPath}\n`,
-  );
 }
 
 if (subcommand === 'pair') {

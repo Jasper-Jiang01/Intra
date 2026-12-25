@@ -1,6 +1,8 @@
 import { Copy, Download, ExternalLink, Quote } from 'lucide-react';
+import { useState } from 'react';
 import type { Artifact, Evidence, Run } from '@intra/runtime';
-import type { ModelSettingsView, TaskListEntry } from '../../shared/ipc-types.ts';
+import type { BrowserTabInfo, ModelSettingsView, TaskListEntry } from '../../shared/ipc-types.ts';
+import { matchResearchTabs } from '../../shared/research-recovery.ts';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -10,8 +12,12 @@ import {
 } from '@/components/ui/deep-research-progress';
 import { toast } from '@/components/ui/toaster';
 import { useI18n } from '@/i18n/index.tsx';
+import { parseSiteDomain } from '@/lib/app-helpers';
 
 export interface CompareMatrixViewProps {
+  tabs: BrowserTabInfo[];
+  frozen: boolean;
+  onRunStarted: (runId: string) => Promise<void>;
   currentTaskEntry: TaskListEntry;
   currentRun: Run | null;
   activeArtifact: Artifact | null;
@@ -29,6 +35,9 @@ export interface CompareMatrixViewProps {
 }
 
 export function CompareMatrixView({
+  tabs,
+  frozen,
+  onRunStarted,
   currentTaskEntry,
   currentRun,
   activeArtifact,
@@ -42,6 +51,30 @@ export function CompareMatrixView({
   onJumpToSourceQuote,
 }: CompareMatrixViewProps) {
   const { t } = useI18n();
+  const [recovering, setRecovering] = useState(false);
+  const { task } = currentTaskEntry;
+  const needsResearch = task.template === 'web_research.v1' && (
+    (activeArtifact && !activeArtifact.researchJson) || currentRun?.status === 'failed'
+  );
+  const ready = needsResearch ? matchResearchTabs(task.sources, tabs) : null;
+
+  const recoverResearch = async () => {
+    if (!ready || frozen || recovering) return;
+    setRecovering(true);
+    try {
+      const { runId } = await window.intra.tasks.rerun({
+        taskId: task.id,
+        changes: {},
+        reuseFacts: false,
+        researchTabs: ready.map(({ id, documentVersion }) => ({ id, documentVersion })),
+      });
+      await onRunStarted(runId);
+    } catch {
+      toast.error(t('compare.researchRetryFailed'));
+    } finally {
+      setRecovering(false);
+    }
+  };
 
   return (
     <div className="task-stage">
@@ -51,7 +84,7 @@ export function CompareMatrixView({
             <h2 style={{ fontSize: 19, fontWeight: 700 }}>{currentTaskEntry.task.goal}</h2>
             {currentRun && (
               <p className="muted" style={{ marginTop: 4 }}>
-                {t('compare.metaLine', {
+                {t(task.template === 'web_research.v1' ? 'compare.researchMeta' : 'compare.metaLine', {
                   version: currentRun.version,
                   count: currentTaskEntry.task.sources.length,
                 })}
@@ -59,7 +92,7 @@ export function CompareMatrixView({
             )}
           </div>
 
-          {activeArtifact && (
+          {activeArtifact?.markdown.trim() && !needsResearch && (
             <div style={{ display: 'flex', gap: 8 }}>
               <Button
                 size="sm"
@@ -91,7 +124,7 @@ export function CompareMatrixView({
           )}
         </div>
 
-        {inspectedEvidence && (
+        {inspectedEvidence && !needsResearch && (
           <div className="panel-section" style={{ background: 'var(--surface-subtle)' }}>
             <div className="field-row">
               <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
@@ -129,7 +162,29 @@ export function CompareMatrixView({
           </div>
         )}
 
-        {!activeArtifact ? (
+        {needsResearch ? (
+          <div className="panel-section">
+            <strong>{t(currentRun?.status === 'failed' ? 'compare.researchRetryFailed' : 'compare.researchExpired')}</strong>
+            <p className="muted">{t('compare.reopenSources')}</p>
+            <ul>
+              {task.sources.map((source, index) => (
+                <li key={source.sourceId} style={{ overflowWrap: 'anywhere' }}>
+                  {ready?.[index]?.title ?? source.title} · {source.url}
+                </li>
+              ))}
+            </ul>
+            {ready && settings?.mode === 'byok' && (
+              <p>{t('compare.researchDestination', {
+                model: settings.modelId,
+                host: parseSiteDomain(settings.baseUrl, settings.modelId),
+              })}</p>
+            )}
+            <Button size="sm" variant="primary" disabled={!ready || frozen || !settings}
+              loading={recovering} onClick={() => void recoverResearch()}>
+              {t('compare.confirmResearch')}
+            </Button>
+          </div>
+        ) : !activeArtifact ? (
           <DeepResearchProgress
             question={currentTaskEntry.task.goal}
             agent={{
@@ -198,11 +253,16 @@ export function CompareMatrixView({
               <tbody>
                 {activeArtifact.summaryJson.candidates.map((cand) => (
                   <tr key={cand.source}>
-                    <td style={{ fontWeight: 600 }}>{cand.plan_name}</td>
+                    <td style={{ fontWeight: 600 }}>
+                      {cand.plan_name}
+                      {activeArtifact.summaryJson.recommendation?.source === cand.source && (
+                        <Badge tone="success" style={{ marginLeft: 6 }}>{t('compare.recommended')}</Badge>
+                      )}
+                    </td>
                     <td>{t('compare.seatsUnit', { count: cand.effective_seats })}</td>
                     <td>
                       <div style={{ fontWeight: 600 }}>
-                        {cand.monthly_cny !== null
+                        {cand.selected_billing !== 'annual' && cand.monthly_cny !== null
                           ? t('compare.priceMonthly', {
                               price: cand.monthly_cny.toLocaleString(),
                             })
@@ -212,6 +272,13 @@ export function CompareMatrixView({
                               })
                             : t('compare.priceUnlisted')}
                       </div>
+                      {cand.selected_billing === 'annual' && cand.annual_cny !== null && (
+                        <div className="muted">
+                          {t('compare.annualMonthlyEquivalent', {
+                            price: (cand.annual_cny / 12).toLocaleString(undefined, { maximumFractionDigits: 2 }),
+                          })}
+                        </div>
+                      )}
                       {cand.evidence_refs.length > 0 && (
                         <button
                           type="button"
@@ -229,11 +296,12 @@ export function CompareMatrixView({
                       )}
                     </td>
                     <td>
-                      {cand.billing_supported === 'annual_only'
-                        ? t('compare.annualOnly')
-                        : cand.billing_supported === 'unknown'
-                          ? t('compare.unknown')
-                          : t('compare.monthlySupported')}
+                      {{
+                        monthly_and_annual: t('compare.monthlyAndAnnual'),
+                        annual_only: t('compare.annualOnly'),
+                        monthly_only: t('compare.monthlySupported'),
+                        unknown: t('compare.unknown'),
+                      }[cand.billing_supported]}
                     </td>
                     <td>
                       {cand.supports_guests === true ? (

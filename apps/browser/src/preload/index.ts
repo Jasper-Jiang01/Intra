@@ -45,6 +45,8 @@ const api: IntraBridgeApi = {
       ipcRenderer.invoke('tabs:setViewportBounds', bounds),
     setAirlockOverlay: (tabId: string, mode: 'auto' | 'landmark' | 'clear') =>
       ipcRenderer.invoke('tabs:setAirlockOverlay', tabId, mode),
+    setRefOverlay: (tabId: string, enabled: boolean) =>
+      ipcRenderer.invoke('tabs:setRefOverlay', tabId, enabled),
     focusQuote: (sourceId: string, exactText?: string) =>
       ipcRenderer.invoke('tabs:focusQuote', sourceId, exactText),
     onFindResult: (cb: (result: FindInPageResult) => void) => {
@@ -76,11 +78,7 @@ const api: IntraBridgeApi = {
       tabIds: string[];
       constraints: ComparePlansConstraints;
     }) => ipcRenderer.invoke('tasks:createFromSelectedTabs', input),
-    rerun: (input: {
-      taskId: string;
-      changes: Partial<ComparePlansConstraints>;
-      reuseFacts: boolean;
-    }) => ipcRenderer.invoke('tasks:rerun', input),
+    rerun: (input) => ipcRenderer.invoke('tasks:rerun', input),
     delete: (taskId: string) => ipcRenderer.invoke('tasks:delete', taskId),
   },
   runs: {
@@ -163,7 +161,9 @@ const api: IntraBridgeApi = {
     ) => ipcRenderer.invoke('agent:sendChat', goal, tabId, options),
     takeOver: () => ipcRenderer.invoke('agent:takeOver'),
     resume: () => ipcRenderer.invoke('agent:resume'),
+    confirmDemoResult: (sessionId) => ipcRenderer.invoke('agent:confirmDemoResult', sessionId),
     stop: () => ipcRenderer.invoke('agent:stop'),
+    steer: (hint: string) => ipcRenderer.invoke('agent:steer', hint),
     rewind: (stepId: string) => ipcRenderer.invoke('agent:rewind', stepId),
     clear: () => ipcRenderer.invoke('agent:clear'),
     runMultiAgentDemo: (tabId?: string) => ipcRenderer.invoke('agent:runMultiAgentDemo', tabId),

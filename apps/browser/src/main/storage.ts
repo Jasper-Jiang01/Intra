@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { safeStorage } from 'electron';
+import { DEMO_CLIENT_ID } from '../shared/ipc-types.ts';
 import { FixtureModelAdapter, OpenAICompatibleModelAdapter, type ModelAdapter } from '@intra/models';
 import type { DeclarativePolicyRule } from '@intra/permissions';
 import {
@@ -129,7 +130,8 @@ export function loadEncryptedPairedClients(filePath: string): StoredPairedClient
     const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as EncryptedPairedClientsFile;
     if (!parsed.encryptedBase64) return [];
     const plain = safeStorage.decryptString(Buffer.from(parsed.encryptedBase64, 'base64'));
-    return JSON.parse(plain) as StoredPairedClient[];
+    // Older builds could include a previous process's local demo identity.
+    return (JSON.parse(plain) as StoredPairedClient[]).filter((c) => c.clientId !== DEMO_CLIENT_ID);
   } catch {
     return [];
   }
@@ -141,7 +143,8 @@ export function saveEncryptedPairedClients(filePath: string, clients: StoredPair
     return;
   }
   mkdirSync(path.dirname(filePath), { recursive: true });
-  const encryptedBase64 = safeStorage.encryptString(JSON.stringify(clients)).toString('base64');
+  const external = clients.filter((c) => c.clientId !== DEMO_CLIENT_ID);
+  const encryptedBase64 = safeStorage.encryptString(JSON.stringify(external)).toString('base64');
   writeFileSync(filePath, JSON.stringify({ encryptedBase64 }, null, 2), 'utf8');
 }
 

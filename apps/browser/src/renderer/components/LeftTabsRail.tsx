@@ -2,7 +2,6 @@ import {
   ArrowLeft,
   ArrowRight,
   Compass,
-  FileText,
   Globe,
   Loader2,
   PanelLeft,
@@ -12,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { BrowserTabInfo, TaskListEntry } from '../../shared/ipc-types.ts';
+import type { BrowserTabInfo } from '../../shared/ipc-types.ts';
 import type { ActiveSurface } from '@/lib/app-helpers';
 import { useI18n } from '@/i18n/index.tsx';
 
@@ -40,11 +39,9 @@ export interface LeftTabsRailProps {
   aiTargetTabId: string | null;
   viewportFrameState: 'idle' | 'loading' | 'live' | 'paused' | 'frozen';
   activeAgentColor: string;
-  activePartition: 'browsing' | 'prod' | 'staging';
+  onNewTab: () => void;
   onReopenClosedTab: () => void;
-  currentTaskEntry: TaskListEntry | null;
   onSwitchToWebTab: (tabId: string) => void;
-  onSwitchToTaskTab: (taskId: string) => void;
 }
 
 export function LeftTabsRail({
@@ -56,11 +53,9 @@ export function LeftTabsRail({
   aiTargetTabId,
   viewportFrameState,
   activeAgentColor,
-  activePartition,
+  onNewTab,
   onReopenClosedTab,
-  currentTaskEntry,
   onSwitchToWebTab,
-  onSwitchToTaskTab,
 }: LeftTabsRailProps) {
   const { locale, setLocale, t } = useI18n();
 
@@ -189,28 +184,11 @@ export function LeftTabsRail({
             type="button"
             className="ego-new-tab-btn"
             title={t('toolbar.newIsolatedTabTitle')}
-            onClick={() => void window.intra.tabs.create(undefined, activePartition)}
+            onClick={onNewTab}
           >
             <Plus size={14} style={{ flexShrink: 0 }} />
             <span>{t('toolbar.newTabBtn')}</span>
           </button>
-
-          {currentTaskEntry && (
-            <button
-              type="button"
-              className={`ego-tab-item ${
-                surface?.kind === 'task' && surface.taskId === currentTaskEntry.task.id
-                  ? 'active'
-                  : ''
-              }`}
-              onClick={() => onSwitchToTaskTab(currentTaskEntry.task.id)}
-            >
-              <FileText size={13} style={{ flexShrink: 0 }} />
-              <span className="tab-label">
-                {t('toolbar.compareTabPrefix', { goal: currentTaskEntry.task.goal })}
-              </span>
-            </button>
-          )}
         </div>
 
         <div className="ego-bottom-dock">

@@ -108,6 +108,11 @@ export function registerTabsIpc(ctx: MainIpcContext): void {
     },
   );
 
+  handleTrusted('tabs:setRefOverlay', (e, tabId: string, enabled: boolean) => {
+    assertTrustedSender(e);
+    return tabManager.setRefOverlay(tabId, enabled);
+  });
+
   handleTrusted('tabs:focusQuote', (e, sourceId: string, exactText?: string) => {
     assertTrustedSender(e);
     return tabManager.focusSource(sourceId, exactText);

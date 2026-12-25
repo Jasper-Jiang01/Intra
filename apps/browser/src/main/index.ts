@@ -22,6 +22,7 @@ import type {
   ShellShortcutAction,
 } from '../shared/ipc-types.ts';
 import { registerControlPlaneIpc } from './ipc/register-control-plane-ipc.ts';
+import { DEMO_CLIENT_ID } from '../shared/ipc-types.ts';
 import { registerTabsIpc } from './ipc/register-tabs-ipc.ts';
 import { registerTasksAndSettingsIpc } from './ipc/register-tasks-ipc.ts';
 import type { MainIpcContext } from './ipc/types.ts';
@@ -321,6 +322,7 @@ async function createMainWindow(): Promise<void> {
       e.preventDefault();
       // Wipe any unapproved ephemeral candidate previews on window hide
       ipcServer?.broker.wipeUnapprovedCandidates();
+      void tabManager?.clearAirlockOverlays();
       mainWindow?.hide();
     }
   });
@@ -333,7 +335,7 @@ async function createMainWindow(): Promise<void> {
     const firstWaiting = waitingRequests[0];
     return {
       pendingPairings: broker?.listPendingPairings() ?? [],
-      pairedClients: broker?.listPairedClients() ?? [],
+      pairedClients: broker?.listPairedClients().filter((c) => c.clientId !== DEMO_CLIENT_ID) ?? [],
       waitingRequests,
       lockedRequests,
       activePreview: firstWaiting ? broker!.getCandidatePreview(firstWaiting.requestId) : null,
@@ -461,6 +463,10 @@ async function createMainWindow(): Promise<void> {
       broadcastAccessControl();
     },
     onStateChanged: () => {
+      // A brief freeze must retire the current loop even between two demo steps.
+      if (ipcServer?.broker.isFrozen() && agentSession.getState().status === 'running') {
+        agentSession.stopSession();
+      }
       broadcastAccessControl();
     },
   });

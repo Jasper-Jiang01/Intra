@@ -191,27 +191,41 @@ describe('Intra v0.1 Security & Two-Phase Snapshot Acceptance Gates (T13–T20)'
     const { ipcServer, pairClient, callMcpTool } = createHarness();
     const client = await pairClient('Claude Code');
 
-    // 1. MCP tools/list exposes ONLY the 10 converged safe tools (5 read-airlock + 5 controlled actions)
-    const listResp = await client.mcp.handleJsonRpcMessage({
-      jsonrpc: '2.0',
-      id: 'tools_check',
-      method: 'tools/list',
-    });
-    const toolNames = ((listResp?.result as { tools: Array<{ name: string }> }).tools ?? []).map(
-      (t) => t.name,
-    );
-    expect(toolNames).toEqual([
+    // 1. Discovery exposes exactly the approved tools for each client.
+    const listNames = async (mcp: IntraMcpServer) => {
+      const response = await mcp.handleJsonRpcMessage({
+        jsonrpc: '2.0',
+        id: 'tools_check',
+        method: 'tools/list',
+      });
+      return (response?.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+    };
+    const readTools = [
       'intra_request_read',
       'intra_get_status',
       'intra_get_result',
       'intra_cancel_request',
       'intra_locate_evidence',
+    ];
+    expect(await listNames(client.mcp)).toEqual(readTools);
+    const request = await ipcServer.broker.requestPairing({ clientLabel: 'Claude Code' });
+    const grant = ipcServer.broker.confirmPairing(request.pairingId, true, undefined, {
+      scopes: ['read_airlock', 'browser_actions'],
+    });
+    const actions = new IntraMcpServer({
+      sendRawLine: (line) => ipcServer.handleRawJsonLine(line),
+      authToken: grant.token,
+    });
+    expect(await listNames(actions)).toEqual([
+      ...readTools,
       'intra_observe_page',
       'intra_navigate',
       'intra_click',
       'intra_fill',
       'intra_scroll',
     ]);
+    ipcServer.broker.revokePairedClient(grant.clientId!);
+    expect(await listNames(actions)).toEqual(readTools);
 
     // 2. Attempting abolished MCP tool names or raw IPC enumeration/navigation is hard-denied
     const enumTool = await callMcpTool(client.mcp, 'intra_list_tabs', {});
@@ -2004,14 +2018,7 @@ at packages/core/src/PermissionGateway.ts:84</pre>
     browserEngine.registerPage({
       sourceId: 'tab_multi',
       url: 'https://ops.corp.internal/issues/48291',
-      html: `<!DOCTYPE html><html><head><title>Error Dashboard</title></head><body>
-        <main>
-          <p>PaymentService.charge timeout E-1842</p>
-          <button type="button">Resolve Issue</button>
-          <button type="button">Delete &amp; Discard</button>
-          <textarea id="comment-draft" aria-label="comment-draft"></textarea>
-        </main>
-      </body></html>`,
+      html: loadFixture('fixture-error-dashboard-sanitized.html'),
       documentVersion: 'doc_v1',
     });
 
@@ -2023,6 +2030,8 @@ at packages/core/src/PermissionGateway.ts:84</pre>
     });
 
     const finalState = await controller.runMultiAgentDemo('tab_multi', { stepDelayMs: 0 });
+    expect(finalState.goal).toContain('ISSUE-48291');
+    expect(finalState.steps.some((step) => step.action === 'fill' && step.status === 'done')).toBe(true);
     const actorsSeen = [...new Set(finalState.steps.map((s) => s.actor))];
     expect(actorsSeen).toEqual(['Claude Code', 'Gemini', 'Cursor', 'Codex']);
     expect(finalState.takeoverActive).toBe(true);

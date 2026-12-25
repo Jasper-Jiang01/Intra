@@ -163,7 +163,8 @@ export const ThreadToolGroup: React.FC<{
                 : step.detail;
             const showDetail =
               formattedDetail &&
-              (step.status === 'blocked' || step.status === 'failed' || step.status === 'paused_human');
+              (step.status === 'blocked' || step.status === 'failed' ||
+                step.status === 'paused_human' || step.status === 'interrupted');
 
             return (
               <li key={step.id} className="intra-th-tool" data-status={step.status}>
@@ -172,7 +173,7 @@ export const ThreadToolGroup: React.FC<{
                     <Loader2 size={11.5} className="intra-spin" />
                   ) : step.status === 'failed' || step.status === 'blocked' ? (
                     <AlertTriangle size={11.5} />
-                  ) : step.status === 'paused_human' ? (
+                  ) : step.status === 'paused_human' || step.status === 'interrupted' ? (
                     <Hand size={11.5} />
                   ) : (
                     <Check size={11.5} strokeWidth={2.5} />
@@ -192,7 +193,7 @@ export const ThreadToolGroup: React.FC<{
   );
 };
 
-export type ThreadTaskVisualState = 'running' | 'paused' | 'done' | 'failed';
+export type ThreadTaskVisualState = 'running' | 'paused' | 'done' | 'failed' | 'stopped';
 
 function ringColor(state: ThreadTaskVisualState): string {
   switch (state) {
@@ -200,6 +201,8 @@ function ringColor(state: ThreadTaskVisualState): string {
       return '#0190fe';
     case 'paused':
       return '#d97706';
+    case 'stopped':
+      return '#71717a';
     case 'failed':
       return '#dc2626';
     default:

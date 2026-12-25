@@ -350,6 +350,8 @@ export class SqliteRuntimeStore extends RuntimeStore {
     payload: Record<string, unknown>,
   ): RuntimeEvent {
     const ev = super.appendEvent(runId, type, payload);
+    // A synchronous event listener can delete the task while publishing this event.
+    if (!this.events.has(runId)) return ev;
     this.db
       .prepare('INSERT OR REPLACE INTO events (run_id, seq, json) VALUES (?, ?, ?)')
       .run(ev.runId, ev.seq, JSON.stringify(ev));

@@ -42,6 +42,7 @@ export function evaluateComparePlans(
     missingSources.length === 0 ? 'all_selected_sources' : 'verified_sources_only';
 
   const candidates: ComparisonSummaryJson['candidates'] = [];
+  const eligible: NonNullable<ComparisonSummaryJson['recommendation']>[] = [];
   const excluded: ComparisonSummaryJson['excluded'] = [];
   const unresolved: string[] = [];
   const usedFactIds: string[] = [];
@@ -87,7 +88,7 @@ export function evaluateComparePlans(
       billingSupported = 'monthly_and_annual';
     } else if (monthlySupported === true) {
       billingSupported = 'monthly_only';
-    } else if (monthlySupported === false) {
+    } else if (annualSupported === true && monthlySupported === false) {
       billingSupported = 'annual_only';
     }
 
@@ -97,30 +98,35 @@ export function evaluateComparePlans(
     const rawAnnualEqUnit =
       typeof annualEqPriceFact?.value === 'number' ? annualEqPriceFact.value : null;
 
-    const unitForMonthly = rawMonthlyUnit;
-    const unitForAnnual = rawAnnualEqUnit ?? rawMonthlyUnit;
+    // With an annual-only plan the sole quoted rate is already normalized by month.
+    // For dual-cycle plans the annual rate must come from a separate quote.
+    const unitForAnnual =
+      annualSupported === true
+        ? rawAnnualEqUnit ?? (monthlySupported === false ? rawMonthlyUnit : null)
+        : null;
 
     const monthlyCny =
-      monthlySupported === true && unitForMonthly !== null
-        ? effectiveSeats * unitForMonthly
+      monthlySupported === true && rawMonthlyUnit !== null
+        ? Number((effectiveSeats * rawMonthlyUnit).toFixed(2))
         : null;
-    const annualCny =
-      unitForAnnual !== null ? effectiveSeats * unitForAnnual * 12 : null;
+    const annualMonthlyCny =
+      unitForAnnual !== null ? Number((effectiveSeats * unitForAnnual).toFixed(2)) : null;
+    const annualCny = annualMonthlyCny !== null ? Number((annualMonthlyCny * 12).toFixed(2)) : null;
+    const cheaperCycle =
+      annualMonthlyCny !== null && (monthlyCny === null || annualMonthlyCny < monthlyCny)
+        ? 'annual'
+        : 'monthly';
+    const selectedBilling = constraints.billing === 'any' ? cheaperCycle : constraints.billing;
+    const effectiveMonthlyCost = selectedBilling === 'annual' ? annualMonthlyCny : monthlyCny;
 
     const supportsGuests =
       typeof guestsFact?.value === 'boolean' ? guestsFact.value : null;
 
     let calculation = '价格信息不完整';
-    if (constraints.billing === 'monthly') {
-      if (monthlySupported === false && annualCny !== null && unitForAnnual !== null) {
-        calculation = `${effectiveSeats} * ${unitForAnnual} * 12 = ${annualCny}/year`;
-      } else if (monthlyCny !== null && unitForMonthly !== null) {
-        calculation = `${effectiveSeats} * ${unitForMonthly}`;
-      }
-    } else if (constraints.billing === 'annual' && annualCny !== null && unitForAnnual !== null) {
+    if ((selectedBilling === 'annual' || monthlySupported === false) && annualCny !== null) {
       calculation = `${effectiveSeats} * ${unitForAnnual} * 12 = ${annualCny}/year`;
-    } else if (monthlyCny !== null && unitForMonthly !== null) {
-      calculation = `${effectiveSeats} * ${unitForMonthly}`;
+    } else if (selectedBilling === 'monthly' && monthlyCny !== null) {
+      calculation = `${effectiveSeats} * ${rawMonthlyUnit}`;
     }
 
     let verdict: 'eligible' | 'excluded' | 'unknown' = 'eligible';
@@ -135,12 +141,15 @@ export function evaluateComparePlans(
       verdict = 'unknown';
       reason = '未明确是否支持按月付款';
       unresolved.push(`确认 ${planName}（${sourceId}）是否支持按月付款及对应月付单价。`);
+    } else if (constraints.billing === 'annual' && annualSupported === false) {
+      verdict = 'excluded';
+      reason = '不支持按年付款';
+      excludeCode = 'annual_unsupported';
+    } else if (constraints.billing === 'annual' && annualSupported === null) {
+      verdict = 'unknown';
+      reason = '未明确是否支持按年付款';
+      unresolved.push(`确认 ${planName}（${sourceId}）是否支持按年付款及对应年付单价。`);
     } else {
-      const effectiveMonthlyCost =
-        constraints.billing === 'annual' && annualCny !== null
-          ? annualCny / 12
-          : monthlyCny;
-
       if (effectiveMonthlyCost === null) {
         verdict = 'unknown';
         reason = '缺少公开单价';
@@ -169,8 +178,24 @@ export function evaluateComparePlans(
       }
     }
 
+    const unchecked = constraints.required_features.filter((feature) => feature !== 'guests');
+    if (verdict !== 'excluded' && unchecked.length) {
+      verdict = 'unknown';
+      reason = `待核实必选功能：${unchecked.join('、')}`;
+      unresolved.push(`确认 ${planName}（${sourceId}）是否支持 ${unchecked.join('、')}。`);
+    }
+
     if (verdict === 'excluded') {
       excluded.push({ source: sourceId, reason: excludeCode || reason });
+    } else if (verdict === 'eligible' && effectiveMonthlyCost !== null) {
+      eligible.push({
+        source: sourceId,
+        billing: selectedBilling,
+        monthly_cny: effectiveMonthlyCost,
+        ...(selectedBilling === 'annual' && annualCny !== null ? { annual_cny: annualCny } : {}),
+        calculation,
+        evidence_refs: evidenceRefs,
+      });
     }
 
     candidates.push({
@@ -179,6 +204,7 @@ export function evaluateComparePlans(
       effective_seats: effectiveSeats,
       monthly_cny: monthlyCny,
       annual_cny: annualCny,
+      selected_billing: selectedBilling,
       billing_supported: billingSupported,
       supports_guests: supportsGuests,
       verdict,
@@ -192,20 +218,11 @@ export function evaluateComparePlans(
     unresolved.push(`以下来源未能成功采集，未纳入本次比较：${missingSources.join(', ')}`);
   }
 
-  const eligible = candidates
-    .filter((c) => c.verdict === 'eligible' && c.monthly_cny !== null)
-    .sort((a, b) => (a.monthly_cny ?? Infinity) - (b.monthly_cny ?? Infinity));
-
-  const best = eligible[0];
-  const recommendation =
-    best && best.monthly_cny !== null
-      ? {
-          source: best.source,
-          monthly_cny: best.monthly_cny,
-          calculation: best.calculation,
-          evidence_refs: best.evidence_refs,
-        }
-      : null;
+  eligible.sort(
+    (a, b) =>
+      a.monthly_cny - b.monthly_cny || Number(a.billing === 'annual') - Number(b.billing === 'annual'),
+  );
+  const recommendation = eligible[0] ?? null;
 
   const summaryJson: ComparisonSummaryJson = {
     task_id: taskId,
@@ -226,14 +243,18 @@ export function evaluateComparePlans(
       ? `（部分结果：仅在已核实候选 ${verifiedSourceIds.join(', ')} 中比较，缺失：${missingSources.join(', ')}）`
       : '（全部选中来源已核实）';
 
-  const headline = recommendation
-    ? `推荐 **${recommendation.source}**（月费 ${recommendation.monthly_cny} 元，计算：\`${recommendation.calculation}\`）`
-    : '**暂无已确认符合条件的方案**';
+  let headline = '**暂无已确认符合条件的方案**';
+  if (recommendation) {
+    const price = recommendation.billing === 'annual'
+      ? `年费 ${recommendation.annual_cny} 元，折合每月 ${recommendation.monthly_cny} 元`
+      : `月费 ${recommendation.monthly_cny} 元`;
+    headline = `推荐 **${recommendation.source}**（${price}，计算：\`${recommendation.calculation}\`）`;
+  }
 
   const tableRows = candidates
     .map((c) => {
       const costStr =
-        c.monthly_cny !== null
+        c.selected_billing === 'monthly' && c.monthly_cny !== null
           ? `${c.monthly_cny} 元/月`
           : c.annual_cny !== null
             ? `${c.annual_cny} 元/年`
