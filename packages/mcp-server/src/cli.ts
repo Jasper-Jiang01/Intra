@@ -6,8 +6,10 @@ import {
   discoverIntraSocketPath,
   installMcpConfig,
   IntraMcpServer,
+  isIntraOperationalSubcommand,
   renderCliHelp,
   renderIntraSkillGuide,
+  runIntraCliCommand,
   sendRawUnixSocketRpc,
 } from './index.ts';
 
@@ -25,15 +27,23 @@ function readFlag(flag: string): string | undefined {
 
 async function runInteractivePair() {
   const rawTarget = readFlag('--target') ?? 'claude';
-  if (rawTarget !== 'claude' && rawTarget !== 'cursor') {
-    process.stderr.write('Usage: intra-mcp pair --target <claude|cursor> [--label <name>]\n');
+  if (rawTarget !== 'claude' && rawTarget !== 'cursor' && rawTarget !== 'antigravity') {
+    process.stderr.write(
+      'Usage: intra-mcp pair --target <claude|cursor|antigravity> [--label <name>]\n',
+    );
     process.exit(1);
   }
   const socketPath = readFlag('--socket') ?? discoverIntraSocketPath();
-  const label = readFlag('--label') ?? (rawTarget === 'cursor' ? 'Cursor' : 'Claude Code');
+  const label =
+    readFlag('--label') ??
+    (rawTarget === 'cursor'
+      ? 'Cursor'
+      : rawTarget === 'antigravity'
+        ? 'Antigravity'
+        : 'Claude Code');
 
   process.stdout.write(
-    `Requesting client pairing with Intra (${socketPath}) as "${label}"...\nPlease click [确认配对] in the Intra window.\n`,
+    `Requesting client pairing with Intra (${socketPath}) as "${label}"...\nPlease click [允许连接 / Confirm Pairing] in the Intra window.\n`,
   );
 
   const reqLine = JSON.stringify({
@@ -41,7 +51,7 @@ async function runInteractivePair() {
     method: 'pairing.request',
     params: {
       clientLabel: label,
-      waitTimeoutMs: 40_000,
+      waitTimeoutMs: 45_000,
     },
   });
 
@@ -78,6 +88,17 @@ if (subcommand === 'pair') {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   });
+} else if (isIntraOperationalSubcommand(subcommand)) {
+  runIntraCliCommand(args)
+    .then((result) => {
+      if (result.stdout) process.stdout.write(result.stdout);
+      if (result.stderr) process.stderr.write(result.stderr);
+      process.exit(result.exitCode);
+    })
+    .catch((err) => {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    });
 } else if (subcommand === 'skill') {
   process.stdout.write(`${renderIntraSkillGuide()}\n`);
 } else if (subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {

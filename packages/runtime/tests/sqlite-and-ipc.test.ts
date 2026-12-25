@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,6 +77,13 @@ describe('SqliteRuntimeStore & LocalIpcServer', () => {
     );
     await service1.waitForRun(runId);
     store1.close();
+
+    // Zero-body invariant: raw page text must NOT appear in SQLite binary file (or WAL)
+    const dbBytes = readFileSync(dbPath);
+    const walBytes = existsSync(`${dbPath}-wal`) ? readFileSync(`${dbPath}-wal`) : Buffer.alloc(0);
+    const combinedDiskText = Buffer.concat([dbBytes, walBytes]).toString('utf8');
+    expect(combinedDiskText).not.toContain('每席位 68 元');
+    expect(combinedDiskText).not.toContain('协作平台甲');
 
     // Reopen from disk in a fresh process / store instance and rerun with 0 model calls
     const store2 = new SqliteRuntimeStore(dbPath);

@@ -2,7 +2,12 @@ import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { PermissionError, toBrowserResourceUri, type Principal } from '@intra/permissions';
+import {
+  PermissionError,
+  toBrowserResourceUri,
+  type Principal,
+  type SecurityAlertEvent,
+} from '@intra/permissions';
 import {
   SafeBrowserAgentController,
 } from './agent-session.ts';
@@ -87,6 +92,8 @@ export interface LocalIpcServerOptions {
   onApprovalRequired?: (req: ExternalApprovalHookRequest) => Promise<boolean>;
   onPairingRequested?: (req: PendingPairingRequest) => void;
   onReadRequested?: (req: ReadRequestSummary) => void;
+  autoFreezeOnAlert?: boolean;
+  onSecurityAlert?: (alert: SecurityAlertEvent) => void;
   onStateChanged?: () => void;
 }
 
@@ -113,6 +120,8 @@ export class LocalIpcServer {
         ownerUserId: options.ownerUserId,
         onPairingRequested: options.onPairingRequested,
         onReadRequested: options.onReadRequested,
+        autoFreezeOnAlert: options.autoFreezeOnAlert,
+        onSecurityAlert: options.onSecurityAlert,
         onStateChanged: options.onStateChanged,
       });
     this.agentSession =
@@ -127,17 +136,20 @@ export class LocalIpcServer {
 
   async start(): Promise<void> {
     const { socketPath } = this.options;
-    const socketDir = path.dirname(socketPath);
-    mkdirSync(socketDir, { recursive: true });
-    if (socketDir !== '/tmp' && socketDir !== os.tmpdir()) {
-      try {
-        chmodSync(socketDir, 0o700);
-      } catch {
-        // Ignore chmod errors on non-POSIX filesystems
+    const isWindowsPipe = socketPath.startsWith('\\\\.\\pipe\\');
+    if (!isWindowsPipe) {
+      const socketDir = path.dirname(socketPath);
+      mkdirSync(socketDir, { recursive: true });
+      if (socketDir !== '/tmp' && socketDir !== os.tmpdir()) {
+        try {
+          chmodSync(socketDir, 0o700);
+        } catch {
+          // Ignore chmod errors on non-POSIX filesystems
+        }
       }
-    }
-    if (existsSync(socketPath)) {
-      unlinkSync(socketPath);
+      if (existsSync(socketPath)) {
+        unlinkSync(socketPath);
+      }
     }
 
     this.server = net.createServer((socket) => {
@@ -147,10 +159,12 @@ export class LocalIpcServer {
     await new Promise<void>((resolve, reject) => {
       this.server!.once('error', reject);
       this.server!.listen(socketPath, () => {
-        try {
-          chmodSync(socketPath, 0o600);
-        } catch {
-          // Ignore chmod errors on non-POSIX filesystems
+        if (!isWindowsPipe) {
+          try {
+            chmodSync(socketPath, 0o600);
+          } catch {
+            // Ignore chmod errors on non-POSIX filesystems
+          }
         }
         resolve();
       });
@@ -162,7 +176,7 @@ export class LocalIpcServer {
     const srv = this.server;
     this.server = null;
     await new Promise<void>((resolve) => srv.close(() => resolve()));
-    if (existsSync(this.options.socketPath)) {
+    if (!this.options.socketPath.startsWith('\\\\.\\pipe\\') && existsSync(this.options.socketPath)) {
       try {
         unlinkSync(this.options.socketPath);
       } catch {
@@ -222,6 +236,7 @@ export class LocalIpcServer {
 
   private async handleLine(line: string, socket: net.Socket): Promise<void> {
     const rawResp = await this.handleRawJsonLine(line);
+    if (socket.destroyed || !socket.writable) return;
     socket.write(`${rawResp}\n`);
   }
 
@@ -334,19 +349,21 @@ export class LocalIpcServer {
         return this.broker.locateEvidence(principal, String(p.evidenceId ?? ''));
       }
 
-      // 2.5 Safe Controlled Browser Actions (paired-token-only, zero raw CDP, Isolated World)
+      // 2.5 Safe Controlled Browser Actions (paired-token + explicit browser_actions scope, zero raw CDP, Isolated World)
       case 'browser.observePage': {
         const principal = this.resolveCallerPrincipal(req, true);
+        this.broker.assertClientScope(principal.id, 'browser_actions');
         return this.agentSession.observePage(
-          principal.label ?? principal.id,
+          principal,
           typeof p.tabId === 'string' ? p.tabId : undefined,
         );
       }
 
       case 'browser.navigate': {
         const principal = this.resolveCallerPrincipal(req, true);
+        this.broker.assertClientScope(principal.id, 'browser_actions');
         return this.agentSession.navigate(
-          principal.label ?? principal.id,
+          principal,
           String(p.url ?? ''),
           typeof p.tabId === 'string' ? p.tabId : undefined,
         );
@@ -354,8 +371,9 @@ export class LocalIpcServer {
 
       case 'browser.clickRef': {
         const principal = this.resolveCallerPrincipal(req, true);
+        this.broker.assertClientScope(principal.id, 'browser_actions');
         return this.agentSession.click(
-          principal.label ?? principal.id,
+          principal,
           String(p.ref ?? ''),
           String(p.stateFingerprint ?? ''),
           typeof p.tabId === 'string' ? p.tabId : undefined,
@@ -364,8 +382,9 @@ export class LocalIpcServer {
 
       case 'browser.fillRef': {
         const principal = this.resolveCallerPrincipal(req, true);
+        this.broker.assertClientScope(principal.id, 'browser_actions');
         return this.agentSession.fill(
-          principal.label ?? principal.id,
+          principal,
           String(p.ref ?? ''),
           String(p.value ?? ''),
           String(p.stateFingerprint ?? ''),
@@ -375,12 +394,13 @@ export class LocalIpcServer {
 
       case 'browser.scrollPage': {
         const principal = this.resolveCallerPrincipal(req, true);
+        this.broker.assertClientScope(principal.id, 'browser_actions');
         const dir =
           p.direction === 'up' || p.direction === 'top' || p.direction === 'bottom'
             ? p.direction
             : 'down';
         return this.agentSession.scroll(
-          principal.label ?? principal.id,
+          principal,
           dir,
           typeof p.amount === 'number' ? p.amount : 520,
           typeof p.tabId === 'string' ? p.tabId : undefined,

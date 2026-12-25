@@ -10,14 +10,12 @@
       "@intra/models": ["packages/models/src/index.ts"],
       "@intra/runtime": ["packages/runtime/src/index.ts"],
       "@intra/sdk": ["packages/sdk/src/index.ts"],
-      "@intra/mcp": ["packages/mcp-server/src/index.ts"],
-      "@intra/agent-compare-plans": ["agents/compare-plans/src/index.ts"]
+      "@intra/mcp": ["packages/mcp-server/src/index.ts"]
     }
   },
   "include": [
     "packages/*/src/**/*.ts",
     "packages/*/tests/**/*.ts",
-    "agents/*/src/**/*.ts",
     "examples/*/src/**/*.ts",
     "benchmarks/**/*.ts"
   ]

@@ -19,6 +19,7 @@ async function loadBrowserEngineForElectron() {
     'profile-registry.ts',
     'element-resolver.ts',
     'page-ref-registry.ts',
+    'action-scripts.ts',
     'index.ts',
   ];
 

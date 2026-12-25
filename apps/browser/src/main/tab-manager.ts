@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto';
-import { BrowserWindow, session, WebContentsView } from 'electron';
+import { app, BrowserWindow, clipboard, Menu, session, WebContentsView } from 'electron';
 import {
   buildDomAirlockOverlayScript,
   buildDomCaptureScript,
+  buildDomClearAgentCursorScript,
   buildDomClickRefScript,
   buildDomErrorExtractScript,
   buildDomFillRefScript,
   buildDomHighlightQuoteScript,
   buildDomInteractiveRefsScript,
+  buildDomPreviewRefCursorScript,
   buildDomScrollScript,
   buildDomSemanticLandmarkScript,
   classifyExtractionFailure,
@@ -29,7 +31,8 @@ import {
   type RawDomErrorCandidate,
   type RawDomLandmarkCandidate,
 } from '@intra/browser-engine';
-import type { BrowserTabInfo, ViewportBounds } from '../shared/ipc-types.ts';
+import type { BrowserTabInfo, FindInPageResult, ViewportBounds } from '../shared/ipc-types.ts';
+import { resolveFaviconDataUrl } from './favicon.ts';
 
 export const NEWTAB_URL = 'intra://newtab';
 
@@ -40,6 +43,7 @@ interface ManagedTab {
   title: string;
   url: string;
   faviconUrl?: string;
+  faviconRequestSeq: number;
   docSeq: number;
   selectedForTask: boolean;
   leasedByAgents: Set<string>;
@@ -82,11 +86,19 @@ export class ElectronTabManager implements BrowserEngine {
   private tabSeq = 0;
   private bounds: ViewportBounds = { x: 0, y: 88, width: 1000, height: 640, visible: true };
   private readonly onChange: () => void;
+  private readonly onFindResult?: (result: FindInPageResult) => void;
   private readonly configuredPartitions = new Set<string>();
+  private readonly faviconCache = new Map<string, string>();
+  private readonly closedTabs: Array<{ url: string; title: string; partition: string }> = [];
 
-  constructor(win: BrowserWindow, onChange: () => void) {
+  constructor(
+    win: BrowserWindow,
+    onChange: () => void,
+    onFindResult?: (result: FindInPageResult) => void,
+  ) {
     this.win = win;
     this.onChange = onChange;
+    this.onFindResult = onFindResult;
     this.configureBrowsingSession(DEFAULT_BROWSING_PARTITION);
   }
 
@@ -213,6 +225,7 @@ export class ElectronTabManager implements BrowserEngine {
       partition,
       title: options?.title ?? (isStartNewTab ? '新标签页' : '加载中…'),
       url: isStartNewTab ? NEWTAB_URL : initialUrl,
+      faviconRequestSeq: 0,
       docSeq: 1,
       selectedForTask: options?.selected ?? false,
       leasedByAgents: new Set<string>(),
@@ -247,10 +260,24 @@ export class ElectronTabManager implements BrowserEngine {
     });
 
     wc.on('page-favicon-updated', (_e, favicons) => {
-      if (favicons.length > 0 && managed.url !== NEWTAB_URL) {
-        managed.faviconUrl = favicons[0];
+      if (favicons.length === 0 || managed.url === NEWTAB_URL) return;
+      managed.faviconRequestSeq += 1;
+      const reqSeq = managed.faviconRequestSeq;
+      const partition = managed.partition;
+      const browsingSession = session.fromPartition(partition);
+      void resolveFaviconDataUrl(
+        favicons,
+        (url, init) => browsingSession.fetch(url, init),
+        { cache: this.faviconCache, cacheKeyPrefix: partition },
+      ).then((dataUrl) => {
+        if (!dataUrl) return;
+        if (this.tabs.get(id) !== managed) return;
+        if (wc.isDestroyed() || managed.url === NEWTAB_URL) return;
+        if (managed.faviconRequestSeq !== reqSeq) return;
+        if (managed.faviconUrl === dataUrl) return;
+        managed.faviconUrl = dataUrl;
         this.onChange();
-      }
+      });
     });
 
     wc.on('did-start-loading', () => {
@@ -277,9 +304,13 @@ export class ElectronTabManager implements BrowserEngine {
           const nextOrigin = new URL(navUrl).origin;
           if (prevOrigin !== nextOrigin) {
             this.headerTaintsByWebContentsId.delete(wc.id);
+            managed.faviconUrl = undefined;
+            managed.faviconRequestSeq += 1;
           }
         } catch {
           this.headerTaintsByWebContentsId.delete(wc.id);
+          managed.faviconUrl = undefined;
+          managed.faviconRequestSeq += 1;
         }
         managed.docSeq += 1;
       }
@@ -301,6 +332,113 @@ export class ElectronTabManager implements BrowserEngine {
       }
     });
 
+    wc.on('found-in-page', (_e, result) => {
+      this.onFindResult?.({
+        tabId: id,
+        activeMatchOrdinal: result.activeMatchOrdinal,
+        matches: result.matches,
+      });
+    });
+
+    wc.on('context-menu', (_e, params) => {
+      const template: Electron.MenuItemConstructorOptions[] = [];
+      const linkUrl = params.linkURL?.trim() ?? '';
+      if (linkUrl.startsWith('https://') || linkUrl.startsWith('http://')) {
+        template.push(
+          {
+            label: 'Open Link in New Tab',
+            click: () => {
+              this.createTab(linkUrl, { activate: false, partition: managed.partition });
+            },
+          },
+          {
+            label: 'Copy Link Address',
+            click: () => {
+              clipboard.writeText(linkUrl);
+            },
+          },
+          { type: 'separator' },
+        );
+      }
+
+      const selectedText = params.selectionText?.trim() ?? '';
+      if (selectedText) {
+        const preview =
+          selectedText.length > 24 ? `${selectedText.slice(0, 24)}…` : selectedText;
+        template.push(
+          { role: 'copy' },
+          {
+            label: `Search Google for "${preview}"`,
+            click: () => {
+              this.createTab(
+                `https://www.google.com/search?q=${encodeURIComponent(selectedText)}`,
+                { activate: true, partition: managed.partition },
+              );
+            },
+          },
+          { type: 'separator' },
+        );
+      }
+
+      if (params.isEditable) {
+        template.push(
+          { role: 'cut' },
+          { role: 'copy' },
+          { role: 'paste' },
+          { role: 'selectAll' },
+          { type: 'separator' },
+        );
+      }
+
+      template.push(
+        {
+          label: 'Back',
+          enabled: !wc.isDestroyed() && wc.navigationHistory.canGoBack(),
+          click: () => this.goBack(id),
+        },
+        {
+          label: 'Forward',
+          enabled: !wc.isDestroyed() && wc.navigationHistory.canGoForward(),
+          click: () => this.goForward(id),
+        },
+        {
+          label: 'Reload',
+          enabled: managed.url !== NEWTAB_URL,
+          click: () => this.reload(id),
+        },
+        { type: 'separator' },
+        {
+          label: 'Zoom In',
+          click: () => this.adjustZoom(id, 'in'),
+        },
+        {
+          label: 'Zoom Out',
+          click: () => this.adjustZoom(id, 'out'),
+        },
+        {
+          label: 'Reset Zoom (100%)',
+          click: () => this.adjustZoom(id, 'reset'),
+        },
+      );
+
+      if (!app.isPackaged) {
+        template.push(
+          { type: 'separator' },
+          {
+            label: 'Inspect Element',
+            click: () => {
+              if (!wc.isDestroyed()) {
+                wc.inspectElement(params.x, params.y);
+              }
+            },
+          },
+        );
+      }
+
+      const menu = Menu.buildFromTemplate(template);
+      menu.popup({ window: this.win });
+    });
+
     if (!isStartNewTab) {
       void wc.loadURL(this.normalizeUrlOrSearch(initialUrl));
     }
@@ -319,12 +457,26 @@ export class ElectronTabManager implements BrowserEngine {
     const managed = this.tabs.get(tabId);
     if (!managed) return;
 
+    const wc = managed.view.webContents;
+    const wcUrl = !wc.isDestroyed() ? wc.getURL() : '';
+    const liveUrl = wcUrl && wcUrl !== 'about:blank' ? wcUrl : managed.url;
+    if (managed.url !== NEWTAB_URL && liveUrl && liveUrl !== NEWTAB_URL && liveUrl !== 'about:blank') {
+      this.closedTabs.push({
+        url: liveUrl,
+        title: managed.title,
+        partition: managed.partition,
+      });
+      if (this.closedTabs.length > 20) {
+        this.closedTabs.shift();
+      }
+    }
+
     const children = this.win.contentView.children;
     if (children.includes(managed.view)) {
       this.win.contentView.removeChildView(managed.view);
     }
-    this.headerTaintsByWebContentsId.delete(managed.view.webContents.id);
-    managed.view.webContents.close();
+    this.headerTaintsByWebContentsId.delete(wc.id);
+    wc.close();
     this.tabs.delete(tabId);
 
     if (this.tabs.size === 0) {
@@ -336,6 +488,63 @@ export class ElectronTabManager implements BrowserEngine {
     }
     this.syncLayout();
     this.onChange();
+  }
+
+  reopenClosedTab(): BrowserTabInfo | null {
+    const entry = this.closedTabs.pop();
+    if (!entry) return null;
+    return this.createTab(entry.url, {
+      activate: true,
+      partition: entry.partition,
+      title: entry.title,
+    });
+  }
+
+  adjustZoom(tabId: string, action: 'in' | 'out' | 'reset'): number {
+    const managed = this.tabs.get(tabId);
+    if (!managed || managed.url === NEWTAB_URL) return 100;
+    const wc = managed.view.webContents;
+    if (wc.isDestroyed()) return 100;
+    const current = wc.getZoomFactor();
+    const rawNext =
+      action === 'reset'
+        ? 1
+        : action === 'in'
+          ? current + 0.1
+          : current - 0.1;
+    const next = Math.round(Math.min(2.5, Math.max(0.5, rawNext)) * 100) / 100;
+    wc.setZoomFactor(next);
+    this.onChange();
+    return Math.round(next * 100);
+  }
+
+  findInPage(
+    tabId: string,
+    query: string,
+    options?: { forward?: boolean; findNext?: boolean },
+  ): void {
+    const managed = this.tabs.get(tabId);
+    if (!managed || managed.url === NEWTAB_URL) return;
+    const wc = managed.view.webContents;
+    if (wc.isDestroyed()) return;
+    const trimmed = query;
+    if (!trimmed) {
+      wc.stopFindInPage('clearSelection');
+      this.onFindResult?.({ tabId, activeMatchOrdinal: 0, matches: 0 });
+      return;
+    }
+    wc.findInPage(trimmed, {
+      forward: options?.forward ?? true,
+      findNext: options?.findNext ?? false,
+    });
+  }
+
+  stopFindInPage(tabId: string): void {
+    const managed = this.tabs.get(tabId);
+    if (!managed) return;
+    const wc = managed.view.webContents;
+    if (wc.isDestroyed()) return;
+    wc.stopFindInPage('clearSelection');
   }
 
   activateTab(tabId: string | null): void {
@@ -353,6 +562,7 @@ export class ElectronTabManager implements BrowserEngine {
       managed.url = NEWTAB_URL;
       managed.title = '新标签页';
       managed.faviconUrl = undefined;
+      managed.faviconRequestSeq += 1;
       managed.selectedForTask = false;
       this.syncLayout();
       this.onChange();
@@ -364,6 +574,7 @@ export class ElectronTabManager implements BrowserEngine {
     managed.url = target;
     managed.title = '加载中…';
     managed.faviconUrl = undefined;
+    managed.faviconRequestSeq += 1;
     this.syncLayout();
     void managed.view.webContents.loadURL(target);
     this.onChange();
@@ -446,6 +657,9 @@ export class ElectronTabManager implements BrowserEngine {
           width: Math.round(this.bounds.width),
           height: Math.round(this.bounds.height),
         });
+        if (typeof managed.view.setBorderRadius === 'function') {
+          managed.view.setBorderRadius(10);
+        }
         managed.view.setVisible(true);
       } else if (isLeasedOffscreen) {
         if (!children.includes(managed.view)) {
@@ -505,6 +719,7 @@ export class ElectronTabManager implements BrowserEngine {
       canGoForward: !isNewTab && !wc.isDestroyed() && wc.navigationHistory.canGoForward(),
       selectedForTask: isNewTab ? false : managed.selectedForTask,
       leasedByAgents: [...managed.leasedByAgents],
+      zoomPercent: !isNewTab && !wc.isDestroyed() ? Math.round(wc.getZoomFactor() * 100) : 100,
     };
   }
 
@@ -834,10 +1049,20 @@ export class ElectronTabManager implements BrowserEngine {
   async navigateControlled(
     sourceId: string,
     url: string,
+    options?: { allowFile?: boolean },
   ): Promise<{ tabId: string; sanitizedUrl: string; title: string; documentVersion: string }> {
     const trimmed = url.trim();
-    if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://') && !trimmed.startsWith('file://')) {
-      throw new Error('Only http://, https://, or local starter URLs are permitted.');
+    const allowFile = options?.allowFile === true;
+    const schemeAllowed =
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('http://') ||
+      (allowFile && trimmed.startsWith('file://'));
+    if (!schemeAllowed) {
+      throw new Error(
+        allowFile
+          ? 'Only http://, https://, or local starter URLs are permitted.'
+          : 'Only http:// and https:// URLs are permitted.',
+      );
     }
 
     let managed = this.tabs.get(sourceId);
@@ -848,6 +1073,8 @@ export class ElectronTabManager implements BrowserEngine {
       managed.docSeq += 1;
       managed.url = trimmed;
       managed.title = '加载中…';
+      managed.faviconUrl = undefined;
+      managed.faviconRequestSeq += 1;
       this.activateTab(managed.id);
       void managed.view.webContents.loadURL(trimmed);
     }
@@ -880,6 +1107,17 @@ export class ElectronTabManager implements BrowserEngine {
       return { ok: false, error: 'TAB_UNAVAILABLE' };
     }
     this.activateTab(sourceId);
+    try {
+      const preview = await this.executeInIsolatedWorld<{ ok?: boolean }>(
+        managed.view.webContents,
+        buildDomPreviewRefCursorScript(refNumber, actorLabel, 'click'),
+      );
+      if (preview?.ok) {
+        await new Promise((resolve) => setTimeout(resolve, 320));
+      }
+    } catch {
+      // Proceed straight to guarded click action
+    }
     const res = await this.executeInIsolatedWorld<{
       ok?: boolean;
       label?: string;
@@ -903,6 +1141,17 @@ export class ElectronTabManager implements BrowserEngine {
       return { ok: false, error: 'TAB_UNAVAILABLE' };
     }
     this.activateTab(sourceId);
+    try {
+      const preview = await this.executeInIsolatedWorld<{ ok?: boolean }>(
+        managed.view.webContents,
+        buildDomPreviewRefCursorScript(refNumber, actorLabel, 'fill'),
+      );
+      if (preview?.ok) {
+        await new Promise((resolve) => setTimeout(resolve, 320));
+      }
+    } catch {
+      // Proceed straight to guarded fill action
+    }
     const res = await this.executeInIsolatedWorld<{
       ok?: boolean;
       label?: string;
@@ -931,5 +1180,43 @@ export class ElectronTabManager implements BrowserEngine {
       buildDomScrollScript(direction, amount, actorLabel),
     );
     return { ok: Boolean(res?.ok) };
+  }
+
+  async clearAgentCursor(sourceId: string): Promise<void> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return;
+    }
+    try {
+      await this.executeInIsolatedWorld(
+        managed.view.webContents,
+        buildDomClearAgentCursorScript(),
+      );
+    } catch {
+      // Best-effort visual teardown in Isolated World
+    }
+  }
+
+  async captureActiveViewSnapshot(): Promise<{
+    png: Buffer;
+    bounds: { x: number; y: number; width: number; height: number };
+  } | null> {
+    if (!this.activeTabId || !this.bounds.visible) {
+      return null;
+    }
+    const managed = this.tabs.get(this.activeTabId);
+    if (
+      !managed ||
+      managed.url === NEWTAB_URL ||
+      managed.view.webContents.isDestroyed()
+    ) {
+      return null;
+    }
+    const bounds = managed.view.getBounds();
+    if (bounds.width <= 10 || bounds.height <= 10) {
+      return null;
+    }
+    const img = await managed.view.webContents.capturePage();
+    return { png: img.toPNG(), bounds };
   }
 }

@@ -67,6 +67,7 @@ export interface BrowserEngine {
   navigateControlled?(
     sourceId: string,
     url: string,
+    options?: { allowFile?: boolean },
   ): Promise<{ tabId: string; sanitizedUrl: string; title: string; documentVersion: string }>;
   clickRef?(
     sourceId: string,
@@ -85,6 +86,7 @@ export interface BrowserEngine {
     amount?: number,
     actorLabel?: string,
   ): Promise<{ ok: boolean }>;
+  clearAgentCursor?(sourceId: string): Promise<void>;
   acquireTabLease?(sourceId: string, agentId: string): void;
   releaseTabLease?(sourceId: string, agentId: string): void;
   extractErrorRecord?(
@@ -447,11 +449,12 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
   }
 
   private extractFixtureRefs(html: string): InteractiveRefEntry[] {
+    const cleanHtml = html.replace(/<!--[\s\S]*?-->/g, ' ');
     const refs: InteractiveRefEntry[] = [];
     const tagRe = /<(button|input|textarea|select|a)\b([^>]*)>([\s\S]*?)<\/\1>|<input\b([^>]*)\/?>/gi;
     let seq = 0;
     let m: RegExpExecArray | null;
-    while ((m = tagRe.exec(html)) !== null) {
+    while ((m = tagRe.exec(cleanHtml)) !== null) {
       const tag = (m[1] ?? 'input').toLowerCase();
       const attrs = m[2] ?? m[4] ?? '';
       const inner = (m[3] ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();

@@ -2,13 +2,48 @@
   "name": "@intra/mcp",
   "version": "0.1.0",
   "private": false,
-  "description": "Model Context Protocol (MCP) server for the Intra controlled browser container.",
+  "description": "Zero-dependency Model Context Protocol (MCP) server for the Intra zero-trust browser runtime.",
   "license": "Apache-2.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "bin": {
-    "intra-mcp": "./src/cli.ts"
+    "intra": "./dist/cli.js",
+    "intra-mcp": "./dist/cli.js"
   },
   "exports": {
-    ".": "./src/index.ts"
-  }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Jasper-Jiang01/Intra.git",
+    "directory": "packages/mcp-server"
+  },
+  "homepage": "https://github.com/Jasper-Jiang01/Intra#readme",
+  "bugs": {
+    "url": "https://github.com/Jasper-Jiang01/Intra/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agent",
+    "zero-trust",
+    "browser",
+    "claude-code",
+    "cursor"
+  ]
 }

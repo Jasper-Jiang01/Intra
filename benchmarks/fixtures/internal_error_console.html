@@ -4,20 +4,27 @@
   <meta charset="UTF-8" />
   <title>内部监控台 · 支付核心异常追踪</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
-    .topbar { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; background: #0f172a; color: #f8fafc; font-size: 13px; }
-    .topbar-meta { display: flex; gap: 16px; align-items: center; }
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; margin: 0; background: #f8fafc; color: #0f172a; overflow-x: hidden; }
+    .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 20px; background: #0f172a; color: #f8fafc; font-size: 13px; }
+    .topbar-meta { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
     .pill { background: #1e293b; border: 1px solid #334155; padding: 3px 10px; border-radius: 999px; font-size: 12px; }
-    .layout { display: grid; grid-template-columns: 240px 1fr; min-height: calc(100vh - 48px); }
+    .layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: calc(100vh - 48px); }
     nav.side-nav { background: #ffffff; border-right: 1px solid #e2e8f0; padding: 16px; }
     .record-btn { display: block; width: 100%; text-align: left; padding: 10px 12px; margin-bottom: 8px; border-radius: 8px; border: 1px solid #e2e8f0; background: #f8fafc; cursor: pointer; font-size: 12.5px; }
     .record-btn.active { border-color: #0284c7; background: #e0f2fe; font-weight: 600; }
-    main { padding: 24px 32px; }
-    .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
-    .field-grid { display: grid; grid-template-columns: 120px 1fr; row-gap: 10px; column-gap: 16px; font-size: 13.5px; }
+    main { min-width: 0; padding: 20px 24px; }
+    .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; margin-bottom: 16px; min-width: 0; max-width: 100%; overflow-x: auto; }
+    .field-grid { display: grid; grid-template-columns: minmax(96px, 120px) minmax(0, 1fr); row-gap: 10px; column-gap: 16px; font-size: 13.5px; }
+    .field-grid > div { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
     .field-label { color: #64748b; font-weight: 600; }
-    pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; font-size: 12.5px; overflow-x: auto; line-height: 1.55; margin: 8px 0 0; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; font-size: 12.5px; max-width: 100%; overflow-x: auto; line-height: 1.55; margin: 8px 0 0; }
     .danger-zone { border-color: #fecaca; background: #fef2f2; }
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: minmax(0, 1fr); }
+      nav.side-nav { border-right: none; border-bottom: 1px solid #e2e8f0; padding: 12px 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .record-btn { width: auto; margin-bottom: 0; padding: 7px 10px; }
+    }
   </style>
 </head>
 <body>

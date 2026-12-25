@@ -22,10 +22,12 @@ Requirements: macOS, Node.js `>= 22.5` (built-in `node:sqlite`), `pnpm >= 10`.
 
 ```bash
 pnpm install
-pnpm test              # Must pass all T01–T20 acceptance & security gates
 pnpm typecheck         # Must pass strict TypeScript checks
+pnpm test              # Must pass all T01–T41 acceptance & security gates
 pnpm verify:security   # Must pass release hardening checks
-pnpm build             # Must build Electron main, preload, and renderer cleanly
+pnpm eval:harness      # Must pass Red-Team & Capability eval suite
+pnpm build             # Must build @intra/mcp and Electron main, preload, and renderer cleanly
+pnpm test:e2e:electron # On macOS when changing Electron main process or tab-manager.ts
 ```
 
 For security vulnerabilities, please follow [SECURITY.md](SECURITY.md) rather than opening a public issue.

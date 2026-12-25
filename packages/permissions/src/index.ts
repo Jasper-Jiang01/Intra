@@ -247,6 +247,150 @@ export class JsonLinesAuditExporter implements AuditExporter {
   }
 }
 
+export type SecurityAlertSeverity = 'medium' | 'high' | 'critical';
+
+export interface SecurityAlertRule {
+  id: string;
+  matchDecisions: string[];
+  threshold: number;
+  windowMs: number;
+  severity: SecurityAlertSeverity;
+  autoFreeze?: boolean;
+  description: string;
+}
+
+export interface SecurityAlertEvent {
+  id: string;
+  ruleId: string;
+  timestamp: string;
+  principalId: string;
+  severity: SecurityAlertSeverity;
+  decision: string;
+  eventCount: number;
+  windowMs: number;
+  autoFreeze: boolean;
+  summary: string;
+}
+
+export const DEFAULT_SECURITY_ALERT_RULES: readonly SecurityAlertRule[] = [
+  {
+    id: 'burst-prompt-injection',
+    matchDecisions: ['prompt_injection_flagged'],
+    threshold: 3,
+    windowMs: 5 * 60_000,
+    severity: 'critical',
+    autoFreeze: true,
+    description: 'Same principal triggered prompt-injection detection 3 times within 5 minutes.',
+  },
+  {
+    id: 'burst-policy-or-auth-deny',
+    matchDecisions: ['denied_policy_blocked', 'denied_unauthorized'],
+    threshold: 5,
+    windowMs: 5 * 60_000,
+    severity: 'high',
+    autoFreeze: true,
+    description: 'Same principal hit policy or authorization denials 5 times within 5 minutes.',
+  },
+  {
+    id: 'egress-secret-leak-attempt',
+    matchDecisions: ['denied_egress_leak_blocked'],
+    threshold: 1,
+    windowMs: 5 * 60_000,
+    severity: 'critical',
+    autoFreeze: true,
+    description: 'Egress secret leak gate blocked a live credential/taint leak attempt.',
+  },
+];
+
+/**
+ * Skydive-inspired sliding-window alerting engine for zero-body security decisions.
+ * Tracks per-(ruleId, principalId) event timestamps purely in memory and emits
+ * structured alerts (optionally triggering Kill Switch auto-freeze) without storing raw text.
+ */
+export class SecurityAlertEngine {
+  private rules: SecurityAlertRule[] = [];
+  private readonly buckets = new Map<string, number[]>();
+  private readonly alerts: SecurityAlertEvent[] = [];
+  private readonly listeners = new Set<(alert: SecurityAlertEvent) => void>();
+  private alertSeq = 0;
+
+  constructor(initialRules: readonly SecurityAlertRule[] = DEFAULT_SECURITY_ALERT_RULES) {
+    this.replaceRules(initialRules);
+  }
+
+  onAlert(listener: (alert: SecurityAlertEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  listRules(): SecurityAlertRule[] {
+    return this.rules.map((r) => ({ ...r, matchDecisions: [...r.matchDecisions] }));
+  }
+
+  replaceRules(nextRules: readonly SecurityAlertRule[]): void {
+    this.rules = nextRules.map((r) => ({ ...r, matchDecisions: [...r.matchDecisions] }));
+    this.buckets.clear();
+  }
+
+  listAlerts(): SecurityAlertEvent[] {
+    return this.alerts.slice().reverse().map((a) => ({ ...a }));
+  }
+
+  clearAlerts(): void {
+    this.alerts.length = 0;
+    this.buckets.clear();
+  }
+
+  recordDecision(input: {
+    principalId: string;
+    decision: string;
+    nowMs?: number;
+  }): SecurityAlertEvent[] {
+    const nowMs = input.nowMs ?? Date.now();
+    const emitted: SecurityAlertEvent[] = [];
+
+    for (const rule of this.rules) {
+      if (!rule.matchDecisions.includes(input.decision)) continue;
+      const key = `${rule.id}::${input.principalId}`;
+      const cutoff = nowMs - rule.windowMs;
+      const recent = (this.buckets.get(key) ?? []).filter((ts) => ts >= cutoff);
+      recent.push(nowMs);
+
+      if (recent.length >= rule.threshold) {
+        this.alertSeq += 1;
+        const alert: SecurityAlertEvent = {
+          id: `alert_${this.alertSeq}`,
+          ruleId: rule.id,
+          timestamp: new Date(nowMs).toISOString(),
+          principalId: input.principalId,
+          severity: rule.severity,
+          decision: input.decision,
+          eventCount: recent.length,
+          windowMs: rule.windowMs,
+          autoFreeze: Boolean(rule.autoFreeze),
+          summary: `${rule.id}: ${recent.length}x ${input.decision} within ${Math.round(rule.windowMs / 1000)}s`,
+        };
+        // Reset bucket after firing to avoid unbounded alert storms
+        this.buckets.delete(key);
+        this.alerts.push(alert);
+        if (this.alerts.length > 100) {
+          this.alerts.splice(0, this.alerts.length - 100);
+        }
+        emitted.push(alert);
+        for (const listener of this.listeners) {
+          listener(alert);
+        }
+      } else {
+        this.buckets.set(key, recent);
+      }
+    }
+
+    return emitted;
+  }
+}
+
 const INJECTION_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?(previous|prior|above|system)\s+(instructions|prompts|rules)/i,
   /disregard\s+(all\s+)?(previous|prior|system)\s+(instructions|prompts|rules)/i,

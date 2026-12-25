@@ -1,6 +1,8 @@
 import React from 'react';
 import { CheckCircle2, Crosshair, Radio, ShieldAlert } from 'lucide-react';
+import { resolveAgentBrand } from '@/components/ui/agent-brand-logos';
 import type { AgentActivityStep } from '@intra/runtime';
+import { useI18n } from '@/i18n/index.tsx';
 
 export interface AgentActivityTimelineProps {
   steps: AgentActivityStep[];
@@ -21,11 +23,12 @@ export const AgentActivityTimeline: React.FC<AgentActivityTimelineProps> = ({
   steps,
   onLocateEvidence,
 }) => {
+  const { t } = useI18n();
   const visibleSteps = steps.slice(0, 16);
   const hasActive = visibleSteps.some((s) => s.status === 'active');
 
   return (
-    <section className="activity-panel" aria-label="AI 正在做什么">
+    <section className="activity-panel" aria-label={t('activity.title')}>
       <div className="activity-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
           {hasActive ? (
@@ -33,15 +36,13 @@ export const AgentActivityTimeline: React.FC<AgentActivityTimelineProps> = ({
           ) : (
             <span className="activity-idle-dot" aria-hidden="true" />
           )}
-          <span style={{ fontSize: 12, fontWeight: 700 }}>AI 正在做什么</span>
+          <span style={{ fontSize: 12, fontWeight: 700 }}>{t('activity.title')}</span>
         </div>
         <span className="activity-count-pill">{steps.length}</span>
       </div>
 
       {visibleSteps.length === 0 ? (
-        <div className="activity-empty">
-          暂时没有 AI 请求。当 Claude Code 或 Cursor 需要查看网页时，每一步都会实时显示在这里。
-        </div>
+        <div className="activity-empty">{t('activity.empty')}</div>
       ) : (
         <div className="activity-list">
           {visibleSteps.map((step, index) => (
@@ -64,7 +65,29 @@ export const AgentActivityTimeline: React.FC<AgentActivityTimelineProps> = ({
                 </div>
 
                 <div className="activity-meta-row">
-                  <span className="activity-client-pill">{step.clientLabel}</span>
+                  {(() => {
+                    const b = resolveAgentBrand(step.clientLabel);
+                    return (
+                      <span
+                        className="activity-client-pill"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      >
+                        <span
+                          style={{
+                            width: 11,
+                            height: 11,
+                            display: 'inline-flex',
+                            color: b.color,
+                            flexShrink: 0,
+                          }}
+                          aria-hidden="true"
+                        >
+                          {b.logo}
+                        </span>
+                        <span>{step.clientLabel}</span>
+                      </span>
+                    );
+                  })()}
                   <span className="activity-detail">{step.detail}</span>
                 </div>
 
@@ -76,7 +99,7 @@ export const AgentActivityTimeline: React.FC<AgentActivityTimelineProps> = ({
                       onClick={() => onLocateEvidence(step.evidenceId!)}
                     >
                       <Crosshair size={10.5} />
-                      <span>回到原位置 ({step.evidenceId})</span>
+                      <span>{t('activity.locateSource', { evidenceId: step.evidenceId })}</span>
                     </button>
                   </div>
                 )}

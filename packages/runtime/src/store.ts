@@ -38,6 +38,7 @@ export interface DeliveryAuditRecord {
     | 'rejected'
     | 'cancelled'
     | 'denied_unauthorized'
+    | 'denied_scope_blocked'
     | 'denied_stale_or_switched'
     | 'denied_egress_leak_blocked'
     | 'denied_policy_blocked'

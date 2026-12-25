@@ -1,0 +1,62 @@
+name: Intra CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit & security gate tests
+        run: pnpm test
+
+      - name: Release security assertions
+        run: pnpm verify:security
+
+      - name: Red-team & capability eval harness
+        run: pnpm eval:harness
+
+      - name: Build @intra/mcp and desktop app
+        run: pnpm build
+
+      - name: Smoke test compiled MCP CLI
+        run: node packages/mcp-server/dist/cli.js help
+
+  electron-e2e:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Electron Isolated World E2E security suite
+        run: pnpm test:e2e:electron

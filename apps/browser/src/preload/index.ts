@@ -1,14 +1,18 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
   AccessControlStateView,
+  AppLocale,
   BrowserTabInfo,
+  FindInPageResult,
   IntraBridgeApi,
   PendingExternalApproval,
+  ShellShortcutAction,
   UpdateModelSettingsInput,
   ViewportBounds,
 } from '../shared/ipc-types.ts';
 import type {
   AgentSessionState,
+  ClientScope,
   ComparePlansConstraints,
   RuntimeEvent,
   TaskTemplate,
@@ -21,12 +25,21 @@ const api: IntraBridgeApi = {
     openBenchmarkSample: () => ipcRenderer.invoke('tabs:openBenchmarkSample'),
     openErrorConsoleSample: () => ipcRenderer.invoke('tabs:openErrorConsoleSample'),
     close: (tabId: string) => ipcRenderer.invoke('tabs:close', tabId),
+    reopenClosed: () => ipcRenderer.invoke('tabs:reopenClosed'),
     activate: (tabId: string | null) => ipcRenderer.invoke('tabs:activate', tabId),
     navigate: (tabId: string, urlOrQuery: string) =>
       ipcRenderer.invoke('tabs:navigate', tabId, urlOrQuery),
     goBack: (tabId: string) => ipcRenderer.invoke('tabs:goBack', tabId),
     goForward: (tabId: string) => ipcRenderer.invoke('tabs:goForward', tabId),
     reload: (tabId: string) => ipcRenderer.invoke('tabs:reload', tabId),
+    adjustZoom: (tabId: string, action: 'in' | 'out' | 'reset') =>
+      ipcRenderer.invoke('tabs:adjustZoom', tabId, action),
+    findInPage: (
+      tabId: string,
+      query: string,
+      options?: { forward?: boolean; findNext?: boolean },
+    ) => ipcRenderer.invoke('tabs:findInPage', tabId, query, options),
+    stopFindInPage: (tabId: string) => ipcRenderer.invoke('tabs:stopFindInPage', tabId),
     toggleSelected: (tabId: string) => ipcRenderer.invoke('tabs:toggleSelected', tabId),
     setViewportBounds: (bounds: ViewportBounds) =>
       ipcRenderer.invoke('tabs:setViewportBounds', bounds),
@@ -34,6 +47,16 @@ const api: IntraBridgeApi = {
       ipcRenderer.invoke('tabs:setAirlockOverlay', tabId, mode),
     focusQuote: (sourceId: string, exactText?: string) =>
       ipcRenderer.invoke('tabs:focusQuote', sourceId, exactText),
+    onFindResult: (cb: (result: FindInPageResult) => void) => {
+      const listener = (_e: Electron.IpcRendererEvent, result: FindInPageResult) => cb(result);
+      ipcRenderer.on('tabs:findResult', listener);
+      return () => ipcRenderer.removeListener('tabs:findResult', listener);
+    },
+    onShortcut: (cb: (action: ShellShortcutAction) => void) => {
+      const listener = (_e: Electron.IpcRendererEvent, action: ShellShortcutAction) => cb(action);
+      ipcRenderer.on('shell:shortcut', listener);
+      return () => ipcRenderer.removeListener('shell:shortcut', listener);
+    },
     onUpdated: (
       cb: (payload: { tabs: BrowserTabInfo[]; activeTabId: string | null }) => void,
     ) => {
@@ -84,6 +107,11 @@ const api: IntraBridgeApi = {
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
     update: (input: UpdateModelSettingsInput) => ipcRenderer.invoke('settings:update', input),
+    setLocale: (locale: AppLocale) => ipcRenderer.invoke('settings:setLocale', locale),
+  },
+  updates: {
+    check: () => ipcRenderer.invoke('updates:check'),
+    openDownload: (url?: string) => ipcRenderer.invoke('updates:openDownload', url),
   },
   externalIpc: {
     triggerDemoCall: () => ipcRenderer.invoke('ipc:triggerDemoCall'),
@@ -97,8 +125,8 @@ const api: IntraBridgeApi = {
   },
   accessControl: {
     getState: () => ipcRenderer.invoke('ac:getState'),
-    confirmPairing: (pairingId: string, approved: boolean) =>
-      ipcRenderer.invoke('ac:confirmPairing', pairingId, approved),
+    confirmPairing: (pairingId: string, approved: boolean, scopes?: ClientScope[]) =>
+      ipcRenderer.invoke('ac:confirmPairing', pairingId, approved, scopes),
     revokeClient: (clientId: string) => ipcRenderer.invoke('ac:revokeClient', clientId),
     preparePreview: (requestId: string, tabId: string, mode?: 'auto' | 'landmark') =>
       ipcRenderer.invoke('ac:preparePreview', requestId, tabId, mode),
@@ -116,6 +144,7 @@ const api: IntraBridgeApi = {
       ipcRenderer.invoke('ac:pauseForLogin', requestId),
     exportDiagnostics: () => ipcRenderer.invoke('ac:exportDiagnostics'),
     clearLocalRecords: () => ipcRenderer.invoke('ac:clearLocalRecords'),
+    getLineageGraph: () => ipcRenderer.invoke('ac:getLineageGraph'),
     setFrozen: (frozen: boolean) => ipcRenderer.invoke('ac:setFrozen', frozen),
     triggerSimulatedRead: () => ipcRenderer.invoke('ac:triggerSimulatedRead'),
     onStateUpdated: (cb: (state: AccessControlStateView) => void) => {
@@ -127,12 +156,17 @@ const api: IntraBridgeApi = {
   },
   agentSession: {
     getState: () => ipcRenderer.invoke('agent:getState'),
-    sendChat: (goal: string, tabId?: string) => ipcRenderer.invoke('agent:sendChat', goal, tabId),
+    sendChat: (
+      goal: string,
+      tabId?: string,
+      options?: { readOnly?: boolean; actorLabel?: string },
+    ) => ipcRenderer.invoke('agent:sendChat', goal, tabId, options),
     takeOver: () => ipcRenderer.invoke('agent:takeOver'),
     resume: () => ipcRenderer.invoke('agent:resume'),
     stop: () => ipcRenderer.invoke('agent:stop'),
     rewind: (stepId: string) => ipcRenderer.invoke('agent:rewind', stepId),
     clear: () => ipcRenderer.invoke('agent:clear'),
+    runMultiAgentDemo: (tabId?: string) => ipcRenderer.invoke('agent:runMultiAgentDemo', tabId),
     onStateUpdated: (cb: (state: AgentSessionState) => void) => {
       const listener = (_e: Electron.IpcRendererEvent, state: AgentSessionState) => cb(state);
       ipcRenderer.on('agent:stateUpdated', listener);

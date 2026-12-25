@@ -9,3 +9,5 @@ out/
 .env
 .env.local
 coverage/
+apps/browser/release/
+release-artifacts/

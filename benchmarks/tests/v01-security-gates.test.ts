@@ -8,6 +8,8 @@ import { Window } from 'happy-dom';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildDomAirlockOverlayScript,
+  buildDomClearAgentCursorScript,
+  buildDomClickRefScript,
   buildDomErrorExtractScript,
   buildDomFillRefScript,
   buildDomInteractiveRefsScript,
@@ -40,6 +42,7 @@ import {
 } from '@intra/permissions';
 import {
   LocalIpcServer,
+  SafeBrowserAgentController,
   SqliteRuntimeStore,
   TaskService,
   type ApprovedDeliveryPayload,
@@ -475,6 +478,8 @@ describe('Intra v0.1 Security & Two-Phase Snapshot Acceptance Gates (T13–T20)'
       'sid_9988776655secret',
       'sk-live-9876543210fedcba987654',
       'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+      'record:E-1842',
+      'E-1842',
       '6222021234567890',
       client.token, // Pairing token must never leak into SQLite audit table!
     ];
@@ -1774,7 +1779,9 @@ at packages/core/src/PermissionGateway.ts:84</pre>
       requireAuthToken: true,
     });
     const pr = await pServer.broker.requestPairing({ clientLabel: 'Claude Code', waitTimeoutMs: 0 });
-    const pc = pServer.broker.confirmPairing(pr.pairingId, true);
+    const pc = pServer.broker.confirmPairing(pr.pairingId, true, undefined, {
+      scopes: ['read_airlock', 'browser_actions'],
+    });
     const pMcp = new IntraMcpServer({
       sendRawLine: (line) => pServer.handleRawJsonLine(line),
       authToken: pc.token,
@@ -1990,5 +1997,272 @@ at packages/core/src/PermissionGateway.ts:84</pre>
       expect(script).toContain("el.tagName === 'TEXTAREA'");
       expect(script).toContain("el.tagName === 'SELECT'");
     }
+  });
+
+  it('T39: attributes each AgentPlanStep to its real actor during multi-agent live demo and pauses on locked destructive controls', async () => {
+    const browserEngine = new OfflineFixtureBrowserEngine();
+    browserEngine.registerPage({
+      sourceId: 'tab_multi',
+      url: 'https://ops.corp.internal/issues/48291',
+      html: `<!DOCTYPE html><html><head><title>Error Dashboard</title></head><body>
+        <main>
+          <p>PaymentService.charge timeout E-1842</p>
+          <button type="button">Resolve Issue</button>
+          <button type="button">Delete &amp; Discard</button>
+          <textarea id="comment-draft" aria-label="comment-draft"></textarea>
+        </main>
+      </body></html>`,
+      documentVersion: 'doc_v1',
+    });
+
+    const controller = new SafeBrowserAgentController({
+      permissions: new PermissionGateway(),
+      getBrowserEngine: () => browserEngine,
+      isFrozen: () => false,
+      resolveStarterErrorUrl: () => 'https://ops.corp.internal/issues/48291',
+    });
+
+    const finalState = await controller.runMultiAgentDemo('tab_multi', { stepDelayMs: 0 });
+    const actorsSeen = [...new Set(finalState.steps.map((s) => s.actor))];
+    expect(actorsSeen).toEqual(['Claude Code', 'Gemini', 'Cursor', 'Codex']);
+    expect(finalState.takeoverActive).toBe(true);
+    expect(finalState.status).toBe('paused_human');
+    expect(finalState.steps.some((s) => s.status === 'paused_human' && s.actor === 'Codex')).toBe(
+      true,
+    );
+
+    // Resuming and following up via built-in Chat keeps all prior agents + Intra AI on one unified timeline & preserves task goal
+    const originalGoal = finalState.goal;
+    controller.resumeFromTakeover();
+    const afterFollowUp = await controller.runChatGoal('查看当前网页', 'tab_multi');
+    expect(afterFollowUp.goal).toBe(originalGoal);
+    const followUpActors = [...new Set(afterFollowUp.steps.map((s) => s.actor))];
+    expect(followUpActors).toEqual(['Claude Code', 'Gemini', 'Cursor', 'Codex', 'Intra AI']);
+  });
+
+  it('T40: traverses open Shadow DOM for @N refs with T38/lock parity, glides brand-colored cursor + ripples, and clears cursor on pause/takeover', async () => {
+    const win = new Window({ url: 'https://ops.corp.internal/shadow-console' });
+    const doc = win.document;
+    doc.body.innerHTML = `<main>
+      <div id="shadow-host"></div>
+      <nav id="shadow-nav-host"></nav>
+    </main>`;
+
+    const host = doc.getElementById('shadow-host')!;
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <button type="button" id="safe-btn">Expand Shadow Details</button>
+      <textarea id="shadow-note" aria-label="shadow-note">UNSAVED_SHADOW_SECRET_888</textarea>
+      <button type="button" id="del-btn">Delete Shadow Item</button>
+      <input type="password" name="shadow-pass" />
+    `;
+
+    const navHost = doc.getElementById('shadow-nav-host')!;
+    const navRoot = navHost.attachShadow({ mode: 'open' });
+    navRoot.innerHTML = `<button type="button" id="nav-btn">Home Nav</button>`;
+
+    let clickedSafe = false;
+    root.getElementById('safe-btn')!.addEventListener('click', () => {
+      clickedSafe = true;
+    });
+
+    const evalInWin = <T,>(script: string): T =>
+      (win as unknown as { eval: (code: string) => T }).eval(script);
+
+    const refs = evalInWin<InteractiveRefEntry[]>(buildDomInteractiveRefsScript());
+    expect(refs.length).toBe(5);
+    expect(refs.every((r) => r.inShadowDom === true)).toBe(true);
+
+    // T38 parity across open Shadow DOM: unsaved textarea value must never leak into ref labels
+    expect(JSON.stringify(refs)).not.toContain('UNSAVED_SHADOW_SECRET_888');
+
+    const safeBtnRef = refs.find((r) => r.name === 'Expand Shadow Details')!;
+    const safeTextareaRef = refs.find((r) => r.name === 'shadow-note')!;
+    const delBtnRef = refs.find((r) => r.name === 'Delete Shadow Item')!;
+    const passRef = refs.find((r) => r.inputType === 'password')!;
+    const navBtnRef = refs.find((r) => r.name === 'Home Nav')!;
+
+    expect(safeBtnRef.locked).toBe(false);
+    expect(safeTextareaRef.locked).toBe(false);
+    expect(delBtnRef.locked).toBe(true);
+    expect(delBtnRef.lockReason).toBe('destructive_or_submit');
+    expect(passRef.locked).toBe(true);
+    expect(passRef.lockReason).toBe('password_or_secret');
+    expect(passRef.name).toBe('[REDACTED_PASSWORD_FIELD]');
+    expect(navBtnRef.locked).toBe(true);
+    expect(navBtnRef.lockReason).toBe('navigation_chrome');
+
+    // Click safe Shadow DOM control as Cursor -> triggers click + glides cursor + renders ripple
+    const safeBtnNum = Number(safeBtnRef.ref.slice(1));
+    const clickRes = evalInWin<{ ok: boolean; label?: string; error?: string }>(
+      buildDomClickRefScript(safeBtnNum, 'Cursor'),
+    );
+    expect(clickRes).toEqual({ ok: true, label: 'Expand Shadow Details' });
+    expect(clickedSafe).toBe(true);
+    expect(doc.getElementById('intra-agent-cursor')).not.toBeNull();
+    expect(doc.getElementById('intra-agent-cursor-label')?.textContent).toBe('Cursor');
+    expect(doc.getElementById('intra-agent-ripple')).not.toBeNull();
+
+    // Fill safe Shadow DOM textarea as Codex -> updates value & cursor capsule
+    const safeTextareaNum = Number(safeTextareaRef.ref.slice(1));
+    const fillRes = evalInWin<{ ok: boolean; label?: string; error?: string }>(
+      buildDomFillRefScript(safeTextareaNum, 'Draft from Codex', 'Codex'),
+    );
+    expect(fillRes).toEqual({ ok: true, label: 'shadow-note' });
+    expect((root.getElementById('shadow-note') as unknown as { value: string }).value).toBe(
+      'Draft from Codex',
+    );
+    expect(doc.getElementById('intra-agent-cursor-label')?.textContent).toBe('Codex');
+
+    // Locked destructive & navigation Shadow DOM buttons MUST be refused inside action scripts
+    const delRes = evalInWin<{ ok: boolean; error?: string }>(
+      buildDomClickRefScript(Number(delBtnRef.ref.slice(1)), 'Codex'),
+    );
+    expect(delRes).toEqual({ ok: false, error: 'REF_LOCKED_DESTRUCTIVE' });
+
+    const navRes = evalInWin<{ ok: boolean; error?: string }>(
+      buildDomClickRefScript(Number(navBtnRef.ref.slice(1)), 'Codex'),
+    );
+    expect(navRes).toEqual({ ok: false, error: 'REF_LOCKED_NAV' });
+
+    // Clear cursor script removes both cursor root and action badge cleanly
+    evalInWin(buildDomClearAgentCursorScript());
+    expect(doc.getElementById('intra-agent-cursor-root')).toBeNull();
+    expect(doc.getElementById('intra-agent-action-badge')).toBeNull();
+
+    // Controller clears active cursor when locked destructive control pauses session or human takes over
+    let cursorClears = 0;
+    const browserEngine = new OfflineFixtureBrowserEngine();
+    browserEngine.registerPage({
+      sourceId: 'tab_t40',
+      url: 'https://ops.corp.internal/shadow-console',
+      html: `<!DOCTYPE html><html><head><title>Shadow Console</title></head><body>
+        <main><button type="button">Delete Item</button></main>
+      </body></html>`,
+      documentVersion: 'doc_v1',
+    });
+    (
+      browserEngine as unknown as { clearAgentCursor: (sourceId: string) => Promise<void> }
+    ).clearAgentCursor = async () => {
+      cursorClears += 1;
+    };
+
+    const controller = new SafeBrowserAgentController({
+      permissions: new PermissionGateway(),
+      getBrowserEngine: () => browserEngine,
+      isFrozen: () => false,
+    });
+    const obs = await controller.observePage('Codex', 'tab_t40');
+    const delRef = obs.refs.find((r) => r.locked)!;
+    await controller.click('Codex', delRef.ref, obs.stateFingerprint, 'tab_t40');
+    expect(cursorClears).toBeGreaterThanOrEqual(1);
+
+    const clearsAfterLock = cursorClears;
+    controller.takeOver();
+    expect(cursorClears).toBe(clearsAfterLock + 1);
+  });
+
+  it('T41: enforces read_airlock default scope, blocks external file:// navigation, and matches DeclarativePolicyEngine by exact clientId', async () => {
+    const browserEngine = new OfflineFixtureBrowserEngine();
+    browserEngine.registerPage({
+      sourceId: 'tab_t41',
+      url: 'https://ops.corp.internal/tickets/99',
+      html: loadFixture('internal_error_console.html'),
+      documentVersion: 'doc_v1',
+    });
+
+    const policy = new DeclarativePolicyEngine();
+    const permissions = new PermissionGateway({ policyEngine: policy });
+    const service = new TaskService({
+      permissions,
+      browserEngine,
+      modelAdapter: new FixtureModelAdapter(),
+    });
+    const server = new LocalIpcServer({
+      socketPath: '/tmp/intra-t41-unused.sock',
+      service,
+      requireAuthToken: true,
+    });
+
+    const invoke = async (token: string, name: string, args: Record<string, unknown>) => {
+      const mcp = new IntraMcpServer({
+        sendRawLine: (line) => server.handleRawJsonLine(line),
+        authToken: token,
+        agentLabel: 'Claude Code',
+      });
+      const resp = await mcp.handleJsonRpcMessage({
+        jsonrpc: '2.0',
+        id: `t41_${Math.random()}`,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const res = resp?.result as { isError?: boolean; content: Array<{ text: string }> };
+      return {
+        isError: Boolean(res.isError),
+        json: JSON.parse(res.content[0]!.text) as Record<string, unknown>,
+      };
+    };
+
+    // 1. Default pairing grants ONLY read_airlock -> all 5 browser_actions tools fail with SCOPE_DENIED
+    const roReq = await server.broker.requestPairing({ clientLabel: 'Claude Code', waitTimeoutMs: 0 });
+    const roPair = server.broker.confirmPairing(roReq.pairingId, true);
+    expect(roPair.scopes).toEqual(['read_airlock']);
+
+    for (const [tool, args] of [
+      ['intra_observe_page', { tabId: 'tab_t41' }],
+      ['intra_navigate', { url: 'https://ops.corp.internal/tickets/99', tabId: 'tab_t41' }],
+      ['intra_click', { ref: '@1', stateFingerprint: 'fp_1', tabId: 'tab_t41' }],
+      ['intra_fill', { ref: '@1', value: 'hello', stateFingerprint: 'fp_1', tabId: 'tab_t41' }],
+      ['intra_scroll', { direction: 'down', tabId: 'tab_t41' }],
+    ] as const) {
+      const denied = await invoke(roPair.token!, tool, args);
+      expect(denied.isError).toBe(true);
+      expect(denied.json['error']).toBe('SCOPE_DENIED');
+    }
+
+    // 5-tool read_airlock still works normally for the default read-only client
+    const readReq = await invoke(roPair.token!, 'intra_request_read', {
+      purpose: 'Check error context',
+      waitTimeoutMs: 0,
+    });
+    expect(readReq.isError).toBe(false);
+    expect(readReq.json['status']).toBe('waiting_user');
+
+    // 2. Opt-in browser_actions client STILL cannot navigate to file:// URLs
+    const actReq = await server.broker.requestPairing({ clientLabel: 'Claude Code', waitTimeoutMs: 0 });
+    const actPair = server.broker.confirmPairing(actReq.pairingId, true, undefined, {
+      scopes: ['read_airlock', 'browser_actions'],
+    });
+    expect(actPair.scopes).toEqual(['read_airlock', 'browser_actions']);
+
+    const fileNav = await invoke(actPair.token!, 'intra_navigate', {
+      url: 'file:///etc/passwd',
+      tabId: 'tab_t41',
+    });
+    expect(fileNav.isError).toBe(true);
+    expect(fileNav.json['error']).toBe('INVALID_URL');
+
+    // 3. Policy rule targeting the exact paired clientId blocks even when label differs from slug
+    policy.addRule({
+      id: 'deny-specific-client',
+      effect: 'deny',
+      principalIds: [actPair.clientId!],
+      actions: ['resource:read'],
+      resourceUriPrefixes: ['https://ops.corp.internal/'],
+      reason: 'Blocked by exact clientId policy',
+    });
+
+    const policyNav = await invoke(actPair.token!, 'intra_navigate', {
+      url: 'https://ops.corp.internal/tickets/99',
+      tabId: 'tab_t41',
+    });
+    expect(policyNav.isError).toBe(true);
+    expect(policyNav.json['error']).toBe('POLICY_DENIED');
+
+    const policyObs = await invoke(actPair.token!, 'intra_observe_page', {
+      tabId: 'tab_t41',
+    });
+    expect(policyObs.isError).toBe(true);
+    expect(policyObs.json['error']).toBe('POLICY_DENIED');
   });
 });

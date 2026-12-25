@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Check, KeyRound, RefreshCw, ShieldAlert, SlidersHorizontal, Square } from 'lucide-react';
-import type { CandidatePreviewView } from '@intra/runtime';
+import { Check, KeyRound, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Square } from 'lucide-react';
+import type { RedactionDiffEntry } from '@intra/browser-engine';
+import type { CandidatePreviewView, ClientScope } from '@intra/runtime';
 import type { AccessControlStateView, BrowserTabInfo } from '../../shared/ipc-types.ts';
-import { Badge } from '@/components/ui/badge-clean';
-import { Button } from '@/components/ui/button-clean';
-import { toast } from '@/components/ui/toaster-clean';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { toast } from '@/components/ui/toaster';
+import { useI18n } from '@/i18n/index.tsx';
 
 export interface ApprovalPreviewDrawerProps {
   state: AccessControlStateView;
@@ -62,6 +64,19 @@ function renderSanitizedTextWithPills(text: string): React.ReactNode {
   return parts.length > 0 ? parts : text;
 }
 
+function formatLocalizedAfter(entry: RedactionDiffEntry, hiddenToken: string): string {
+  return entry.after.replace(REDACTED_TOKEN_RE, hiddenToken);
+}
+
+function getSpaceDisplayLabel(
+  partition: string | undefined,
+  t: ReturnType<typeof useI18n>['t'],
+): string {
+  if (partition === 'persist:intra-prod') return t('spaces.prod.label');
+  if (partition === 'persist:intra-staging') return t('spaces.staging.label');
+  return t('spaces.browsing.label');
+}
+
 /**
  * Section 3.3 Approval Preview Card & Explicit Client Pairing Confirmation.
  * Always expands 100% of actual sanitized payload fields before "仅允许本次" (`approveOnce`).
@@ -74,12 +89,32 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
   const [editingFields, setEditingFields] = useState(false);
   const [livePreview, setLivePreview] = useState<CandidatePreviewView | null>(state.activePreview);
   const [busy, setBusy] = useState(false);
+  const [allowActionsByPairing, setAllowActionsByPairing] = useState<Record<string, boolean>>({});
+  const { locale, t } = useI18n();
 
   const currentReq = state.waitingRequests[0];
   const realTabs = tabs.filter((t) => !t.isNewTab);
+  const selectedTab = realTabs.find(
+    (tab) => tab.id === (livePreview?.tabId ?? activeTabId ?? realTabs[0]?.id),
+  );
   const redactedCount = livePreview?.payload
     ? countRedactedTokens(livePreview.payload.fieldItems)
     : 0;
+  const redactionDiffs = livePreview?.redactionDiffs ?? [];
+  const contextLines = livePreview?.payload
+    ? livePreview.payload.fieldItems
+        .filter((f) => {
+          const val = f.value.trim();
+          return (
+            val.length > 0 &&
+            val.length <= 72 &&
+            !val.includes('\n') &&
+            !val.includes('[REDACTED')
+          );
+        })
+        .slice(0, 3)
+        .map((f) => `${f.label}: ${f.value.trim()}`)
+    : [];
 
   useEffect(() => {
     setLivePreview(state.activePreview);
@@ -120,7 +155,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
     const currentSet = new Set(livePreview.selectedFieldKeys);
     if (currentSet.has(fieldKey)) {
       if (currentSet.size <= 1) {
-        toast('至少需保留 1 个交付字段，或直接点击拒绝');
+        toast(t('approval.minOneFieldToast'));
         return;
       }
       currentSet.delete(fieldKey);
@@ -143,14 +178,18 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
       );
       if (!res.ok) {
         if (res.preview) setLivePreview(res.preview);
-        toast('页面记录或内容已发生变化，旧预览已失效，请重新生成预览后再确认');
+        toast(t('approval.staleApproveToast'));
         return;
       }
       if (livePreview.tabId) {
         void window.intra.tabs.setAirlockOverlay(livePreview.tabId, 'clear');
       }
       setEditingFields(false);
-      toast.success(`已锁定本次快照（证据 ${livePreview.payload?.evidenceId ?? 'E1'}），仅允许单次消费`);
+      toast.success(
+        t('approval.approvedLockedToast', {
+          evidenceId: livePreview.payload?.evidenceId ?? 'E1',
+        }),
+      );
     } finally {
       setBusy(false);
     }
@@ -163,7 +202,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
     }
     await window.intra.accessControl.rejectOrStop(currentReq.requestId, 'rejected');
     setEditingFields(false);
-    toast('已拒绝本次读取请求并清空内存待发快照');
+    toast(t('approval.rejectedToast'));
   };
 
   // Fast 3-second keyboard approval shortcuts (`⌘↩` approve once, `Esc` reject)
@@ -190,6 +229,14 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [currentReq, livePreview, busy]);
 
+  if (
+    state.pendingPairings.length === 0 &&
+    (state.lockedRequests?.length ?? 0) === 0 &&
+    !currentReq
+  ) {
+    return null;
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {/* 1. Explicit First-Connection Client Pairing Prompt (`T13`) */}
@@ -197,11 +244,11 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
         <div
           key={pair.pairingId}
           style={{
-            padding: 13,
+            padding: 14,
             borderRadius: 12,
-            border: '1px solid var(--border)',
+            border: 'none',
             background: 'var(--surface-elevated, #ffffff)',
-            boxShadow: '0 6px 20px -8px rgba(15, 23, 42, 0.12)',
+            boxShadow: '0 0 0 0.5px rgba(9, 9, 11, 0.09), 0 8px 24px -10px rgba(9, 9, 11, 0.1)',
             display: 'flex',
             flexDirection: 'column',
             gap: 8,
@@ -209,32 +256,105 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: 13, fontWeight: 700 }}>
-              {pair.requestedLabel} 请求连接 Intra
+              {t('approval.pairTitle', { label: pair.requestedLabel })}
             </span>
-            <Badge>首次连接</Badge>
+            <Badge>{t('approval.pairFirstBadge')}</Badge>
           </div>
           <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
-            同意后仅建立连接（可随时断开），不会自动允许它查看任何网页。
+            {t('approval.pairDesc')}
           </div>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '7px 10px',
+              borderRadius: 8,
+              background: 'rgba(16, 185, 129, 0.08)',
+              border: '1px solid rgba(16, 185, 129, 0.28)',
+              fontSize: 11.5,
+            }}
+          >
+            <span style={{ fontWeight: 600, color: '#065f46' }}>{t('perm.readAirlock')}</span>
+            <code
+              className="muted"
+              style={{ fontSize: 10.5, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}
+            >
+              read_airlock
+            </code>
+          </div>
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 8,
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'rgba(9, 9, 11, 0.03)',
+              border: '1px solid rgba(9, 9, 11, 0.08)',
+              fontSize: 11.5,
+              lineHeight: 1.45,
+              cursor: 'pointer',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(allowActionsByPairing[pair.pairingId])}
+              onChange={(e) =>
+                setAllowActionsByPairing((prev) => ({
+                  ...prev,
+                  [pair.pairingId]: e.target.checked,
+                }))
+              }
+              style={{ marginTop: 2 }}
+            />
+            <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontWeight: 600 }}>{t('approval.pairScopeActionsLabel')}</span>
+              <span className="muted" style={{ fontSize: 11 }}>
+                {t('approval.pairScopeReadOnlyHint')}
+              </span>
+            </span>
+          </label>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <Button
               size="sm"
               variant="secondary"
-              onClick={() => void window.intra.accessControl.confirmPairing(pair.pairingId, false)}
+              onClick={() => {
+                setAllowActionsByPairing((prev) => {
+                  const next = { ...prev };
+                  delete next[pair.pairingId];
+                  return next;
+                });
+                void window.intra.accessControl.confirmPairing(pair.pairingId, false);
+              }}
             >
-              拒绝
+              {t('common.reject')}
             </Button>
             <Button
               size="sm"
               variant="primary"
               onClick={async () => {
-                const res = await window.intra.accessControl.confirmPairing(pair.pairingId, true);
+                const allowActions = Boolean(allowActionsByPairing[pair.pairingId]);
+                const scopes: ClientScope[] = allowActions
+                  ? ['read_airlock', 'browser_actions']
+                  : ['read_airlock'];
+                setAllowActionsByPairing((prev) => {
+                  const next = { ...prev };
+                  delete next[pair.pairingId];
+                  return next;
+                });
+                const res = await window.intra.accessControl.confirmPairing(
+                  pair.pairingId,
+                  true,
+                  scopes,
+                );
                 if (res.approved) {
-                  toast.success(`已连接 ${pair.requestedLabel}`);
+                  toast.success(t('approval.pairConnectedToast', { label: pair.requestedLabel }));
                 }
               }}
             >
-              允许连接
+              {t('approval.pairAllow')}
             </Button>
           </div>
         </div>
@@ -246,9 +366,10 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
           key={locked.requestId}
           style={{
             padding: '10px 12px',
-            borderRadius: 11,
-            border: '1px solid rgba(16, 185, 129, 0.45)',
-            background: 'rgba(16, 185, 129, 0.08)',
+            borderRadius: 10,
+            border: 'none',
+            boxShadow: 'inset 0 0 0 0.5px rgba(16, 185, 129, 0.35)',
+            background: 'rgba(16, 185, 129, 0.07)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
@@ -257,18 +378,19 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
           }}
         >
           <div>
-            <strong>已同意发送 ({locked.evidenceId ?? 'E1'})</strong> · 等待 {locked.clientLabel} 读取
+            <strong>{t('approval.lockedTitle', { evidenceId: locked.evidenceId ?? 'E1' })}</strong> ·{' '}
+            {t('approval.lockedWaiting', { client: locked.clientLabel })}
           </div>
           <Button
             size="sm"
             variant="secondary"
             onClick={async () => {
               await window.intra.accessControl.rejectOrStop(locked.requestId, 'cancelled');
-              toast('已撤销本次发送并清除待发内容');
+              toast(t('approval.lockedRevokedToast'));
             }}
           >
             <Square size={11} />
-            <span>撤销</span>
+            <span>{t('common.revoke')}</span>
           </Button>
         </div>
       ))}
@@ -278,10 +400,10 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
         <div
           style={{
             padding: 14,
-            borderRadius: 13,
-            border: '1.5px solid #0284c7',
+            borderRadius: 12,
+            border: 'none',
             background: 'var(--surface-elevated, #ffffff)',
-            boxShadow: '0 10px 28px -10px rgba(2, 132, 199, 0.18)',
+            boxShadow: '0 0 0 0.5px rgba(9, 9, 11, 0.1), 0 10px 28px -10px rgba(9, 9, 11, 0.12)',
             display: 'flex',
             flexDirection: 'column',
             gap: 10,
@@ -289,21 +411,23 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ fontSize: 13.5, fontWeight: 700 }}>
-                {currentReq.clientLabel} 想查看当前页面
+              <span style={{ fontSize: 13.5, fontWeight: 700, letterSpacing: '-0.01em' }}>
+                {t('approval.requestTitle', { client: currentReq.clientLabel })}
               </span>
-              <ShieldAlert size={15} style={{ color: '#0284c7', flexShrink: 0 }} />
+              <ShieldAlert size={15} style={{ color: '#18181b', flexShrink: 0 }} />
             </div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span className="muted" style={{ fontSize: 11.5 }}>
-                仅本次有效 · 发完即清除
+                {t('approval.requestMeta')}
               </span>
               <button
                 type="button"
+                title={t('perm.humanTakeover')}
+                aria-label={t('perm.humanTakeover')}
                 onClick={async () => {
                   await window.intra.accessControl.pauseForLogin(currentReq.requestId);
                   setLivePreview(null);
-                  toast('已暂停读取，请在左侧完成登录后重新确认');
+                  toast(t('approval.loginPausedToast'));
                 }}
                 style={{
                   border: 'none',
@@ -318,7 +442,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                 }}
               >
                 <KeyRound size={11.5} />
-                <span>我来登录</span>
+                <span>{t('approval.iWillLogin')}</span>
               </button>
             </div>
           </div>
@@ -334,12 +458,12 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                   setTimeout(() => void handleRefreshPreview(tab.id), 350);
                 }}
               >
-                打开模拟内部报错页 (E-1842)
+                {t('approval.openSampleError')}
               </Button>
             ) : (
               <>
                 <select
-                  aria-label="选择要提取的标签页"
+                  aria-label={t('approval.selectTabAria')}
                   value={livePreview?.tabId ?? activeTabId ?? realTabs[0]?.id ?? ''}
                   onChange={(e) => void handleRefreshPreview(e.target.value)}
                   style={{
@@ -374,24 +498,100 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
             )}
           </div>
 
-          {/* Metadata header */}
+          {/* 5-Question Decision Summary Card */}
           <div
             style={{
-              fontSize: 12,
-              display: 'grid',
-              gridTemplateColumns: '48px 1fr',
-              rowGap: 4,
-              padding: '8px 10px',
-              borderRadius: 8,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              padding: '9px 11px',
+              borderRadius: 9,
               background: 'rgba(15, 23, 42, 0.035)',
+              border: '1px solid rgba(15, 23, 42, 0.07)',
             }}
           >
-            <span className="muted">来源</span>
-            <span style={{ fontWeight: 600 }}>
-              {livePreview?.payload?.source ?? '请选择并加载目标报错详情页'}
-            </span>
-            <span className="muted">任务</span>
-            <span>{currentReq.purpose}</span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '2px 7px',
+                  borderRadius: 999,
+                  background: 'rgba(16, 185, 129, 0.12)',
+                  color: '#065f46',
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                }}
+              >
+                <ShieldCheck size={11} />
+                <span>{t('perm.readAirlock')}</span>
+              </span>
+            </div>
+
+            <div
+              style={{
+                fontSize: 11.5,
+                display: 'grid',
+                gridTemplateColumns: '86px 1fr',
+                columnGap: 8,
+                rowGap: 5,
+                lineHeight: 1.45,
+              }}
+            >
+              <span className="muted">{t('approval.qWho')}</span>
+              <span style={{ fontWeight: 600 }}>
+                {t('approval.qWhoPaired', { client: currentReq.clientLabel })}
+              </span>
+
+              <span className="muted">{t('approval.qWhy')}</span>
+              <span>{currentReq.purpose}</span>
+
+              <span className="muted">{t('approval.qPage')}</span>
+              <span style={{ fontWeight: 600, wordBreak: 'break-word' }}>
+                {getSpaceDisplayLabel(selectedTab?.partition, t)} ·{' '}
+                {livePreview?.anchor?.recordId || selectedTab?.title || t('approval.sourcePlaceholder')}
+              </span>
+
+              <span className="muted">{t('approval.qPayload')}</span>
+              <span>
+                {livePreview?.payload
+                  ? t('approval.qPayloadValue', { count: livePreview.payload.fieldItems.length })
+                  : t('approval.sourcePlaceholder')}
+              </span>
+
+              <span className="muted">{t('approval.qDuration')}</span>
+              <span style={{ fontWeight: 600, color: '#0f766e' }}>
+                {t('approval.qDurationValue')}
+              </span>
+            </div>
+
+            <details style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
+                {t('approval.techDetailsSummary')}
+              </summary>
+              <div
+                style={{
+                  marginTop: 5,
+                  paddingTop: 5,
+                  borderTop: '1px dashed var(--border)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2,
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  fontSize: 10.5,
+                }}
+              >
+                <span>
+                  {t('approval.techScopeLabel')}: read_airlock
+                </span>
+                {livePreview?.profileId && <span>profile: {livePreview.profileId}</span>}
+                {livePreview?.payload?.evidenceId && (
+                  <span>evidenceId: {livePreview.payload.evidenceId}</span>
+                )}
+                {livePreview?.previewHash && <span>previewHash: {livePreview.previewHash}</span>}
+              </div>
+            </details>
           </div>
 
           {/* Login Takeover Paused Notice (Sprint 4.1: no auto-renewal, forces fresh preview) */}
@@ -410,8 +610,8 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               }}
             >
               <span>
-                <strong>登录期间已暂停采集：</strong>
-                旧快照已清空。请在左侧网页完成企业登录/验证并停留在目标报错页后，点击下方重新提取完整预览（不会自动放行旧授权）。
+                <strong>{t('approval.loginPausedHeading')}</strong>
+                {t('approval.loginPausedBody')}
               </span>
               {realTabs[0] && (
                 <div>
@@ -422,7 +622,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                       void handleRefreshPreview(activeTabId ?? realTabs[0]!.id)
                     }
                   >
-                    已完成登录，重新提取预览
+                    {t('approval.loginDoneRefresh')}
                   </Button>
                 </div>
               )}
@@ -451,14 +651,14 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               <span>
                 <strong>
                   {livePreview.policyBlocked
-                    ? '安全规则已禁止 AI 读取此网页：'
+                    ? t('approval.errPolicyHeading')
                     : livePreview.extractionError.code === 'MISSING_IDENTITY_ANCHOR'
-                      ? '这个网页没有固定格式：'
-                      : '已暂停读取：'}
+                      ? t('approval.errNoTemplateHeading')
+                      : t('approval.errPausedHeading')}
                 </strong>
                 {livePreview.extractionError.code === 'MISSING_IDENTITY_ANCHOR' &&
                 !livePreview.policyBlocked
-                  ? '你可以用鼠标选中想给 AI 看的文字，或直接提取正文区。'
+                  ? t('approval.errNoTemplateBody')
                   : livePreview.extractionError.message}
               </span>
               {livePreview.extractionError.code === 'MISSING_IDENTITY_ANCHOR' &&
@@ -476,7 +676,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                         )
                       }
                     >
-                      发送我选中的文字
+                      {t('approval.extractSelection')}
                     </Button>
                     <Button
                       size="sm"
@@ -489,7 +689,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                         )
                       }
                     >
-                      自动提取页面正文
+                      {t('approval.extractLandmark')}
                     </Button>
                   </div>
                 )}
@@ -511,8 +711,8 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               }}
             >
               <span>
-                <strong>⚠ 旧预览已失效：</strong>
-                {livePreview.staleReason ?? '页面内容已变化，请重新生成预览。'}
+                <strong>{t('approval.staleHeading')}</strong>
+                {livePreview.staleReason ?? t('approval.staleDefaultReason')}
               </span>
               <div>
                 <Button
@@ -520,7 +720,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                   variant="secondary"
                   onClick={() => void handleRefreshPreview(livePreview.tabId)}
                 >
-                  重新生成预览
+                  {t('approval.regeneratePreview')}
                 </Button>
               </div>
             </div>
@@ -538,14 +738,14 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                 lineHeight: 1.5,
               }}
             >
-              <strong>⚠ 发现疑似密码或密钥：</strong>
+              <strong>{t('approval.suspiciousHeading')}</strong>
               {livePreview.suspiciousSpans
                 .map(
                   (s) =>
-                    `${s.fieldLabel} (${s.maskedPreview}${s.entropy !== undefined ? `, 熵 ${s.entropy}` : ''})`,
+                    `${s.fieldLabel} (${s.maskedPreview}${s.entropy !== undefined ? `, ${t('approval.suspiciousEntropy', { entropy: s.entropy })}` : ''})`,
                 )
-                .join('、')}
-              。建议核对后再发，或点「选择内容」取消勾选。
+                .join(locale === 'en' ? ', ' : '、')}
+              {t('approval.suspiciousTail')}
             </div>
           )}
 
@@ -561,8 +761,8 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                 lineHeight: 1.5,
               }}
             >
-              <strong>⚠ 页面中夹杂了试图操控 AI 的可疑文字：</strong>
-              已自动转为普通文本，不会生效。
+              <strong>{t('approval.injectionHeading')}</strong>
+              {t('approval.injectionBody')}
             </div>
           )}
 
@@ -585,7 +785,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                     fontWeight: 600,
                   }}
                 >
-                  <span>✓ 第二遍脱敏已自动拦截 {redactedCount} 处敏感项</span>
+                  <span>{t('approval.redactedCount', { count: redactedCount })}</span>
                 </div>
               )}
 
@@ -598,7 +798,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                   }}
                 >
                   <span style={{ fontSize: 12, fontWeight: 700 }}>
-                    即将发给 {currentReq.clientLabel} 的内容
+                    {t('approval.previewTitle', { client: currentReq.clientLabel })}
                   </span>
                   <button
                     type="button"
@@ -616,7 +816,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                     }}
                   >
                     <SlidersHorizontal size={11.5} />
-                    <span>{editingFields ? '完成' : '选择内容'}</span>
+                    <span>{editingFields ? t('common.done') : t('approval.editFields')}</span>
                   </button>
                 </div>
 
@@ -650,7 +850,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                               type="checkbox"
                               checked={checked}
                               onChange={() => void handleToggleField(f.key)}
-                              aria-label={`勾选字段 ${f.label}`}
+                              aria-label={t('approval.fieldCheckboxAria', { label: f.label })}
                             />
                           )}
                           <span className="muted" style={{ fontWeight: 600 }}>
@@ -683,7 +883,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                     }}
                   >
                     <span className="muted" style={{ fontWeight: 600 }}>
-                      来源标记
+                      {t('approval.evidenceIdLabel')}
                     </span>
                     <span style={{ fontWeight: 600 }}>{livePreview.payload.evidenceId}</span>
                   </div>
@@ -692,26 +892,144 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
 
               <div style={{ fontSize: 11.5, lineHeight: 1.5 }}>
                 <span className="muted" style={{ fontWeight: 600 }}>
-                  已自动隐藏：
+                  {t('approval.excludedLabel')}
                 </span>{' '}
-                <span>{livePreview.payload.excludedCategories.join('、')}</span>
+                <span>{livePreview.payload.excludedCategories.join(locale === 'en' ? ', ' : '、')}</span>
               </div>
+
+              {/* Masked Redaction Diff View */}
+              {redactionDiffs.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontSize: 12, fontWeight: 700 }}>{t('approval.diffTitle')}</span>
+                    <span
+                      style={{
+                        padding: '1px 7px',
+                        borderRadius: 999,
+                        background: 'rgba(16, 185, 129, 0.12)',
+                        color: '#047857',
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {t('approval.diffProtectedBadge', { count: redactionDiffs.length })}
+                    </span>
+                  </div>
+
+                  <div
+                    style={{
+                      border: '1px solid var(--border)',
+                      borderRadius: 9,
+                      background: 'rgba(15, 23, 42, 0.025)',
+                      maxHeight: 280,
+                      overflowY: 'auto',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                      fontSize: 11,
+                      lineHeight: 1.55,
+                      padding: '6px 0',
+                    }}
+                  >
+                    {contextLines.map((line, idx) => (
+                      <div
+                        key={`ctx_${idx}`}
+                        style={{
+                          padding: '1px 10px',
+                          color: 'var(--text-secondary)',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {'  '}
+                        {line}
+                      </div>
+                    ))}
+                    {redactionDiffs.map((entry) => (
+                      <div key={entry.id} style={{ marginTop: 4 }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            padding: '1px 10px',
+                            background: 'rgba(239, 68, 68, 0.09)',
+                            color: '#991b1b',
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          <span>- {entry.maskedBefore}</span>
+                          <span
+                            style={{
+                              flexShrink: 0,
+                              fontSize: 9.5,
+                              opacity: 0.75,
+                              fontFamily: 'inherit',
+                            }}
+                          >
+                            {entry.source === 'inline_value'
+                              ? t('approval.diffInlineTag')
+                              : t('approval.diffZoneTag')}
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            padding: '1px 10px',
+                            background: 'rgba(16, 185, 129, 0.1)',
+                            color: '#065f46',
+                            wordBreak: 'break-word',
+                          }}
+                        >
+                          + {formatLocalizedAfter(entry, t('approval.diffHiddenToken'))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="muted" style={{ fontSize: 10.5, lineHeight: 1.4 }}>
+                    {t('approval.diffMaskFootnote')}
+                  </div>
+                </div>
+              )}
 
               {livePreview.payload.missingFields.length > 0 && (
                 <div className="muted" style={{ fontSize: 11.5 }}>
-                  页面未包含可选字段：{livePreview.payload.missingFields.join('、')}
+                  {t('approval.missingFields', {
+                    fields: livePreview.payload.missingFields.join(locale === 'en' ? ', ' : '、'),
+                  })}
                 </div>
               )}
             </>
           )}
 
-          <div className="muted" style={{ fontSize: 11, lineHeight: 1.45 }}>
-            同意后内容将发给 AI 工具处理；之后撤销只能阻止后续查看，无法撤回已发出的内容。
+          {/* Explicit External Model Data Destination Box */}
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: 9,
+              border: '1px solid rgba(2, 132, 199, 0.25)',
+              background: 'rgba(2, 132, 199, 0.055)',
+              fontSize: 11,
+              lineHeight: 1.5,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+            }}
+          >
+            <strong style={{ color: '#0369a1', fontSize: 11.5 }}>{t('approval.destTitle')}</strong>
+            <span style={{ color: 'var(--text-secondary)' }}>
+              {t('approval.destExternalBody', { client: currentReq.clientLabel })}
+            </span>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <Button size="sm" variant="secondary" onClick={() => void handleReject()}>
-              拒绝 (Esc)
+              {t('approval.rejectShortcut')}
             </Button>
             <Button
               size="sm"
@@ -725,7 +1043,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               onClick={() => void handleApproveOnce()}
             >
               <Check size={13} />
-              <span>同意本次发送 (⌘↩)</span>
+              <span>{t('approval.approveShortcut')}</span>
             </Button>
           </div>
         </div>

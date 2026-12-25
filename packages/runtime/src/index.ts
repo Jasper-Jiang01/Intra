@@ -2,6 +2,7 @@ export * from './types.ts';
 export * from './store.ts';
 export * from './sqlite-store.ts';
 export * from './service.ts';
+export * from './lineage-graph.ts';
 export * from './ephemeral-broker.ts';
 export * from './agent-session.ts';
 export * from './ipc-server.ts';

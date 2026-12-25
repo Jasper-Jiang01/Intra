@@ -143,6 +143,31 @@ export interface SuspiciousSpan {
   entropy?: number;
 }
 
+export type RedactionDiffCategory =
+  | 'authorization'
+  | 'cookie'
+  | 'api_key'
+  | 'email'
+  | 'phone'
+  | 'jwt'
+  | 'card'
+  | 'private_key'
+  | 'url_credential'
+  | 'sensitive_json'
+  | 'session_taint'
+  | 'excluded_zone';
+
+export interface RedactionDiffEntry {
+  id: string;
+  category: RedactionDiffCategory;
+  label: string;
+  fieldKey?: string;
+  fieldLabel?: string;
+  maskedBefore: string;
+  after: string;
+  source: 'inline_value' | 'excluded_zone';
+}
+
 export interface ErrorRecordExtractionSuccess {
   ok: true;
   profileId: string;
@@ -155,6 +180,7 @@ export interface ErrorRecordExtractionSuccess {
   quoteAnchorText: string;
   capturedAt: string;
   suspiciousSpans?: SuspiciousSpan[];
+  redactionDiffs?: RedactionDiffEntry[];
 }
 
 export interface ErrorRecordExtractionFailure {
@@ -413,6 +439,324 @@ export function detectSuspiciousSpans(fields: readonly SanitizedFieldEntry[]): S
     }
   }
   return spans;
+}
+
+const MAX_REDACTION_DIFFS = 12;
+
+function maskTokenPrefix(token: string): string {
+  if (/^github_pat_/i.test(token)) return 'github_pat_••••••';
+  if (/^(ghp|gho|ghu|ghs|ghr)_/i.test(token)) return `${token.slice(0, 4)}••••••`;
+  if (/^sk[-_]/i.test(token)) return 'sk-••••••';
+  if (/^AKIA/i.test(token)) return 'AKIA••••••';
+  if (/^xox[baprs]-/i.test(token)) return `${token.slice(0, 5)}••••••`;
+  return '••••••';
+}
+
+function maskEmailPreview(rawEmail: string): string {
+  const atIdx = rawEmail.indexOf('@');
+  if (atIdx <= 0) return '•••@••••••';
+  const local = rawEmail.slice(0, atIdx);
+  const domain = rawEmail.slice(atIdx + 1);
+  if (local.length <= 1) return `•@${domain}`;
+  return `${local[0]}•••@${domain}`;
+}
+
+function maskPhonePreview(rawPhone: string): string {
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length < 11) return '••• •••• ••••';
+  const core = digits.slice(-11);
+  return `${core.slice(0, 3)}••••${core.slice(-2)}`;
+}
+
+/**
+ * Extracts strictly masked before/after redaction diffs from raw text for local preview UI.
+ * Never returns or persists unmasked raw secret values.
+ */
+export function extractMaskedRedactionDiffs(
+  rawValue: string,
+  options?: {
+    fieldKey?: string;
+    fieldLabel?: string;
+    sessionTaints?: readonly string[];
+  },
+): RedactionDiffEntry[] {
+  if (!rawValue) return [];
+  const text = stripZeroWidthChars(rawValue);
+  const entries: RedactionDiffEntry[] = [];
+  const seen = new Set<string>();
+  const rawSecrets: string[] = [];
+
+  const pushDiff = (
+    category: RedactionDiffCategory,
+    label: string,
+    maskedBeforeRaw: string,
+    after: string,
+    rawSecret?: string,
+  ) => {
+    if (entries.length >= MAX_REDACTION_DIFFS) return;
+    if (rawSecret && rawSecret.trim().length >= 6) {
+      rawSecrets.push(rawSecret.trim());
+    }
+    let maskedBefore = maskedBeforeRaw;
+    if (rawSecret && rawSecret.trim().length >= 6 && maskedBefore.includes(rawSecret.trim())) {
+      maskedBefore = `${label}: ••••••••••`;
+    }
+    const dedupeKey = `${category}:${label}:${maskedBefore}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    entries.push({
+      id: `diff_${entries.length + 1}_${category}`,
+      category,
+      label,
+      ...(options?.fieldKey ? { fieldKey: options.fieldKey } : {}),
+      ...(options?.fieldLabel ? { fieldLabel: options.fieldLabel } : {}),
+      maskedBefore,
+      after,
+      source: 'inline_value',
+    });
+  };
+
+  // 1. Authorization / Proxy-Authorization headers (track ranges so standalone Bearer does not duplicate)
+  const authRanges: Array<[number, number]> = [];
+  const authHeaderRe =
+    /\b(Authorization|Proxy-Authorization)\s*(?:[:=]|\|)\s*(Bearer|Basic|Token|Digest)?\s*([^\s,;'"|\n]+)/gi;
+  for (const m of text.matchAll(authHeaderRe)) {
+    const header = m[1] ?? 'Authorization';
+    const scheme = m[2] ? `${m[2]} ` : '';
+    const secretVal = m[3] ?? '';
+    if (!secretVal || secretVal.includes('[REDACTED')) continue;
+    const start = m.index ?? 0;
+    authRanges.push([start, start + m[0].length]);
+    pushDiff(
+      'authorization',
+      header,
+      `${header}: ${scheme}••••••••••`,
+      `${header}: [REDACTED]`,
+      secretVal,
+    );
+  }
+
+  // 2. Standalone Bearer tokens outside Authorization header matches
+  const bearerRe = /\bBearer\s+([A-Za-z0-9._\-~+/=]{8,})\b/g;
+  for (const m of text.matchAll(bearerRe)) {
+    const start = m.index ?? 0;
+    if (authRanges.some(([s, e]) => start >= s && start < e)) continue;
+    const secretVal = m[1] ?? '';
+    if (!secretVal || secretVal.includes('[REDACTED')) continue;
+    pushDiff('authorization', 'Bearer', 'Bearer ••••••••••', 'Bearer [REDACTED]', secretVal);
+  }
+
+  // 3. Cookie / Set-Cookie headers
+  const cookieRe = /\b(Cookie|Set-Cookie)\s*(?:[:=]|\|)\s*([^\n]+)/gi;
+  for (const m of text.matchAll(cookieRe)) {
+    const header = m[1] ?? 'Cookie';
+    const secretVal = (m[2] ?? '').trim();
+    if (!secretVal || secretVal.includes('[REDACTED')) continue;
+    pushDiff('cookie', header, `${header}: ••••••••••`, `${header}: [REDACTED]`, secretVal);
+  }
+
+  // 4. PEM private key blocks
+  const pemRe = /-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+  for (const m of text.matchAll(pemRe)) {
+    const keyHeader = m[1] ?? 'PRIVATE KEY';
+    pushDiff(
+      'private_key',
+      'Private Key',
+      `-----BEGIN ${keyHeader}----- ••••••`,
+      '[REDACTED_PRIVATE_KEY]',
+      m[0],
+    );
+  }
+
+  // 5. Embedded URL / DSN credentials
+  const urlCredRe =
+    /\b((?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|ftp):\/\/)([^\/\s:@'"]+):([^\/\s@'"]+)@/gi;
+  for (const m of text.matchAll(urlCredRe)) {
+    const scheme = m[1] ?? 'https://';
+    const user = m[2] ?? 'user';
+    const pass = m[3] ?? '';
+    if (!pass || pass.includes('[REDACTED')) continue;
+    const safeUser = user.length > 16 ? `${user.slice(0, 4)}•••` : user;
+    pushDiff(
+      'url_credential',
+      'URL Credential',
+      `${scheme}${safeUser}:••••••@`,
+      `${scheme}${safeUser}:[REDACTED]@`,
+      pass,
+    );
+  }
+
+  // 6. Explicit API key / token / secret / password assignments
+  const kvSecretRe =
+    /\b(X-API-Key|X-Auth-Token|X-Access-Token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret[-_]?key|private[-_]?key|session[-_]?id|csrf(?:[-_]?token)?|password|passwd)\s*(?:[:=]|\|)\s*['"]?([A-Za-z0-9_\-./+=]{6,})['"]?/gi;
+  for (const m of text.matchAll(kvSecretRe)) {
+    const key = m[1] ?? 'API Key';
+    const secretVal = m[2] ?? '';
+    if (!secretVal || secretVal.includes('[REDACTED')) continue;
+    pushDiff('api_key', key, `${key}: ••••••••••`, `${key}: [REDACTED]`, secretVal);
+  }
+
+  // 7. Sensitive JSON raw-body keys
+  const jsonKeyRe =
+    /(?:\\"|")(password|passwd|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|api_key|apiKey|secret_key|secretKey|private_key|privateKey|authorization|cookie|cardPan|card_number|cardNumber|cvv)(?:\\"|")\s*:\s*(?:\\"([^\\"]+)\\"|"([^"]+)")/gi;
+  for (const m of text.matchAll(jsonKeyRe)) {
+    const key = m[1] ?? 'secret';
+    const secretVal = m[2] ?? m[3] ?? '';
+    if (!secretVal || secretVal.includes('[REDACTED')) continue;
+    pushDiff(
+      'sensitive_json',
+      key,
+      `"${key}": "••••••••"`,
+      `"${key}": "[REDACTED]"`,
+      secretVal,
+    );
+  }
+
+  // 8. JWT tokens
+  const jwtRe = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+  for (const m of text.matchAll(jwtRe)) {
+    pushDiff('jwt', 'JWT', 'eyJ••••••.••••••.••••••', '[REDACTED_JWT]', m[0]);
+  }
+
+  // 9. High-entropy known token prefixes (GitHub PAT, OpenAI/Anthropic/Stripe/AWS/Slack)
+  const knownTokenRe =
+    /\b(?:github_pat_[A-Za-z0-9_]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|sk[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{12,})\b/g;
+  for (const m of text.matchAll(knownTokenRe)) {
+    const tok = m[0];
+    const isGh = /^gh|^github_pat_/i.test(tok);
+    pushDiff(
+      'api_key',
+      isGh ? 'Token' : 'API Key',
+      maskTokenPrefix(tok),
+      isGh ? '[REDACTED_TOKEN]' : '[REDACTED_KEY]',
+      tok,
+    );
+  }
+
+  // 10. Luhn payment card numbers
+  const cardRe = /(?<![A-Za-z0-9_])(?:\d[ -]?){12,18}\d(?![A-Za-z0-9_])/g;
+  for (const m of text.matchAll(cardRe)) {
+    const match = m[0];
+    const digits = match.replace(/[ -]/g, '');
+    if (digits.length < 13 || digits.length > 19) continue;
+    const isCard =
+      digits.length >= 16
+        ? passesLuhn(digits) || digits.startsWith('62')
+        : passesLuhn(digits) &&
+          (/[ -]/.test(match) || /^(?:4|3[47]|5[1-5])/.test(digits));
+    if (!isCard) continue;
+    pushDiff('card', 'Card', `•••• •••• •••• ${digits.slice(-4)}`, '[REDACTED_CARD]', match);
+  }
+
+  // 11. Emails
+  const emailRe = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+  for (const m of text.matchAll(emailRe)) {
+    const rawEmail = m[0];
+    pushDiff('email', 'Email', `Email: ${maskEmailPreview(rawEmail)}`, 'Email: [REDACTED_EMAIL]', rawEmail);
+  }
+
+  // 12. Phone numbers
+  const phoneRe = /(?:\+?86[-\s]?)?1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}\b/g;
+  for (const m of text.matchAll(phoneRe)) {
+    const rawPhone = m[0];
+    pushDiff('phone', 'Phone', `Phone: ${maskPhonePreview(rawPhone)}`, 'Phone: [REDACTED_PHONE]', rawPhone);
+  }
+
+  // 13. Active session taint hits
+  const taintVariants = expandTaintVariants(options?.sessionTaints);
+  for (const variant of taintVariants) {
+    if (text.includes(variant)) {
+      pushDiff(
+        'session_taint',
+        'Session Secret',
+        'Session Secret: ••••••••••',
+        '[REDACTED_SESSION_TAINT]',
+        variant,
+      );
+      break;
+    }
+  }
+
+  // Final defense-in-depth scrub: ensure no raw secret substring ever leaks into maskedBefore
+  return entries.map((entry) => {
+    for (const secret of rawSecrets) {
+      if (secret.length >= 6 && entry.maskedBefore.includes(secret)) {
+        return {
+          ...entry,
+          maskedBefore: `${entry.label}: ••••••••••`,
+        };
+      }
+    }
+    return entry;
+  });
+}
+
+/**
+ * Synthesizes masked excluded-zone diff items for default high-risk categories blocked
+ * before field extraction (so reviewers can see what Intra protected at the DOM boundary).
+ */
+export function buildExcludedZoneRedactionDiffs(
+  excludedCategories: readonly string[],
+  existingDiffs: readonly RedactionDiffEntry[],
+): RedactionDiffEntry[] {
+  const existingCats = new Set(existingDiffs.map((d) => d.category));
+  const out: RedactionDiffEntry[] = [];
+  const added = new Set<string>();
+
+  const pushZone = (
+    key: string,
+    category: RedactionDiffCategory,
+    label: string,
+    maskedBefore: string,
+    after: string,
+  ) => {
+    if (added.has(key)) return;
+    added.add(key);
+    out.push({
+      id: `zone_${out.length + 1}_${key}`,
+      category,
+      label,
+      maskedBefore,
+      after,
+      source: 'excluded_zone',
+    });
+  };
+
+  for (const rawCat of excludedCategories) {
+    const cat = rawCat.toLowerCase();
+    if (
+      (cat.includes('authorization') || cat.includes('x-api-key') || rawCat.includes('请求头')) &&
+      !existingCats.has('authorization') &&
+      !existingCats.has('api_key')
+    ) {
+      pushZone(
+        'authorization',
+        'authorization',
+        'Authorization',
+        'Authorization: Bearer ••••••••••',
+        'Authorization: [REDACTED]',
+      );
+    } else if (cat.includes('cookie') && !existingCats.has('cookie')) {
+      pushZone('cookie', 'cookie', 'Cookie', 'Cookie: ••••••••••', 'Cookie: [REDACTED]');
+    } else if ((rawCat.includes('邮箱') || cat.includes('email')) && !existingCats.has('email')) {
+      pushZone('email', 'email', 'Email', 'Email: •••@••••••', 'Email: [REDACTED_EMAIL]');
+    } else if ((rawCat.includes('手机') || cat.includes('phone')) && !existingCats.has('phone')) {
+      pushZone('phone', 'phone', 'Phone', 'Phone: ••• •••• ••••', 'Phone: [REDACTED_PHONE]');
+    } else if (
+      (rawCat.includes('原始请求体') || rawCat.includes('草稿') || cat.includes('raw body')) &&
+      !existingCats.has('sensitive_json')
+    ) {
+      pushZone(
+        'raw_body',
+        'excluded_zone',
+        'Raw Body / Draft',
+        'Request Body / Draft: ••••••••',
+        'Request Body / Draft: [REDACTED]',
+      );
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -1000,6 +1344,17 @@ export function finalizeErrorRecordExtraction(input: {
         .map((l) => l.trim())
         .find((l) => l.length >= 4 && !l.includes('[REDACTED')) ?? cleanTitle;
 
+    const excludedCategories = [...profile.defaultExcludedCategories, '划选区外的整页未授权内容'];
+    const inlineDiffs = extractMaskedRedactionDiffs(raw.selectedText, {
+      fieldKey: 'selectedExcerpt',
+      fieldLabel: '划选片段',
+      sessionTaints: input.sessionTaints,
+    });
+    const redactionDiffs = [
+      ...inlineDiffs,
+      ...buildExcludedZoneRedactionDiffs(excludedCategories, inlineDiffs),
+    ];
+
     return {
       ok: true,
       profileId: 'manual_selection.v1',
@@ -1015,10 +1370,11 @@ export function finalizeErrorRecordExtraction(input: {
       fields: selFields,
       missingFields: [],
       truncatedFields,
-      excludedCategories: [...profile.defaultExcludedCategories, '划选区外的整页未授权内容'],
+      excludedCategories,
       quoteAnchorText: sanitizePayloadValue(firstCleanLine.slice(0, 90), sanitizeOpts),
       capturedAt: new Date().toISOString(),
       suspiciousSpans: detectSuspiciousSpans(selFields),
+      redactionDiffs,
     };
   }
 
@@ -1033,6 +1389,8 @@ export function finalizeErrorRecordExtraction(input: {
   const fields: SanitizedFieldEntry[] = [];
   const missingFields: string[] = [];
   const truncatedFields: string[] = [];
+  const inlineDiffs: RedactionDiffEntry[] = [];
+  const seenDiffKeys = new Set<string>();
 
   for (const rule of profile.fields) {
     const rawVal = raw.rawFields[rule.key]?.trim() ?? '';
@@ -1046,6 +1404,17 @@ export function finalizeErrorRecordExtraction(input: {
         };
       }
       continue;
+    }
+
+    for (const d of extractMaskedRedactionDiffs(rawVal, {
+      fieldKey: rule.key,
+      fieldLabel: rule.label,
+      sessionTaints: input.sessionTaints,
+    })) {
+      const dedupeKey = `${d.category}:${d.label}:${d.maskedBefore}`;
+      if (seenDiffKeys.has(dedupeKey) || inlineDiffs.length >= MAX_REDACTION_DIFFS) continue;
+      seenDiffKeys.add(dedupeKey);
+      inlineDiffs.push({ ...d, id: `diff_${inlineDiffs.length + 1}_${d.category}` });
     }
 
     let sanitized = sanitizePayloadValue(rawVal, sanitizeOpts);
@@ -1079,6 +1448,10 @@ export function finalizeErrorRecordExtraction(input: {
 
   const sourceLabel = sanitizePayloadValue(`内部监控 / ${project} / 记录 ${recordId}`, sanitizeOpts);
   const quoteAnchorText = sanitizePayloadValue(raw.quoteAnchorHint || recordId, sanitizeOpts);
+  const redactionDiffs = [
+    ...inlineDiffs,
+    ...buildExcludedZoneRedactionDiffs(profile.defaultExcludedCategories, inlineDiffs),
+  ];
 
   return {
     ok: true,
@@ -1099,5 +1472,6 @@ export function finalizeErrorRecordExtraction(input: {
     quoteAnchorText,
     capturedAt: new Date().toISOString(),
     suspiciousSpans: detectSuspiciousSpans(fields),
+    redactionDiffs,
   };
 }

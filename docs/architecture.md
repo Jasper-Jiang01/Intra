@@ -33,25 +33,25 @@ flowchart TB
 
 | 包 / 目录 | 职责 | 允许依赖 | 禁止依赖 |
 |---|---|---|---|
-| `packages/permissions` | `Grant` 校验、预算预留/结算、提示注入防线、脱敏审计 | 仅基础类型与标准库 | `electron`、`react`、网络 SDK |
-| `packages/models` | 模型调用统一抽象（BYOK、结构化输出校验、超时/取消、固定 Mock） | `permissions`（预算/脱敏） | `electron`、`react`、`runtime` |
-| `packages/browser-engine` | 浏览器能力接口定义（`captureVisibleText`、`findQuote`、`focusSource`）及 Electron `WebContentsView` 实现 | 仅接口层零依赖；宿主适配子模块可依赖 `electron` | `runtime`、`models` |
-| `packages/runtime` | 核心对象模型、DAG 执行引擎、检查点恢复、确定性规则引擎、SQLite 持久化、事件总线 | `permissions`、`models`、`browser-engine`（仅接口） | `electron`、`react` |
-| `agents/compare-plans` | 首版跨网页选型模板：主 Agent 规划、来源提取 Agent、冲突核验 Agent | `runtime`、`models` | `electron`、`react` |
-| `packages/sdk` | 面向外部调用方的实验性客户端（首版走本机受限 IPC） | 仅共享契约类型 | `electron` 内部实现 |
-| `apps/browser` | Electron 主进程（窗口/会话/IPC 鉴权）+ 工作进程（托管 `runtime`）+ React 可信 UI | 全部上述包 | — |
-| `examples/local-agent-client` | 模拟外部研究 Agent 调用 Intra 的示例程序 | `packages/sdk` | `runtime` 内部实现 |
-| `benchmarks/` | 固定 HTML 定价页样本、T01–T12 验收用例与单/多 Agent 对照评测 | `runtime`、`agents/compare-plans` | `electron` |
+| `packages/permissions` | `Grant` 校验、预算预留/结算、`DeclarativePolicyEngine`（deny-overrides）、`JsonLinesAuditExporter`、提示注入防线 | 仅基础类型与标准库 | `electron`、`react`、网络 SDK |
+| `packages/models` | 模型调用统一抽象（BYOK、结构化输出校验、超时/取消、固定 Mock） | 零依赖 | `electron`、`react`、`runtime` |
+| `packages/browser-engine` | 脱敏 DOM/iframe/ARIA 采集、声明式提取、`SiteProfileRegistry`、`PageRefRegistry`、动作脚本与引文定位 | 仅接口层零依赖 | `runtime`、`models`、`electron` |
+| `packages/runtime` | `EphemeralDeliveryBroker`、`SafeBrowserAgentController`、`TaskService`、SQLite 零正文落盘存储、`LocalIpcServer` | `permissions`、`models`、`browser-engine` | `electron`、`react` |
+| `packages/mcp-server` | 零依赖 stdio MCP 服务（`@intra/mcp`：默认 5 工具 `read_airlock` + 显式开启 5 工具 `browser_actions`）与配对 CLI | 零外部依赖 | `electron`、`react` |
+| `packages/sdk` | 面向外部调用方的本地受限 Unix Socket TypeScript 客户端 | `permissions`、`runtime` | `electron` |
+| `apps/browser` | Electron 主进程（窗口/会话/Isolated World/IPC 鉴权/托管 `runtime`）+ React 可信 UI | 全部上述包 | — |
+| `examples/local-agent-client` / `examples/triage-drill` | 外部 Agent 通过 SDK / MCP 接入 Intra 的可运行演练 | `packages/sdk`、`packages/mcp-server` | `electron` |
+| `benchmarks/` | 固定 HTML 样本、`T01–T41` 契约与安全门禁、`benchmarks/eval-harness` 红队与能力评测 | `runtime`、`browser-engine`、`mcp-server` | `electron` |
 
 ---
 
 ## 3. 进程隔离模型（Desktop）
 
-在 `apps/browser` 中采用三层进程隔离，防止远程网页污染任务系统：
+在 `apps/browser` 中采用两层运行进程 + Isolated World 注入隔离，防止远程网页污染任务系统：
 
-1. **Main Process（主进程）**：管理 `BrowserWindow`、`WebContentsView`、`Session` 分区、系统钥匙串（API Key）与受控本机 IPC 鉴权；执行 `Grant` 的最终宿主校验。
-2. **Runtime Worker Process（独立工作进程）**：运行 `packages/runtime` 与 `agents/*`，管理 SQLite、DAG 调度与模型请求。工作进程**不直接持有**浏览器 Cookie/Session，必须通过受控接口向主进程请求已授权页面的文本快照。
-3. **Renderer Process（可信 UI）**：加载本地 React 界面（地址栏、命令栏、任务标签、任务侧栏、成果视图），只通过受限 `preload` API 与主进程通信。远程网页运行在独立的 `WebContentsView` 沙箱中，与可信 UI 完全隔离。
+1. **Main Process（主进程）**：管理 `BrowserWindow`、`WebContentsView`、`Session` 分区、系统钥匙串（API Key 与配对客户端列表）与受控本机 IPC 鉴权；当前 `packages/runtime`（`EphemeralDeliveryBroker`、`SafeBrowserAgentController`、`TaskService`、`SqliteRuntimeStore`、`LocalIpcServer`）运行在主进程内。*(注：将 `runtime` 拆分为独立 Worker 进程已列入 [开源演进路线图](open-source-roadmap.md)。)*
+2. **Renderer Process（可信 UI）**：加载本地 React 界面（严格 CSP、`sandbox: true`、`contextIsolation: true`），只通过受限 `preload` API 与主进程通信。
+3. **Remote WebContentsView & Isolated World (`worldId = 9471`)**：远程网页运行在独立的 `WebContentsView` 沙箱与 `persist:intra-*` 分区中；所有 DOM 采集、脱敏高亮与受控动作脚本均通过 `executeJavaScriptInIsolatedWorld(...)` 注入，免疫主世界原型链污染。
 
 ---
 

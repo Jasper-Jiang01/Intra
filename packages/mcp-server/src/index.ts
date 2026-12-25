@@ -56,15 +56,36 @@ interface RawIpcEnvelope {
  * SECURITY (v0.1 Section 4.1 & T13): Never reads any silent `defaultToken` from disk.
  * Auth token must be explicitly issued via user-confirmed pairing and passed in `INTRA_AGENT_TOKEN`.
  */
-export function discoverIntraSocketPath(env: NodeJS.ProcessEnv = process.env): string {
+export function discoverIntraSocketPath(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
   if (env['INTRA_SOCKET_PATH']) {
     return env['INTRA_SOCKET_PATH'];
   }
+  if (platform === 'win32') {
+    const rawUser =
+      env['USERNAME'] ||
+      env['USER'] ||
+      (() => {
+        try {
+          return os.userInfo().username;
+        } catch {
+          return 'local';
+        }
+      })();
+    const userSlug = rawUser.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'local';
+    return `\\\\.\\pipe\\intra-runtime-${userSlug}`;
+  }
   const home = os.homedir();
+  const xdgRuntime = env['XDG_RUNTIME_DIR'];
   const candidateSockets = [
+    ...(xdgRuntime ? [path.join(xdgRuntime, 'intra-runtime.sock')] : []),
     path.join(home, 'Library', 'Application Support', '@intra', 'browser', 'intra-runtime.sock'),
     path.join(home, 'Library', 'Application Support', 'Intra', 'intra-runtime.sock'),
     path.join(home, 'Library', 'Application Support', 'Electron', 'intra-runtime.sock'),
+    path.join(home, '.config', '@intra', 'browser', 'intra-runtime.sock'),
+    path.join(home, '.config', 'Intra', 'intra-runtime.sock'),
   ];
   for (const sock of candidateSockets) {
     if (existsSync(sock)) return sock;
@@ -81,15 +102,36 @@ export const INTRA_MCP_TOOLS: McpToolDefinition[] = INTRA_TOOL_SCHEMA.map(
 );
 
 export * from './schema.ts';
+export * from './cli-runner.ts';
 
-export function sendRawUnixSocketRpc(socketPath: string, jsonLine: string): Promise<string> {
+export function sendRawUnixSocketRpc(
+  socketPath: string,
+  jsonLine: string,
+  timeoutMs = 35_000,
+): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     let buffer = '';
+    let settled = false;
     socket.setEncoding('utf8');
 
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(err);
+    };
+
+    socket.setTimeout(timeoutMs, () => {
+      fail(
+        new Error(
+          `Intra socket request timed out after ${timeoutMs}ms (${socketPath}). Retry with waitTimeoutMs: 0 and poll intra_get_status.`,
+        ),
+      );
+    });
+
     socket.once('error', (err) => {
-      reject(
+      fail(
         new Error(
           `Cannot connect to Intra socket (${socketPath}): ${err.message}. Ensure Intra is running.`,
         ),
@@ -103,10 +145,17 @@ export function sendRawUnixSocketRpc(socketPath: string, jsonLine: string): Prom
     socket.on('data', (chunk) => {
       buffer += chunk;
       const nl = buffer.indexOf('\n');
-      if (nl !== -1) {
+      if (nl !== -1 && !settled) {
+        settled = true;
         const line = buffer.slice(0, nl).trim();
         socket.end();
         resolve(line);
+      }
+    });
+
+    socket.once('close', () => {
+      if (!settled) {
+        fail(new Error(`Intra socket closed before returning a response (${socketPath}).`));
       }
     });
   });
@@ -384,9 +433,12 @@ export interface McpConfigSnippetOptions {
 }
 
 export function buildMcpServerConfigEntry(options: McpConfigSnippetOptions) {
+  const useStripTypes = options.cliScriptPath.endsWith('.ts');
   return {
     command: 'node',
-    args: ['--experimental-strip-types', options.cliScriptPath],
+    args: useStripTypes
+      ? ['--experimental-strip-types', options.cliScriptPath]
+      : [options.cliScriptPath],
     env: {
       INTRA_SOCKET_PATH: options.socketPath,
       INTRA_AGENT_TOKEN: options.authToken,
@@ -409,7 +461,7 @@ export function buildMcpClientConfigSnippet(options: McpConfigSnippetOptions): s
 
 export function installMcpConfig(
   options: McpConfigSnippetOptions & {
-    target: 'cursor' | 'claude';
+    target: 'cursor' | 'claude' | 'antigravity';
     configFilePath?: string;
   },
 ): { configPath: string; serverName: string } {
@@ -418,7 +470,9 @@ export function installMcpConfig(
     options.configFilePath ??
     (options.target === 'cursor'
       ? path.join(home, '.cursor', 'mcp.json')
-      : path.join(home, '.claude.json'));
+      : options.target === 'antigravity'
+        ? path.join(home, '.gemini', 'config', 'mcp_config.json')
+        : path.join(home, '.claude.json'));
 
   let existing: Record<string, unknown> = {};
   if (existsSync(configPath)) {
@@ -430,10 +484,16 @@ export function installMcpConfig(
       ? { ...(existing['mcpServers'] as Record<string, unknown>) }
       : {};
 
+  const defaultLabel =
+    options.target === 'cursor'
+      ? 'Cursor'
+      : options.target === 'antigravity'
+        ? 'Antigravity'
+        : 'Claude Code';
+
   mcpServers['intra'] = buildMcpServerConfigEntry({
     ...options,
-    agentLabel:
-      options.agentLabel ?? (options.target === 'cursor' ? 'Cursor' : 'Claude Code'),
+    agentLabel: options.agentLabel ?? defaultLabel,
   });
 
   const merged = {

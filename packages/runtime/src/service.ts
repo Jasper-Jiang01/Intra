@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { BrowserEngine } from '@intra/browser-engine';
 import { locateQuoteInText } from '@intra/browser-engine';
 import type {
@@ -50,21 +50,13 @@ export class TaskService {
   private modelAdapter: ModelAdapter;
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly activeRunPromises = new Map<string, Promise<void>>();
-  private idSeq = 0;
+  private readonly deletedTaskIds = new Set<string>();
 
   constructor(options: TaskServiceOptions) {
     this.store = options.store ?? new RuntimeStore();
     this.permissions = options.permissions;
     this.browserEngine = options.browserEngine;
     this.modelAdapter = options.modelAdapter;
-    this.idSeq =
-      this.store.tasks.size +
-      this.store.runs.size +
-      this.store.snapshots.size +
-      this.store.evidences.size +
-      this.store.facts.size +
-      this.store.artifacts.size +
-      100;
   }
 
   setModelAdapter(adapter: ModelAdapter): void {
@@ -86,8 +78,7 @@ export class TaskService {
   }
 
   private nextId(prefix: string): string {
-    this.idSeq += 1;
-    return `${prefix}_${String(this.idSeq).padStart(4, '0')}`;
+    return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   }
 
   private hashPayload(payload: unknown): string {
@@ -459,6 +450,15 @@ export class TaskService {
     if (task.owner.ownerUserId !== principal.ownerUserId) {
       throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
     }
+    this.deletedTaskIds.add(taskId);
+    const runs = this.store.listRunsForTask(taskId);
+    for (const run of runs) {
+      const controller = this.abortControllers.get(run.id);
+      if (controller) {
+        controller.abort();
+        this.abortControllers.delete(run.id);
+      }
+    }
     this.permissions.revokeTaskGrants(taskId);
     this.store.deleteTaskData(taskId);
   }
@@ -479,12 +479,20 @@ export class TaskService {
     });
   }
 
+  private isTaskDeleted(taskId: string): boolean {
+    return this.deletedTaskIds.has(taskId) || !this.store.getTask(taskId);
+  }
+
   private isHalted(runId: string): boolean {
-    const st = this.store.getRun(runId)?.status;
+    const run = this.store.getRun(runId);
+    if (!run) return true;
+    if (this.isTaskDeleted(run.taskId)) return true;
+    const st = run.status;
     return st === 'cancelled' || st === 'paused';
   }
 
   private setRunStatus(run: Run, status: RunStatus): void {
+    if (this.isTaskDeleted(run.taskId)) return;
     if (this.isHalted(run.id) && status !== 'cancelled' && status !== 'paused') return;
     run.status = status;
     if (
@@ -552,7 +560,7 @@ export class TaskService {
 
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-      if (controller.signal.aborted || this.isHalted(run.id)) {
+      if (controller.signal.aborted || this.isHalted(run.id) || this.isTaskDeleted(task.id)) {
         return;
       }
 
@@ -622,7 +630,7 @@ export class TaskService {
           })
         : undefined;
 
-      if (controller.signal.aborted || this.isHalted(run.id)) {
+      if (controller.signal.aborted || this.isHalted(run.id) || this.isTaskDeleted(task.id)) {
         return;
       }
 
@@ -734,7 +742,7 @@ export class TaskService {
       }
     }
 
-    if (!captured || signal.aborted || this.isHalted(run.id)) {
+    if (!captured || signal.aborted || this.isHalted(run.id) || this.isTaskDeleted(task.id)) {
       return false;
     }
 
@@ -828,9 +836,11 @@ export class TaskService {
           signal,
         });
 
-        if (signal.aborted || this.isHalted(run.id)) {
-          extractStep.status = 'cancelled';
-          this.store.saveStep(extractStep);
+        if (signal.aborted || this.isHalted(run.id) || this.isTaskDeleted(task.id)) {
+          if (!this.isTaskDeleted(task.id)) {
+            extractStep.status = 'cancelled';
+            this.store.saveStep(extractStep);
+          }
           return false;
         }
 
@@ -844,10 +854,12 @@ export class TaskService {
           signal,
         });
 
-        // Refuse late writes if run was cancelled or paused mid-flight (T09)
-        if (signal.aborted || this.isHalted(run.id)) {
-          extractStep.status = 'cancelled';
-          this.store.saveStep(extractStep);
+        // Refuse late writes if run was cancelled, paused, or task deleted mid-flight (T09)
+        if (signal.aborted || this.isHalted(run.id) || this.isTaskDeleted(task.id)) {
+          if (!this.isTaskDeleted(task.id)) {
+            extractStep.status = 'cancelled';
+            this.store.saveStep(extractStep);
+          }
           return false;
         }
 
@@ -855,6 +867,7 @@ export class TaskService {
         this.persistCandidateFacts(task.id, snapshot, response.candidate);
       }
 
+      if (this.isTaskDeleted(task.id)) return false;
       extractStep.status = 'succeeded';
       this.store.saveStep(extractStep);
       this.store.appendEvent(run.id, 'step.succeeded', {
@@ -865,6 +878,7 @@ export class TaskService {
       });
       return true;
     } catch {
+      if (this.isTaskDeleted(task.id)) return false;
       extractStep.status = signal.aborted || this.isHalted(run.id) ? 'cancelled' : 'failed';
       extractStep.errorCode = 'EXTRACT_ERROR';
       this.store.saveStep(extractStep);

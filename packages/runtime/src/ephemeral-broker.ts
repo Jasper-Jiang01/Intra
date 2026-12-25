@@ -1,139 +1,40 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   DEFAULT_ERROR_EXTRACTOR_PROFILE,
   sanitizePayloadValue,
   scanForSecretLeak,
   SiteProfileRegistry,
   type ErrorExtractorProfile,
-  type ErrorRecordExtractionResult,
   type ErrorRecordExtractionSuccess,
   type RecordIdentityAnchor,
-  type SanitizedFieldEntry,
-  type SuspiciousSpan,
 } from '@intra/browser-engine';
-import { PermissionError, type PermissionGateway, type Principal } from '@intra/permissions';
+import {
+  PermissionError,
+  SecurityAlertEngine,
+  type Principal,
+  type SecurityAlertEvent,
+} from '@intra/permissions';
+import { BrokerPairingManager } from './broker-pairing.ts';
+import {
+  enhanceAuditMetadata,
+  ZeroBodyLineageGraph,
+  type LineageGraphSnapshot,
+} from './lineage-graph.ts';
 import type {
-  DeliveryAuditRecord,
-  OnboardingFunnelMetrics,
-  RuntimeStore,
-} from './store.ts';
+  AgentActivityStep,
+  ApprovedDeliveryPayload,
+  CandidatePreviewView,
+  ClientScope,
+  DeliveryRequestStatus,
+  EphemeralDeliveryBrokerOptions,
+  HandoffReason,
+  PairedClientRecord,
+  PendingPairingRequest,
+  ReadRequestSummary,
+} from './broker-types.ts';
+import type { DeliveryAuditRecord, OnboardingFunnelMetrics } from './store.ts';
 
-export type DeliveryRequestStatus =
-  | 'waiting_user'
-  | 'approved_ready'
-  | 'consumed'
-  | 'rejected'
-  | 'cancelled';
-
-export type AgentActivityPhase =
-  | 'request_received'
-  | 'policy_check'
-  | 'isolated_scan'
-  | 'redaction_applied'
-  | 'awaiting_approval'
-  | 'approved_locked'
-  | 'delivered_burned'
-  | 'evidence_located'
-  | 'blocked_or_cancelled';
-
-export interface AgentActivityStep {
-  id: string;
-  timestamp: string;
-  requestId: string;
-  clientLabel: string;
-  phase: AgentActivityPhase;
-  title: string;
-  detail: string;
-  status: 'done' | 'active' | 'blocked';
-  tabId?: string;
-  evidenceId?: string;
-}
-
-export interface ApprovedDeliveryPayload {
-  requestId: string;
-  recipient: string;
-  purpose: string;
-  source: string;
-  evidenceId: string;
-  untrustedDataNotice: string;
-  promptInjectionFlagged?: boolean;
-  fields: Record<string, string>;
-  fieldItems: SanitizedFieldEntry[];
-  excludedCategories: string[];
-  missingFields: string[];
-  truncatedFields: string[];
-  approvedAt: string;
-}
-
-export interface CandidatePreviewView {
-  requestId: string;
-  principalId: string;
-  recipient: string;
-  purpose: string;
-  tabId: string;
-  status: DeliveryRequestStatus;
-  previewHash: string;
-  stale: boolean;
-  staleReason?: string;
-  authWallDetected?: boolean;
-  extractionMode?: 'auto' | 'landmark';
-  profileId?: string;
-  policyBlocked?: boolean;
-  extractionError?: {
-    code: string;
-    message: string;
-  };
-  anchor?: RecordIdentityAnchor;
-  availableFields: SanitizedFieldEntry[];
-  selectedFieldKeys: string[];
-  suspiciousSpans?: SuspiciousSpan[];
-  payload?: ApprovedDeliveryPayload;
-}
-
-export interface PendingPairingRequest {
-  pairingId: string;
-  requestedLabel: string;
-  status: 'pending_user' | 'paired' | 'rejected';
-  createdAt: string;
-  clientId?: string;
-}
-
-export interface PairedClientRecord {
-  clientId: string;
-  label: string;
-  tokenPreview: string;
-  pairedAt: string;
-  lastSeenAt?: string;
-}
-
-export type HandoffReason =
-  | 'awaiting_approval'
-  | 'need_login'
-  | 'need_selection'
-  | 'need_refresh_stale'
-  | 'policy_blocked';
-
-export interface ReadRequestSummary {
-  requestId: string;
-  principalId: string;
-  clientLabel: string;
-  purpose: string;
-  requestedFields: string[];
-  status: DeliveryRequestStatus;
-  handoffReason?: HandoffReason;
-  loginPaused?: boolean;
-  selectedTabId?: string;
-  evidenceId?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-interface InternalPairedClient {
-  token: string;
-  principal: Principal;
-  pairedAt: string;
-  lastSeenAt?: string;
-}
+export * from './broker-types.ts';
 
 interface InMemoryCandidate {
   tabId: string;
@@ -167,32 +68,8 @@ interface LockedDeliveryEntry {
   sessionTaints: string[];
 }
 
-export interface EphemeralDeliveryBrokerOptions {
-  store: RuntimeStore;
-  permissions: PermissionGateway;
-  getBrowserEngine: () => {
-    extractErrorRecord?: (
-      sourceId: string,
-      profile?: ErrorExtractorProfile,
-    ) => Promise<
-      | ErrorRecordExtractionSuccess
-      | { ok: false; errorCode: string; message: string; authWallDetected?: boolean }
-    >;
-    extractSemanticLandmark?: (sourceId: string) => Promise<ErrorRecordExtractionResult>;
-    listControlledTabs?: () => Array<{ tabId: string; sanitizedUrl: string }>;
-    findQuote?: (sourceId: string, exactText: string) => Promise<{ found: boolean }>;
-    getSessionTaints?: (sourceId: string) => Promise<string[]> | string[];
-    focusSource: (sourceId: string, exactText?: string) => Promise<boolean>;
-  };
-  ownerUserId?: string;
-  profile?: ErrorExtractorProfile;
-  profileRegistry?: SiteProfileRegistry;
-  onStateChanged?: () => void;
-  onPairingRequested?: (req: PendingPairingRequest) => void;
-  onReadRequested?: (req: ReadRequestSummary) => void;
-}
-
-const DEFAULT_LONG_POLL_MS = 25_000;
+const DEFAULT_LONG_POLL_MS = 15_000;
+const MAX_LONG_POLL_MS = 30_000;
 
 /**
  * Pure in-memory Two-Phase Snapshot Commit broker for Intra v0.1.
@@ -204,16 +81,10 @@ const DEFAULT_LONG_POLL_MS = 25_000;
 export class EphemeralDeliveryBroker {
   private readonly options: EphemeralDeliveryBrokerOptions;
   private readonly profileRegistry: SiteProfileRegistry;
+  private readonly alertEngine: SecurityAlertEngine;
+  private readonly lineage = new ZeroBodyLineageGraph();
+  private readonly pairing: BrokerPairingManager;
   private frozen = false;
-  private readonly pairedByToken = new Map<string, InternalPairedClient>();
-  private readonly pendingPairings = new Map<
-    string,
-    PendingPairingRequest & { authToken?: string }
-  >();
-  private readonly pairingWaiters = new Map<
-    string,
-    Set<(res: PendingPairingRequest & { authToken?: string }) => void>
-  >();
 
   private readonly requests = new Map<string, ReadRequestSummary>();
   private readonly candidates = new Map<string, InMemoryCandidate>();
@@ -241,6 +112,29 @@ export class EphemeralDeliveryBroker {
   constructor(options: EphemeralDeliveryBrokerOptions) {
     this.options = options;
     this.profileRegistry = options.profileRegistry ?? new SiteProfileRegistry();
+    this.alertEngine = options.alertEngine ?? new SecurityAlertEngine();
+    this.pairing = new BrokerPairingManager({
+      ownerUserId: options.ownerUserId ?? 'user_local',
+      nextId: (prefix) => this.nextId(prefix),
+      writeZeroBodyAudit: (entry) => this.writeZeroBodyAudit(entry),
+      mutateFunnelMetrics: (mutator) => this.mutateFunnelMetrics(mutator),
+      pruneTerminalState: () => this.pruneTerminalState(),
+      onClientRevoked: (clientId) => {
+        for (const req of this.requests.values()) {
+          if (
+            req.principalId === clientId &&
+            (req.status === 'waiting_user' || req.status === 'approved_ready')
+          ) {
+            this.wipeRequestMemory(req.requestId);
+            req.status = 'cancelled';
+            req.updatedAt = new Date().toISOString();
+            this.notifyRequestWaiters(req);
+          }
+        }
+      },
+      onPairingRequested: options.onPairingRequested,
+      onStateChanged: options.onStateChanged,
+    });
   }
 
   getRegisteredProfileCount(): number {
@@ -395,6 +289,11 @@ export class EphemeralDeliveryBroker {
     return `E${this.evidenceSeq}`;
   }
 
+  private getTabPartition(tabId: string): string | undefined {
+    const engine = this.options.getBrowserEngine();
+    return engine.listControlledTabs?.().find((t) => t.tabId === tabId)?.partition;
+  }
+
   private writeZeroBodyAudit(
     entry: Omit<DeliveryAuditRecord, 'id' | 'timestamp'>,
   ): DeliveryAuditRecord {
@@ -404,6 +303,45 @@ export class EphemeralDeliveryBroker {
       ...entry,
     };
     this.options.store.saveDeliveryAudit(rec);
+
+    // Avoid recursive alerting on kill-switch transitions themselves
+    if (rec.decision !== 'kill_switch_frozen' && rec.decision !== 'kill_switch_resumed') {
+      const triggered = this.alertEngine.recordDecision({
+        principalId: rec.principalId,
+        decision: rec.decision,
+      });
+      for (const alert of triggered) {
+        const principalNodeId = `principal:${rec.principalId}`;
+        const alertNodeId = `alert:${alert.id}`;
+        this.lineage.upsertNode({
+          id: principalNodeId,
+          kind: 'principal',
+          label: rec.clientLabel,
+        });
+        this.lineage.upsertNode({
+          id: alertNodeId,
+          kind: 'alert',
+          label: alert.ruleId,
+          metadata: {
+            severity: alert.severity,
+            eventCount: alert.eventCount,
+            autoFreeze: alert.autoFreeze,
+            riskTier: 'L2_blocked',
+          },
+        });
+        this.lineage.addEdge({
+          from: principalNodeId,
+          to: alertNodeId,
+          kind: 'triggered_alert',
+          metadata: { decision: alert.decision },
+        });
+        this.options.onSecurityAlert?.(alert);
+        if (this.options.autoFreezeOnAlert && alert.autoFreeze && !this.frozen) {
+          this.setFrozen(true);
+        }
+      }
+    }
+
     return rec;
   }
 
@@ -414,9 +352,9 @@ export class EphemeralDeliveryBroker {
     this.options.store.saveFunnelMetrics(m);
   }
 
-  // ===== 1. Client Pairing & Revocation (T13) =====
+  // ===== 1. Client Pairing & Revocation (T13, delegated to BrokerPairingManager) =====
 
-  async requestPairing(input: {
+  requestPairing(input: {
     clientLabel?: string;
     waitTimeoutMs?: number;
   }): Promise<{
@@ -425,69 +363,7 @@ export class EphemeralDeliveryBroker {
     authToken?: string;
     clientId?: string;
   }> {
-    const requestedLabel =
-      sanitizePayloadValue((input.clientLabel ?? 'External Coding Agent').slice(0, 48)) ||
-      'External Coding Agent';
-    this.pruneTerminalState();
-    const pairingId = this.nextId('pair');
-    const pending: PendingPairingRequest & { authToken?: string } = {
-      pairingId,
-      requestedLabel,
-      status: 'pending_user',
-      createdAt: new Date().toISOString(),
-    };
-    this.pendingPairings.set(pairingId, pending);
-    this.options.onPairingRequested?.({
-      pairingId: pending.pairingId,
-      requestedLabel: pending.requestedLabel,
-      status: pending.status,
-      createdAt: pending.createdAt,
-    });
-    this.options.onStateChanged?.();
-
-    const waitMs =
-      typeof input.waitTimeoutMs === 'number' && input.waitTimeoutMs >= 0
-        ? Math.min(input.waitTimeoutMs, 45_000)
-        : 0;
-
-    if (waitMs === 0) {
-      return { pairingId, status: pending.status };
-    }
-
-    return new Promise((resolve) => {
-      const current = this.pendingPairings.get(pairingId);
-      if (current && current.status !== 'pending_user') {
-        resolve({
-          pairingId,
-          status: current.status,
-          authToken: current.authToken,
-          clientId: current.clientId,
-        });
-        return;
-      }
-
-      const set = this.pairingWaiters.get(pairingId) ?? new Set();
-      const onDone = (updated: PendingPairingRequest & { authToken?: string }) => {
-        clearTimeout(timer);
-        // Consume token from pending map once delivered to pairing caller
-        const tok = updated.authToken;
-        delete updated.authToken;
-        resolve({
-          pairingId,
-          status: updated.status,
-          authToken: tok,
-          clientId: updated.clientId,
-        });
-      };
-      set.add(onDone);
-      this.pairingWaiters.set(pairingId, set);
-
-      const timer = setTimeout(() => {
-        set.delete(onDone);
-        const latest = this.pendingPairings.get(pairingId)!;
-        resolve({ pairingId, status: latest.status });
-      }, waitMs);
-    });
+    return this.pairing.requestPairing(input);
   }
 
   getPairingStatus(pairingId: string): {
@@ -496,203 +372,60 @@ export class EphemeralDeliveryBroker {
     authToken?: string;
     clientId?: string;
   } {
-    const found = this.pendingPairings.get(pairingId);
-    if (!found) {
-      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
-    }
-    const tok = found.authToken;
-    if (tok) {
-      // One-time retrieval of issued pairing token
-      delete found.authToken;
-    }
-    return {
-      pairingId: found.pairingId,
-      status: found.status,
-      ...(tok ? { authToken: tok } : {}),
-      ...(found.clientId ? { clientId: found.clientId } : {}),
-    };
+    return this.pairing.getPairingStatus(pairingId);
   }
 
-  /**
-   * Host-only: user clicks "确认配对" or "拒绝" in Intra UI.
-   */
   confirmPairing(
     pairingId: string,
     approved: boolean,
     overrideLabel?: string,
-  ): { approved: boolean; clientId?: string; token?: string; label?: string } {
-    const pending = this.pendingPairings.get(pairingId);
-    if (!pending || pending.status !== 'pending_user') {
-      return { approved: false };
-    }
-
-    if (!approved) {
-      pending.status = 'rejected';
-      this.notifyPairingWaiters(pairingId, pending);
-      this.options.onStateChanged?.();
-      return { approved: false };
-    }
-
-    const label = sanitizePayloadValue(overrideLabel?.trim() || pending.requestedLabel);
-    const clientId = this.nextId('client');
-    const token = `intra_pair_${randomBytes(20).toString('hex')}`;
-    this.restorePairedClient({ clientId, label, token });
-
-    pending.status = 'paired';
-    pending.clientId = clientId;
-    pending.authToken = token;
-
-    this.writeZeroBodyAudit({
-      requestId: pairingId,
-      principalId: clientId,
-      clientLabel: label,
-      fieldCategories: [],
-      decision: 'pairing_approved',
-      sourceAnchorRef: 'client_pairing',
-    });
-
-    this.mutateFunnelMetrics((m, nowIso) => {
-      m.counters.pairingApprovedCount += 1;
-      if (!m.firstPairedAt) {
-        m.firstPairedAt = nowIso;
-        m.installToPairMs = Math.max(0, Date.parse(nowIso) - Date.parse(m.appInitializedAt));
-      }
-    });
-
-    this.notifyPairingWaiters(pairingId, pending);
-    this.options.onStateChanged?.();
-    return { approved: true, clientId, token, label };
+    options?: { scopes?: readonly ClientScope[] },
+  ): { approved: boolean; clientId?: string; token?: string; label?: string; scopes?: ClientScope[] } {
+    return this.pairing.confirmPairing(pairingId, approved, overrideLabel, options);
   }
 
-  /**
-   * Host-only: restores an already user-confirmed client credential from encrypted OS Keychain (`safeStorage`),
-   * or seeds a confirmed client in automated security tests.
-   */
   restorePairedClient(input: {
     clientId: string;
     label: string;
     token: string;
+    scopes?: readonly ClientScope[];
     pairedAt?: string;
   }): Principal {
-    for (const [tok, existing] of this.pairedByToken.entries()) {
-      if (existing.principal.id === input.clientId) {
-        this.pairedByToken.delete(tok);
-      }
-    }
-    const principal: Principal = {
-      id: input.clientId,
-      type: 'external_agent',
-      ownerUserId: this.options.ownerUserId ?? 'user_local',
-      label: input.label,
-    };
-    this.pairedByToken.set(input.token, {
-      token: input.token,
-      principal,
-      pairedAt: input.pairedAt ?? new Date().toISOString(),
-    });
-    return principal;
+    return this.pairing.restorePairedClient(input);
   }
 
   authenticateToken(authToken?: string): Principal {
-    if (!authToken) {
-      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
-    }
-    const entry = this.pairedByToken.get(authToken);
-    if (!entry) {
-      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
-    }
-    entry.lastSeenAt = new Date().toISOString();
-    return { ...entry.principal };
+    return this.pairing.authenticateToken(authToken);
+  }
+
+  getClientScopes(principalId: string): ClientScope[] {
+    return this.pairing.getClientScopes(principalId);
+  }
+
+  assertClientScope(principalId: string, requiredScope: ClientScope): void {
+    this.pairing.assertClientScope(principalId, requiredScope);
   }
 
   listPendingPairings(): PendingPairingRequest[] {
-    return [...this.pendingPairings.values()]
-      .filter((p) => p.status === 'pending_user')
-      .map(({ pairingId, requestedLabel, status, createdAt }) => ({
-        pairingId,
-        requestedLabel,
-        status,
-        createdAt,
-      }));
+    return this.pairing.listPendingPairings();
   }
 
   listPairedClients(): PairedClientRecord[] {
-    return [...this.pairedByToken.values()].map((c) => ({
-      clientId: c.principal.id,
-      label: c.principal.label ?? c.principal.id,
-      tokenPreview: `${c.token.slice(0, 14)}…${c.token.slice(-4)}`,
-      pairedAt: c.pairedAt,
-      lastSeenAt: c.lastSeenAt,
-    }));
+    return this.pairing.listPairedClients();
   }
 
   exportPairedClientsForKeychain(): Array<{
     clientId: string;
     label: string;
     token: string;
+    scopes: ClientScope[];
     pairedAt: string;
   }> {
-    return [...this.pairedByToken.values()].map((c) => ({
-      clientId: c.principal.id,
-      label: c.principal.label ?? c.principal.id,
-      token: c.token,
-      pairedAt: c.pairedAt,
-    }));
+    return this.pairing.exportPairedClientsForKeychain();
   }
 
-  /**
-   * Host-only: immediately revokes a paired client credential AND wipes any pending or unconsumed
-   * payloads belonging to that client (`T13` + `T18`).
-   */
   revokePairedClient(clientId: string): boolean {
-    let label = clientId;
-    let removed = false;
-    for (const [tok, entry] of this.pairedByToken.entries()) {
-      if (entry.principal.id === clientId) {
-        label = entry.principal.label ?? clientId;
-        this.pairedByToken.delete(tok);
-        removed = true;
-      }
-    }
-
-    if (removed) {
-      for (const req of this.requests.values()) {
-        if (
-          req.principalId === clientId &&
-          (req.status === 'waiting_user' || req.status === 'approved_ready')
-        ) {
-          this.wipeRequestMemory(req.requestId);
-          req.status = 'cancelled';
-          req.updatedAt = new Date().toISOString();
-          this.notifyRequestWaiters(req);
-        }
-      }
-      this.writeZeroBodyAudit({
-        requestId: 'revocation',
-        principalId: clientId,
-        clientLabel: label,
-        fieldCategories: [],
-        decision: 'pairing_revoked',
-        sourceAnchorRef: 'client_pairing',
-      });
-      this.mutateFunnelMetrics((m) => {
-        m.counters.pairingRevokedCount += 1;
-      });
-      this.options.onStateChanged?.();
-    }
-    return removed;
-  }
-
-  private notifyPairingWaiters(
-    pairingId: string,
-    updated: PendingPairingRequest & { authToken?: string },
-  ): void {
-    const set = this.pairingWaiters.get(pairingId);
-    if (!set) return;
-    this.pairingWaiters.delete(pairingId);
-    for (const fn of set) {
-      fn(updated);
-    }
+    return this.pairing.revokePairedClient(clientId);
   }
 
   // ===== 2. Two-Phase Snapshot Read Request & Preview Lock =====
@@ -756,7 +489,7 @@ export class EphemeralDeliveryBroker {
 
     const waitMs =
       typeof input.waitTimeoutMs === 'number' && input.waitTimeoutMs >= 0
-        ? Math.min(input.waitTimeoutMs, 45_000)
+        ? Math.min(input.waitTimeoutMs, MAX_LONG_POLL_MS)
         : DEFAULT_LONG_POLL_MS;
 
     const finalState = await this.waitForNonWaitingStatus(requestId, waitMs);
@@ -787,7 +520,7 @@ export class EphemeralDeliveryBroker {
     }
     const waited = await this.waitForNonWaitingStatus(
       requestId,
-      Math.min(waitTimeoutMs, 45_000),
+      Math.min(waitTimeoutMs, MAX_LONG_POLL_MS),
     );
     return {
       requestId: waited.requestId,
@@ -832,6 +565,26 @@ export class EphemeralDeliveryBroker {
         decision: 'denied_policy_blocked',
         sourceAnchorRef: `policy:${tabId}`,
       });
+      const principalNodeId = `principal:${req.principalId}`;
+      const policyNodeId = `policy:${tabId}`;
+      const meta = enhanceAuditMetadata({
+        decision: 'denied_policy_blocked',
+        partition: this.getTabPartition(tabId),
+        requestId,
+      });
+      this.lineage.upsertNode({ id: principalNodeId, kind: 'principal', label: req.clientLabel });
+      this.lineage.upsertNode({
+        id: policyNodeId,
+        kind: 'policy',
+        label: 'policy_deny',
+        metadata: { ...meta },
+      });
+      this.lineage.addEdge({
+        from: principalNodeId,
+        to: policyNodeId,
+        kind: 'blocked_by_policy',
+        metadata: { riskTier: meta.riskTier },
+      });
       this.recordActivity({
         requestId,
         clientLabel: req.clientLabel,
@@ -863,6 +616,29 @@ export class EphemeralDeliveryBroker {
     }
 
     const { result: extracted, usedProfile } = await this.extractForTab(tabId, extractionMode);
+
+    if (this.frozen || req.status !== 'waiting_user') {
+      this.candidates.delete(requestId);
+      return {
+        requestId,
+        principalId: req.principalId,
+        recipient: req.clientLabel,
+        purpose: req.purpose,
+        tabId,
+        status: req.status,
+        previewHash: '',
+        stale: false,
+        extractionMode,
+        extractionError: {
+          code: this.frozen ? 'FROZEN' : 'CANCELLED',
+          message: this.frozen
+            ? '所有 AI 访问已暂停，候选预览已清空。'
+            : '读取请求已结束或被取消，候选预览已丢弃。',
+        },
+        availableFields: [],
+        selectedFieldKeys: [],
+      };
+    }
 
     if (!extracted.ok) {
       this.candidates.delete(requestId);
@@ -929,8 +705,31 @@ export class EphemeralDeliveryBroker {
         clientLabel: req.clientLabel,
         fieldCategories: extracted.fields.map((f) => f.label),
         decision: 'prompt_injection_flagged',
-        sourceAnchorRef: `record:${extracted.anchor.recordId}`,
+        sourceAnchorRef: 'prompt_injection_flagged',
       });
+      if (this.frozen || req.status !== 'waiting_user') {
+        this.candidates.delete(requestId);
+        this.options.onStateChanged?.();
+        return {
+          requestId,
+          principalId: req.principalId,
+          recipient: req.clientLabel,
+          purpose: req.purpose,
+          tabId,
+          status: req.status,
+          previewHash: '',
+          stale: false,
+          extractionMode,
+          extractionError: {
+            code: this.frozen ? 'FROZEN' : 'CANCELLED',
+            message: this.frozen
+              ? '检测到连续风险并已自动冻结，候选预览已清空。'
+              : '读取请求已结束或被取消，候选预览已丢弃。',
+          },
+          availableFields: [],
+          selectedFieldKeys: [],
+        };
+      }
     }
 
     const prevCandidate = this.candidates.get(requestId);
@@ -983,6 +782,30 @@ export class EphemeralDeliveryBroker {
 
     const previewHash = this.computePreviewHash(extracted.anchor, payload);
 
+    if (this.frozen || req.status !== 'waiting_user') {
+      this.candidates.delete(requestId);
+      this.options.onStateChanged?.();
+      return {
+        requestId,
+        principalId: req.principalId,
+        recipient: req.clientLabel,
+        purpose: req.purpose,
+        tabId,
+        status: req.status,
+        previewHash: '',
+        stale: false,
+        extractionMode,
+        extractionError: {
+          code: this.frozen ? 'FROZEN' : 'CANCELLED',
+          message: this.frozen
+            ? '所有 AI 访问已暂停，候选预览已清空。'
+            : '读取请求已结束或被取消，候选预览已丢弃。',
+        },
+        availableFields: [],
+        selectedFieldKeys: [],
+      };
+    }
+
     this.candidates.set(requestId, {
       tabId,
       evidenceId,
@@ -993,6 +816,48 @@ export class EphemeralDeliveryBroker {
       payload,
       previewHash,
       stale: false,
+    });
+
+    const partition = this.getTabPartition(tabId);
+    const meta = enhanceAuditMetadata({
+      decision: injectionDetected ? 'prompt_injection_flagged' : 'extracted',
+      partition,
+      profileId: extracted.profileId,
+      excludedCategories,
+      evidenceId,
+      requestId,
+    });
+    const principalNodeId = `principal:${req.principalId}`;
+    const resourceNodeId = `resource:${tabId}`;
+    const snapshotNodeId = `snapshot:${evidenceId}`;
+    this.lineage.upsertNode({ id: principalNodeId, kind: 'principal', label: req.clientLabel });
+    this.lineage.upsertNode({
+      id: resourceNodeId,
+      kind: 'resource',
+      label: tabId,
+      metadata: { partition: partition ?? 'default', profileId: extracted.profileId },
+    });
+    if (partition) {
+      const partitionNodeId = `partition:${partition}`;
+      this.lineage.upsertNode({ id: partitionNodeId, kind: 'partition', label: partition });
+      this.lineage.addEdge({ from: resourceNodeId, to: partitionNodeId, kind: 'requested' });
+    }
+    this.lineage.upsertNode({
+      id: snapshotNodeId,
+      kind: 'snapshot',
+      label: evidenceId,
+      metadata: {
+        riskTier: meta.riskTier,
+        redactedCategoryCount: meta.redactedCategoryCount,
+        profileId: extracted.profileId,
+        burned: false,
+      },
+    });
+    this.lineage.addEdge({
+      from: snapshotNodeId,
+      to: resourceNodeId,
+      kind: 'extracted_from',
+      metadata: { redactedCategoryCount: meta.redactedCategoryCount },
     });
 
     const suspiciousCount = extracted.suspiciousSpans?.length ?? 0;
@@ -1250,7 +1115,13 @@ export class EphemeralDeliveryBroker {
       clientLabel: req.clientLabel,
       fieldCategories: approvedPayload.fieldItems.map((f) => f.label),
       decision: 'approved_locked',
-      sourceAnchorRef: `${cand.evidenceId} (record:${cand.extraction.anchor.recordId})`,
+      sourceAnchorRef: cand.evidenceId,
+    });
+    this.lineage.addEdge({
+      from: `principal:${req.principalId}`,
+      to: `snapshot:${cand.evidenceId}`,
+      kind: 'approved_by_human',
+      metadata: { fieldCount: approvedPayload.fieldItems.length },
     });
     this.recordActivity({
       requestId,
@@ -1456,7 +1327,7 @@ export class EphemeralDeliveryBroker {
       serializedJson: latestEntry.frozenJson,
       leafStrings,
       sessionTaints: [...mergedTaints],
-      pairedTokens: [...this.pairedByToken.keys()],
+      pairedTokens: this.pairing.getPairedTokens(),
     });
 
     if (leak.leaked) {
@@ -1500,6 +1371,24 @@ export class EphemeralDeliveryBroker {
       fieldCategories: payload.fieldItems.map((f) => f.label),
       decision: 'delivered_once',
       sourceAnchorRef: payload.evidenceId,
+    });
+    const consumedSnapId = `snapshot:${payload.evidenceId}`;
+    this.lineage.upsertNode({
+      id: consumedSnapId,
+      kind: 'snapshot',
+      label: payload.evidenceId,
+      metadata: { burned: true },
+    });
+    this.lineage.addEdge({
+      from: `principal:${principal.id}`,
+      to: consumedSnapId,
+      kind: 'consumed_once_by',
+      metadata: { fieldCount: payload.fieldItems.length },
+    });
+    this.lineage.addEdge({
+      from: consumedSnapId,
+      to: consumedSnapId,
+      kind: 'burned',
     });
     this.recordActivity({
       requestId,
@@ -1646,6 +1535,22 @@ export class EphemeralDeliveryBroker {
     return this.options.store.getFunnelMetrics();
   }
 
+  listSecurityAlerts(): SecurityAlertEvent[] {
+    return this.alertEngine.listAlerts();
+  }
+
+  getLineageGraph(): LineageGraphSnapshot {
+    return this.lineage.getSnapshot();
+  }
+
+  getLineageSummary(): { nodeCount: number; edgeCount: number } {
+    return this.lineage.getSummary();
+  }
+
+  getLineageForEvidence(evidenceId: string): LineageGraphSnapshot {
+    return this.lineage.getLineageForEvidence(evidenceId);
+  }
+
   /**
    * Host-only: purges all unapproved ephemeral candidate previews without touching
    * already-approved locked snapshots or evidence anchors.
@@ -1665,6 +1570,8 @@ export class EphemeralDeliveryBroker {
     }
     this.evidenceAnchors.clear();
     this.activityFeed.length = 0;
+    this.alertEngine.clearAlerts();
+    this.lineage.clear();
     this.options.store.clearDeliveryAudits();
     this.options.onStateChanged?.();
   }
@@ -1702,14 +1609,7 @@ export class EphemeralDeliveryBroker {
       }
     }
 
-    const terminalPairings = [...this.pendingPairings.values()]
-      .filter((p) => p.status !== 'pending_user')
-      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-    if (terminalPairings.length > maxEntries) {
-      for (const old of terminalPairings.slice(0, terminalPairings.length - maxEntries)) {
-        this.pendingPairings.delete(old.pairingId);
-      }
-    }
+    this.pairing.pruneTerminalPairings(maxEntries);
 
     if (this.evidenceAnchors.size > maxEntries) {
       const overflow = this.evidenceAnchors.size - maxEntries;
@@ -1762,6 +1662,15 @@ export class EphemeralDeliveryBroker {
     req: ReadRequestSummary,
     cand: InMemoryCandidate,
   ): CandidatePreviewView {
+    const selectedSet = new Set(cand.selectedFieldKeys);
+    const filteredRedactionDiffs = cand.extraction.redactionDiffs
+      ? cand.extraction.redactionDiffs.filter(
+          (d) =>
+            d.source === 'excluded_zone' ||
+            !d.fieldKey ||
+            selectedSet.has(d.fieldKey),
+        )
+      : [];
     return {
       requestId: req.requestId,
       principalId: req.principalId,
@@ -1780,6 +1689,7 @@ export class EphemeralDeliveryBroker {
       suspiciousSpans: cand.extraction.suspiciousSpans
         ? structuredClone(cand.extraction.suspiciousSpans)
         : [],
+      redactionDiffs: structuredClone(filteredRedactionDiffs),
       payload: structuredClone(cand.payload),
     };
   }

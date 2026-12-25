@@ -11,6 +11,7 @@ export interface InteractiveRefEntry {
   inputType?: string;
   locked: boolean;
   lockReason?: RefLockReason;
+  inShadowDom?: boolean;
 }
 
 export interface PageRefSnapshot {
@@ -140,23 +141,100 @@ export class PageRefRegistry {
 }
 
 /**
+ * Shared Isolated World DOM helpers supporting deterministic DFS across Light DOM
+ * and open Shadow DOM boundaries, while strictly guarding form fields against leaking
+ * unsaved values or textContent (T38).
+ */
+export const SHARED_SHADOW_DOM_REF_HELPERS_JS = `
+  const INTERACTIVE_SELECTOR =
+    'button, a[href], input, textarea, select, [role="button"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="tab"]';
+  const DESTRUCTIVE_RE =
+    /\\b(submit|delete|remove|pay|purchase|publish|transfer|confirm|destroy|redeploy)\\b|(提交|删除|支付|下单|发布|转账|确认订单|销毁|重新部署)/i;
+
+  function getParentAcrossShadow(el) {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    return root && root.host ? root.host : null;
+  }
+
+  function isHidden(el) {
+    if (!el || el.nodeType !== 1) return true;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return true;
+      const st = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(cur) : null;
+      if (st) {
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+          return true;
+        }
+        if (cur === el && st.fontSize === '0px') {
+          return true;
+        }
+      }
+      cur = getParentAcrossShadow(cur);
+    }
+    return false;
+  }
+
+  function isInNav(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (
+        typeof cur.matches === 'function' &&
+        cur.matches('nav, [role="navigation"], .doc-sidebar, .workspace-sidebar')
+      ) {
+        return true;
+      }
+      cur = getParentAcrossShadow(cur);
+    }
+    return false;
+  }
+
+  function getLabel(el) {
+    const isFormField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
+    const direct =
+      el.getAttribute('aria-label') ||
+      el.getAttribute('placeholder') ||
+      el.getAttribute('title') ||
+      el.getAttribute('name') ||
+      (isFormField ? el.getAttribute('id') || '' : el.textContent || '');
+    return direct.replace(/\\s+/g, ' ').trim().slice(0, 80);
+  }
+
+  function collectInteractiveEntries(root, inShadow, out, seen) {
+    if (!root) return out;
+    const children = root.children || [];
+    for (let i = 0; i < children.length; i += 1) {
+      const el = children[i];
+      if (!el || el.nodeType !== 1) continue;
+      const tag = el.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {
+        continue;
+      }
+      if (typeof el.matches === 'function' && el.matches(INTERACTIVE_SELECTOR)) {
+        if (!isHidden(el) && !seen.has(el)) {
+          seen.add(el);
+          out.push({ el, inShadow });
+        }
+      }
+      if (el.shadowRoot) {
+        collectInteractiveEntries(el.shadowRoot, true, out, seen);
+      }
+      collectInteractiveEntries(el, inShadow, out, seen);
+    }
+    return out;
+  }
+`;
+
+/**
  * Builds an Isolated World script collecting visible interactive controls as compact `@N` refs.
- * Never reads password/input values, skips hidden/zero-size nodes, and marks sensitive or
- * destructive actions as `locked: true` inside the returned snapshot.
+ * Traverses Light DOM and open Shadow DOM in deterministic DFS order. Never reads password/input
+ * values, skips hidden/zero-size nodes, and marks sensitive or destructive actions as `locked: true`.
  */
 export function buildDomInteractiveRefsScript(): string {
   return `(() => {
-    const INTERACTIVE_SELECTOR =
-      'button, a[href], input, textarea, select, [role="button"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="tab"]';
-    const DESTRUCTIVE_RE =
-      /\\b(submit|delete|remove|pay|purchase|publish|transfer|confirm|destroy|redeploy)\\b|(提交|删除|支付|下单|发布|转账|确认订单|销毁|重新部署)/i;
-
-    function isHidden(el) {
-      if (!el || el.nodeType !== 1) return true;
-      if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return true;
-      const st = window.getComputedStyle(el);
-      return st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0' || st.fontSize === '0px';
-    }
+    ${SHARED_SHADOW_DOM_REF_HELPERS_JS}
 
     function getRole(el) {
       const explicit = (el.getAttribute('role') || '').toLowerCase();
@@ -175,23 +253,12 @@ export function buildDomInteractiveRefsScript(): string {
       return tag.toLowerCase();
     }
 
-    function getLabel(el) {
-      const isFormField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
-      const direct =
-        el.getAttribute('aria-label') ||
-        el.getAttribute('placeholder') ||
-        el.getAttribute('title') ||
-        el.getAttribute('name') ||
-        (isFormField ? el.getAttribute('id') || '' : el.textContent || '');
-      return direct.replace(/\\s+/g, ' ').trim().slice(0, 80);
-    }
-
     const refs = [];
-    const nodes = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
+    const entries = collectInteractiveEntries(document, false, [], new Set());
     let seq = 0;
 
-    for (const el of nodes) {
-      if (isHidden(el)) continue;
+    for (const item of entries) {
+      const el = item.el;
       seq += 1;
       const tag = el.tagName.toLowerCase();
       const inputType = el.tagName === 'INPUT' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
@@ -201,9 +268,7 @@ export function buildDomInteractiveRefsScript(): string {
         el.hasAttribute('data-secret') ||
         el.hasAttribute('data-sensitive') ||
         el.hasAttribute('data-masked');
-      const inNav = Boolean(
-        el.closest && el.closest('nav, [role="navigation"], .doc-sidebar, .workspace-sidebar')
-      );
+      const inNav = isInNav(el);
 
       let locked = false;
       let lockReason;
@@ -226,6 +291,7 @@ export function buildDomInteractiveRefsScript(): string {
         ...(inputType ? { inputType } : {}),
         locked,
         ...(lockReason ? { lockReason } : {}),
+        ...(item.inShadow ? { inShadowDom: true } : {}),
       });
     }
 

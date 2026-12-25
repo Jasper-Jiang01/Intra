@@ -51,7 +51,7 @@ export class OpenAICompatibleModelAdapter implements ModelAdapter {
   constructor(config: OpenAICompatibleConfig) {
     this.modelId = config.modelId;
     this.config = {
-      baseUrl: config.baseUrl.replace(/\/+$/, ''),
+      baseUrl: config.baseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/i, ''),
       apiKey: config.apiKey,
       modelId: config.modelId,
       timeoutMs: config.timeoutMs ?? 30_000,

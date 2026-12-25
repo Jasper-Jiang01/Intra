@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-pack-mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run mandatory release gates
+        run: pnpm typecheck && pnpm test && pnpm verify:security && pnpm eval:harness && pnpm build
+
+      - name: Pack @intra/mcp tarball
+        run: |
+          cd packages/mcp-server
+          npm pack --pack-destination ../../release-artifacts
+
+      - name: Upload MCP release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: intra-mcp-release
+          path: release-artifacts/*
+
+  package-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build & verify Electron E2E security suite
+        run: pnpm build && pnpm test:e2e:electron
+
+      - name: Build macOS installers (signed when Apple secrets exist, otherwise unsigned preview)
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_ID" ] && [ -n "$CSC_LINK" ]; then
+            pnpm --filter @intra/browser dist:mac
+          else
+            echo "Apple signing secrets not set; building unsigned macOS preview installers."
+            pnpm --filter @intra/browser dist:mac:unsigned
+          fi
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: intra-macos-release
+          path: |
+            apps/browser/release/*.dmg
+            apps/browser/release/*.zip
+
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify & build
+        run: pnpm typecheck && pnpm test && pnpm verify:security && pnpm build
+
+      - name: Build Windows installers
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: pnpm --filter @intra/browser exec electron-builder --win --x64 --config electron-builder.yml --publish never
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: intra-windows-release
+          path: |
+            apps/browser/release/*.exe
+            apps/browser/release/*.zip
+
+  create-github-release:
+    needs: [verify-and-pack-mcp, package-macos, package-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: intra-mcp-release
+          path: release-artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: intra-macos-release
+          path: release-artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: intra-windows-release
+          path: release-artifacts
+
+      - name: Generate unified SHA-256 checksums
+        run: |
+          cd release-artifacts
+          sha256sum *.tgz *.dmg *.exe *.zip > SHA256SUMS.txt
+
+      - name: Create draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: release-artifacts/*

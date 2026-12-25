@@ -1,6 +1,7 @@
 appId: dev.intra.browser
 productName: Intra
 copyright: Copyright © 2026 Intra Contributors
+icon: build/icon.png
 asar: true
 directories:
   buildResources: build
@@ -9,10 +10,13 @@ files:
   - out/**/*
   - package.json
 extraResources:
+  - from: build/tray-icon.png
+    to: tray-icon.png
   - from: ../../packages/mcp-server
     to: mcp-server
     filter:
       - package.json
+      - dist/**/*
       - src/**/*
   - from: ../../benchmarks/fixtures
     to: fixtures
@@ -21,6 +25,7 @@ extraResources:
       - internal_error_console.html
 mac:
   category: public.app-category.developer-tools
+  artifactName: Intra-${version}-mac-${arch}.${ext}
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
@@ -34,6 +39,22 @@ mac:
     - target: zip
       arch:
         - arm64
+win:
+  icon: build/icon.png
+  artifactName: Intra-${version}-win-${arch}.${ext}
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+  deleteAppDataOnUninstall: false
+  artifactName: Intra-${version}-win-${arch}-setup.${ext}
 electronFuses:
   runAsNode: false
   enableCookieEncryption: true

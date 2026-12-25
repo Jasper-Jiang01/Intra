@@ -16,6 +16,8 @@ import type {
   Task,
 } from './types.ts';
 
+const CURRENT_SCHEMA_VERSION = 2;
+
 /**
  * SQLite-backed RuntimeStore using Node's built-in `node:sqlite` (zero native C++ build deps).
  * Hydrates state on startup for crash recovery (T09) and commits writes atomically.
@@ -31,6 +33,17 @@ export class SqliteRuntimeStore extends RuntimeStore {
   }
 
   private initSchema(): void {
+    const versionRow = this.db.prepare('PRAGMA user_version').get() as
+      | { user_version?: number }
+      | undefined;
+    const existingVersion = Number(versionRow?.user_version ?? 0);
+    if (existingVersion > CURRENT_SCHEMA_VERSION) {
+      this.db.close();
+      throw new Error(
+        `Unsupported newer SQLite schema version ${existingVersion} (max supported: ${CURRENT_SCHEMA_VERSION}).`,
+      );
+    }
+
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -94,7 +107,82 @@ export class SqliteRuntimeStore extends RuntimeStore {
         singleton_key TEXT PRIMARY KEY,
         json TEXT NOT NULL
       );
+
+      CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs (task_id);
+      CREATE INDEX IF NOT EXISTS idx_steps_run_seq ON steps (run_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_snapshots_task_exp ON snapshots (task_id, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_evidences_task_id ON evidences (task_id);
+      CREATE INDEX IF NOT EXISTS idx_facts_task_id ON facts (task_id);
+      CREATE INDEX IF NOT EXISTS idx_artifacts_task_id ON artifacts (task_id);
+      CREATE INDEX IF NOT EXISTS idx_delivery_audits_ts ON delivery_audits (timestamp);
     `);
+
+    if (existingVersion < CURRENT_SCHEMA_VERSION) {
+      this.scrubLegacyPersistedBodies();
+      this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+    }
+  }
+
+  private scrubLegacyPersistedBodies(): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const updateSnap = this.db.prepare('UPDATE snapshots SET json = ? WHERE id = ?');
+      for (const row of this.db.prepare('SELECT id, json FROM snapshots').all() as Array<{
+        id: string;
+        json: string;
+      }>) {
+        const parsed = JSON.parse(row.json) as Snapshot;
+        if (parsed.visibleText) {
+          parsed.visibleText = '';
+          updateSnap.run(JSON.stringify(parsed), row.id);
+        }
+      }
+
+      const updateEv = this.db.prepare('UPDATE evidences SET json = ? WHERE id = ?');
+      for (const row of this.db.prepare('SELECT id, json FROM evidences').all() as Array<{
+        id: string;
+        json: string;
+      }>) {
+        const parsed = JSON.parse(row.json) as Evidence;
+        const next: Evidence = {
+          ...parsed,
+          quote: '',
+          locator: { exactText: '' },
+        };
+        updateEv.run(JSON.stringify(next), row.id);
+      }
+
+      const updateFact = this.db.prepare('UPDATE facts SET json = ? WHERE id = ?');
+      for (const row of this.db.prepare('SELECT id, json FROM facts').all() as Array<{
+        id: string;
+        json: string;
+      }>) {
+        const parsed = JSON.parse(row.json) as Fact;
+        if (parsed.fieldName.startsWith('research_') && parsed.value !== '') {
+          parsed.value = '';
+          updateFact.run(JSON.stringify(parsed), row.id);
+        }
+      }
+
+      const updateArt = this.db.prepare('UPDATE artifacts SET json = ? WHERE id = ?');
+      for (const row of this.db.prepare('SELECT id, json FROM artifacts').all() as Array<{
+        id: string;
+        json: string;
+      }>) {
+        const parsed = JSON.parse(row.json) as Artifact;
+        const next: Artifact = {
+          ...parsed,
+          markdown: '',
+          researchJson: undefined,
+        };
+        updateArt.run(JSON.stringify(next), row.id);
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   private hydrateFromDisk(): void {
@@ -200,39 +288,60 @@ export class SqliteRuntimeStore extends RuntimeStore {
   }
 
   override saveSnapshot(snapshot: Snapshot): void {
+    // Keep full snapshot in memory for active-run extraction, but NEVER persist raw page body text to disk.
     super.saveSnapshot(snapshot);
+    const diskRecord: Snapshot = {
+      ...snapshot,
+      visibleText: '',
+    };
     this.db
       .prepare(
         'INSERT OR REPLACE INTO snapshots (id, task_id, source_id, expires_at, json) VALUES (?, ?, ?, ?, ?)',
       )
       .run(
-        snapshot.id,
-        snapshot.taskId,
-        snapshot.sourceId,
-        snapshot.expiresAt,
-        JSON.stringify(snapshot),
+        diskRecord.id,
+        diskRecord.taskId,
+        diskRecord.sourceId,
+        diskRecord.expiresAt,
+        JSON.stringify(diskRecord),
       );
   }
 
   override saveEvidence(evidence: Evidence): void {
+    // Keep full evidence quote in memory for the live session, but NEVER persist raw webpage quotes to SQLite.
     super.saveEvidence(evidence);
+    const diskRecord: Evidence = {
+      ...evidence,
+      quote: '',
+      locator: { exactText: '' },
+    };
     this.db
       .prepare('INSERT OR REPLACE INTO evidences (id, task_id, json) VALUES (?, ?, ?)')
-      .run(evidence.id, evidence.taskId, JSON.stringify(evidence));
+      .run(diskRecord.id, diskRecord.taskId, JSON.stringify(diskRecord));
   }
 
   override saveFact(fact: Fact): void {
+    // Keep full facts in memory; scrub free-form research prose from disk while keeping structured comparison fields.
     super.saveFact(fact);
+    const diskRecord: Fact = fact.fieldName.startsWith('research_')
+      ? { ...fact, value: '' }
+      : fact;
     this.db
       .prepare('INSERT OR REPLACE INTO facts (id, task_id, json) VALUES (?, ?, ?)')
-      .run(fact.id, fact.taskId, JSON.stringify(fact));
+      .run(diskRecord.id, diskRecord.taskId, JSON.stringify(diskRecord));
   }
 
   override saveArtifact(artifact: Artifact): void {
+    // Keep full rendered artifact in memory; NEVER persist raw markdown prose or research excerpts to SQLite.
     super.saveArtifact(artifact);
+    const diskRecord: Artifact = {
+      ...artifact,
+      markdown: '',
+      researchJson: undefined,
+    };
     this.db
       .prepare('INSERT OR REPLACE INTO artifacts (id, task_id, run_id, json) VALUES (?, ?, ?, ?)')
-      .run(artifact.id, artifact.taskId, artifact.runId, JSON.stringify(artifact));
+      .run(diskRecord.id, diskRecord.taskId, diskRecord.runId, JSON.stringify(diskRecord));
   }
 
   override appendEvent(

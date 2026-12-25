@@ -1,50 +1,42 @@
-import {
-  appendFileSync,
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import {
-  app,
-  BrowserWindow,
-  dialog,
-  ipcMain,
-  Menu,
-  nativeImage,
-  safeStorage,
-  Tray,
-} from 'electron';
-import { buildMcpClientConfigSnippet } from '@intra/mcp';
-import { FixtureModelAdapter, OpenAICompatibleModelAdapter, type ModelAdapter } from '@intra/models';
+import { fileURLToPath } from 'node:url';
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, Tray } from 'electron';
 import {
   DeclarativePolicyEngine,
   JsonLinesAuditExporter,
   PermissionGateway,
-  type DeclarativePolicyRule,
   type Principal,
 } from '@intra/permissions';
 import {
-  inferTemplateAndDimensions,
   LocalIpcServer,
-  RuntimeStore,
   SafeBrowserAgentController,
   TaskService,
   type AgentSessionState,
-  type ComparePlansConstraints,
-  type TaskTemplate,
 } from '@intra/runtime';
-import { IntraIpcClient } from '@intra/sdk';
 import type {
   AccessControlStateView,
-  ModelSettingsView,
+  AppLocale,
+  FindInPageResult,
   PendingExternalApproval,
-  UpdateModelSettingsInput,
-  ViewportBounds,
+  ShellShortcutAction,
 } from '../shared/ipc-types.ts';
+import { registerControlPlaneIpc } from './ipc/register-control-plane-ipc.ts';
+import { registerTabsIpc } from './ipc/register-tabs-ipc.ts';
+import { registerTasksAndSettingsIpc } from './ipc/register-tasks-ipc.ts';
+import type { MainIpcContext } from './ipc/types.ts';
+import {
+  buildAgentLlmChat,
+  buildModelAdapter,
+  createPersistentStore,
+  loadEncryptedPairedClients,
+  loadEnterprisePolicyRules,
+  loadSettings,
+  resolveIntraIpcPath,
+  resolveMcpCliScriptPath,
+  resolveStarterFixtureUrl,
+  resolveTrayIconPath,
+} from './storage.ts';
 import { ElectronTabManager, NEWTAB_URL } from './tab-manager.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -56,159 +48,16 @@ const LOCAL_USER: Principal = {
   label: 'Local Browser User',
 };
 
-interface PersistedSettingsFile {
-  mode: 'fixture' | 'byok';
-  baseUrl: string;
-  modelId: string;
-  encryptedApiKeyBase64?: string;
-}
-
-interface EncryptedPairedClientsFile {
-  encryptedBase64: string;
-}
-
-interface StoredPairedClient {
-  clientId: string;
-  label: string;
-  token: string;
-  pairedAt: string;
-}
-
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let currentLocale: AppLocale = 'zh-CN';
 let tabManager: ElectronTabManager | null = null;
 let taskService: TaskService | null = null;
 let ipcServer: LocalIpcServer | null = null;
 let lastPairedConfigJson: string | undefined;
 
 const pendingApprovals = new Map<string, (approved: boolean) => void>();
-
-async function createPersistentStore(userDataDir: string): Promise<RuntimeStore> {
-  mkdirSync(userDataDir, { recursive: true });
-  try {
-    const mod = await import('@intra/runtime');
-    const dbPath = path.join(userDataDir, 'intra-runtime.sqlite');
-    const store = new mod.SqliteRuntimeStore(dbPath);
-    store.purgeExpiredSnapshots();
-    return store;
-  } catch (err) {
-    console.warn('[Intra] Falling back to in-memory RuntimeStore:', err);
-    return new RuntimeStore();
-  }
-}
-
-function loadSettings(settingsPath: string): PersistedSettingsFile {
-  if (!existsSync(settingsPath)) {
-    return {
-      mode: 'fixture',
-      baseUrl: 'https://api.openai.com/v1',
-      modelId: 'gpt-4o-mini',
-    };
-  }
-  try {
-    const raw = JSON.parse(readFileSync(settingsPath, 'utf8')) as PersistedSettingsFile;
-    return {
-      mode: raw.mode,
-      baseUrl: raw.baseUrl,
-      modelId: raw.modelId,
-      encryptedApiKeyBase64: raw.encryptedApiKeyBase64,
-    };
-  } catch {
-    return {
-      mode: 'fixture',
-      baseUrl: 'https://api.openai.com/v1',
-      modelId: 'gpt-4o-mini',
-    };
-  }
-}
-
-function decryptApiKey(settings: PersistedSettingsFile): string {
-  if (settings.encryptedApiKeyBase64 && safeStorage.isEncryptionAvailable()) {
-    try {
-      return safeStorage.decryptString(Buffer.from(settings.encryptedApiKeyBase64, 'base64'));
-    } catch {
-      return '';
-    }
-  }
-  return '';
-}
-
-function loadEncryptedPairedClients(filePath: string): StoredPairedClient[] {
-  if (!existsSync(filePath) || !safeStorage.isEncryptionAvailable()) {
-    return [];
-  }
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as EncryptedPairedClientsFile;
-    if (!parsed.encryptedBase64) return [];
-    const plain = safeStorage.decryptString(Buffer.from(parsed.encryptedBase64, 'base64'));
-    return JSON.parse(plain) as StoredPairedClient[];
-  } catch {
-    return [];
-  }
-}
-
-function saveEncryptedPairedClients(filePath: string, clients: StoredPairedClient[]): void {
-  if (!safeStorage.isEncryptionAvailable()) {
-    // Refuse plaintext disk persistence of client credentials
-    return;
-  }
-  mkdirSync(path.dirname(filePath), { recursive: true });
-  const encryptedBase64 = safeStorage
-    .encryptString(JSON.stringify(clients))
-    .toString('base64');
-  writeFileSync(filePath, JSON.stringify({ encryptedBase64 }, null, 2), 'utf8');
-}
-
-function loadEnterprisePolicyRules(filePath: string): DeclarativePolicyRule[] {
-  if (!existsSync(filePath)) return [];
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
-    return Array.isArray(parsed) ? (parsed as DeclarativePolicyRule[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function buildModelAdapter(settings: PersistedSettingsFile): ModelAdapter {
-  const apiKey = decryptApiKey(settings);
-  if (settings.mode === 'byok' && settings.baseUrl && settings.modelId) {
-    return new OpenAICompatibleModelAdapter({
-      baseUrl: settings.baseUrl,
-      apiKey,
-      modelId: settings.modelId,
-    });
-  }
-  return new FixtureModelAdapter();
-}
-
-function resolveStarterFixtureUrl(fileName: string): string {
-  const candidates = [
-    path.resolve(__dirname, '../../../../benchmarks/fixtures', fileName),
-    path.resolve(process.cwd(), '../../benchmarks/fixtures', fileName),
-    path.resolve(process.cwd(), 'benchmarks/fixtures', fileName),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return pathToFileURL(candidate).toString();
-    }
-  }
-  return 'https://example.com';
-}
-
-function resolveMcpCliScriptPath(): string {
-  const candidates = [
-    path.resolve(__dirname, '../../../../packages/mcp-server/src/cli.ts'),
-    path.resolve(process.cwd(), '../../packages/mcp-server/src/cli.ts'),
-    path.resolve(process.cwd(), 'packages/mcp-server/src/cli.ts'),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return candidates[0]!;
-}
 
 function popOpenWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -221,29 +70,34 @@ function popOpenWindow(): void {
   mainWindow.focus();
 }
 
-function setupMenuBarTray(): void {
-  if (tray) return;
-  tray = new Tray(nativeImage.createEmpty());
-  tray.setTitle('Intra');
-  tray.setToolTip('Intra · 本地浏览器访问控制与单次证据交付');
+function updateTrayMenu(): void {
+  if (!tray) return;
+  const isEn = currentLocale === 'en';
+  tray.setToolTip(
+    isEn
+      ? 'Intra · Zero-Trust Browser Access Control & Single-Use Evidence'
+      : 'Intra · 本地浏览器访问控制与单次证据交付',
+  );
   const menu = Menu.buildFromTemplate([
     {
-      label: '打开 Intra 审批与浏览窗口',
+      label: isEn ? 'Open Intra Window' : '打开 Intra 审批与浏览窗口',
       click: () => popOpenWindow(),
     },
     {
-      label: '打开脱敏报错监控样本 (ISSUE-48291)',
+      label: isEn
+        ? 'Open Sanitized Error Sample (ISSUE-48291)'
+        : '打开脱敏报错监控样本 (ISSUE-48291)',
       click: () => {
         popOpenWindow();
         tabManager?.createTab(
-          resolveStarterFixtureUrl('fixture-error-dashboard-sanitized.html'),
+          resolveStarterFixtureUrl(__dirname, 'fixture-error-dashboard-sanitized.html'),
           { activate: true },
         );
       },
     },
     { type: 'separator' },
     {
-      label: '退出 Intra',
+      label: isEn ? 'Quit Intra' : '退出 Intra',
       click: () => {
         isQuitting = true;
         app.quit();
@@ -253,17 +107,153 @@ function setupMenuBarTray(): void {
   tray.setContextMenu(menu);
 }
 
+function setupMenuBarTray(): void {
+  if (tray) return;
+  if (process.platform === 'darwin') {
+    tray = new Tray(nativeImage.createEmpty());
+    tray.setTitle('Intra');
+  } else {
+    const iconPath = resolveTrayIconPath(__dirname);
+    const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+    tray = new Tray(icon);
+    tray.on('click', () => popOpenWindow());
+  }
+  updateTrayMenu();
+}
+
+function dispatchShortcut(action: ShellShortcutAction): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('shell:shortcut', action);
+}
+
+function setupApplicationMenu(): void {
+  const isEn = currentLocale === 'en';
+  const isMac = process.platform === 'darwin';
+  const template: Electron.MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            label: app.name || 'Intra',
+            submenu: [
+              { role: 'about' as const },
+              { type: 'separator' as const },
+              { role: 'hide' as const },
+              { role: 'hideOthers' as const },
+              { role: 'unhide' as const },
+              { type: 'separator' as const },
+              { role: 'quit' as const },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: isEn ? 'Edit' : '编辑',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: isEn ? 'File' : '文件',
+      submenu: [
+        {
+          label: isEn ? 'New Tab' : '新建标签页',
+          accelerator: 'CmdOrCtrl+T',
+          click: () => dispatchShortcut('new-tab'),
+        },
+        {
+          label: isEn ? 'Close Tab' : '关闭标签页',
+          accelerator: 'CmdOrCtrl+W',
+          click: () => dispatchShortcut('close-tab'),
+        },
+        {
+          label: isEn ? 'Reopen Closed Tab' : '恢复已关闭标签页',
+          accelerator: 'CmdOrCtrl+Shift+T',
+          click: () => dispatchShortcut('reopen-tab'),
+        },
+        { type: 'separator' },
+        {
+          label: isEn ? 'Focus Address Bar' : '聚焦地址栏',
+          accelerator: 'CmdOrCtrl+L',
+          click: () => dispatchShortcut('focus-address'),
+        },
+        {
+          label: isEn ? 'Find in Page' : '页内查找',
+          accelerator: 'CmdOrCtrl+F',
+          click: () => dispatchShortcut('toggle-find'),
+        },
+      ],
+    },
+    {
+      label: isEn ? 'View' : '视图',
+      submenu: [
+        {
+          label: isEn ? 'Reload' : '刷新页面',
+          accelerator: 'CmdOrCtrl+R',
+          click: () => dispatchShortcut('reload-tab'),
+        },
+        {
+          label: isEn ? 'Back' : '后退',
+          accelerator: 'CmdOrCtrl+[',
+          click: () => dispatchShortcut('go-back'),
+        },
+        {
+          label: isEn ? 'Forward' : '前进',
+          accelerator: 'CmdOrCtrl+]',
+          click: () => dispatchShortcut('go-forward'),
+        },
+        { type: 'separator' },
+        {
+          label: isEn ? 'Zoom In' : '放大',
+          accelerator: 'CmdOrCtrl+=',
+          click: () => dispatchShortcut('zoom-in'),
+        },
+        {
+          label: isEn ? 'Zoom Out' : '缩小',
+          accelerator: 'CmdOrCtrl+-',
+          click: () => dispatchShortcut('zoom-out'),
+        },
+        {
+          label: isEn ? 'Actual Size (100%)' : '实际大小 (100%)',
+          accelerator: 'CmdOrCtrl+0',
+          click: () => dispatchShortcut('zoom-reset'),
+        },
+        { type: 'separator' },
+        {
+          label: isEn ? 'Toggle AI Panel' : '切换右侧 AI 面板',
+          accelerator: 'CmdOrCtrl+K',
+          click: () => dispatchShortcut('toggle-chat'),
+        },
+        {
+          label: isEn ? 'Switch Workspace' : '切换账号工作区',
+          accelerator: 'Alt+S',
+          click: () => dispatchShortcut('switch-space'),
+        },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 async function createMainWindow(): Promise<void> {
   const userDataDir = app.getPath('userData');
   const settingsPath = path.join(userDataDir, 'model-settings.json');
   const pairedClientsPath = path.join(userDataDir, 'paired-clients.enc.json');
   const policyRulesPath = path.join(userDataDir, 'policy-rules.json');
   const auditStreamPath = path.join(userDataDir, 'audit-stream.jsonl');
-  const socketPath = path.join(userDataDir, 'intra-runtime.sock');
-  const mcpCliScriptPath = resolveMcpCliScriptPath();
+  const socketPath = resolveIntraIpcPath(userDataDir);
+  const mcpCliScriptPath = resolveMcpCliScriptPath(__dirname);
   const quotedCli = JSON.stringify(mcpCliScriptPath);
-  const pairClaudeCmd = `node --experimental-strip-types ${quotedCli} pair --target claude`;
-  const pairCursorCmd = `node --experimental-strip-types ${quotedCli} pair --target cursor`;
+  const nodeRunPrefix = mcpCliScriptPath.endsWith('.ts')
+    ? 'node --experimental-strip-types '
+    : 'node ';
+  const pairClaudeCmd = `${nodeRunPrefix}${quotedCli} pair --target claude`;
+  const pairCursorCmd = `${nodeRunPrefix}${quotedCli} pair --target cursor`;
 
   let currentSettings = loadSettings(settingsPath);
   const store = await createPersistentStore(userDataDir);
@@ -279,14 +269,40 @@ async function createMainWindow(): Promise<void> {
   });
   const permissions = new PermissionGateway({ policyEngine, auditExporter });
 
+  const isRecordingFrames = Boolean(process.env['INTRA_RECORD_FRAMES_DIR']);
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 960,
     minHeight: 640,
-    titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 14, y: 14 },
-    backgroundColor: '#fafafa',
+    ...(process.platform === 'darwin'
+      ? isRecordingFrames
+        ? {
+            titleBarStyle: 'hiddenInset' as const,
+            trafficLightPosition: { x: 15, y: 15 },
+            backgroundColor: '#f4f5f7',
+          }
+        : {
+            titleBarStyle: 'hiddenInset' as const,
+            trafficLightPosition: { x: 15, y: 15 },
+            vibrancy: 'under-window' as const,
+            visualEffectState: 'followWindow' as const,
+            backgroundColor: '#00000000',
+          }
+      : process.platform === 'win32'
+        ? {
+            titleBarStyle: 'hidden' as const,
+            titleBarOverlay: {
+              color: '#f7f7f8',
+              symbolColor: '#18181b',
+              height: 42,
+            },
+            backgroundColor: '#f7f7f8',
+          }
+        : {
+            backgroundColor: '#f4f4f6',
+          }),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.cjs'),
       nodeIntegration: false,
@@ -297,6 +313,7 @@ async function createMainWindow(): Promise<void> {
   });
 
   setupMenuBarTray();
+  setupApplicationMenu();
 
   // Keep resident in macOS menu bar on window close unless explicitly quitting
   mainWindow.on('close', (e) => {
@@ -325,6 +342,8 @@ async function createMainWindow(): Promise<void> {
       funnelMetrics: broker?.getFunnelMetrics(),
       policyRuleCount: policyEngine.listRules().length,
       registeredProfileCount: broker?.getRegisteredProfileCount() ?? 0,
+      securityAlerts: broker?.listSecurityAlerts().slice(0, 10) ?? [],
+      lineageSummary: broker?.getLineageSummary(),
       frozen: broker?.isFrozen() ?? false,
       pairClaudeCmd,
       pairCursorCmd,
@@ -345,14 +364,18 @@ async function createMainWindow(): Promise<void> {
     });
   };
 
-  tabManager = new ElectronTabManager(mainWindow, broadcastTabs);
+  const broadcastFindResult = (result: FindInPageResult) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('tabs:findResult', result);
+  };
+
+  tabManager = new ElectronTabManager(mainWindow, broadcastTabs, broadcastFindResult);
   taskService = new TaskService({
     store,
     permissions,
     browserEngine: tabManager,
     modelAdapter: buildModelAdapter(currentSettings),
   });
-
   taskService.simulateAppRestart();
 
   store.onEvent((ev) => {
@@ -372,33 +395,8 @@ async function createMainWindow(): Promise<void> {
     isFrozen: () => ipcServer?.broker.isFrozen() ?? false,
     ownerUserId: LOCAL_USER.ownerUserId,
     resolveStarterErrorUrl: () =>
-      resolveStarterFixtureUrl('fixture-error-dashboard-sanitized.html'),
-    callLlmChat:
-      currentSettings.mode === 'byok' && decryptApiKey(currentSettings)
-        ? async (systemPrompt, userPrompt) => {
-            const apiKey = decryptApiKey(currentSettings);
-            const url = `${currentSettings.baseUrl.replace(/\/+$/, '')}/chat/completions`;
-            const resp = await fetch(url, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiKey}`,
-              },
-              body: JSON.stringify({
-                model: currentSettings.modelId,
-                messages: [
-                  { role: 'system', content: systemPrompt },
-                  { role: 'user', content: userPrompt },
-                ],
-                temperature: 0.1,
-              }),
-            });
-            const data = (await resp.json()) as {
-              choices?: Array<{ message?: { content?: string } }>;
-            };
-            return data.choices?.[0]?.message?.content ?? '{"nextAction":{"type":"done"},"reply":"已完成查看。"}';
-          }
-        : undefined,
+      resolveStarterFixtureUrl(__dirname, 'fixture-error-dashboard-sanitized.html'),
+    callLlmChat: buildAgentLlmChat(currentSettings),
     onStateChanged: broadcastAgentSession,
   });
 
@@ -408,6 +406,10 @@ async function createMainWindow(): Promise<void> {
     agentSession,
     ownerUserId: LOCAL_USER.ownerUserId,
     requireAuthToken: true,
+    autoFreezeOnAlert: true,
+    onSecurityAlert: () => {
+      broadcastAccessControl();
+    },
     onApprovalRequired: async (req) => {
       if (!mainWindow || mainWindow.isDestroyed()) return false;
       popOpenWindow();
@@ -463,7 +465,6 @@ async function createMainWindow(): Promise<void> {
     },
   });
 
-  // Restore user-confirmed paired clients from OS Keychain encrypted storage
   for (const saved of loadEncryptedPairedClients(pairedClientsPath)) {
     ipcServer.broker.restorePairedClient(saved);
   }
@@ -487,561 +488,138 @@ async function createMainWindow(): Promise<void> {
     ipcMain.handle(channel, listener);
   };
 
-  handleTrusted('tabs:list', (e) => {
-    assertTrustedSender(e);
-    return {
-      tabs: tabManager!.listTabs(),
-      activeTabId: tabManager!.getActiveTabId(),
-    };
-  });
-
-  handleTrusted('tabs:create', (e, url?: string, partition?: string) => {
-    assertTrustedSender(e);
-    return tabManager!.createTab(url || NEWTAB_URL, { activate: true, partition });
-  });
-
-  handleTrusted('tabs:openBenchmarkSample', (e) => {
-    assertTrustedSender(e);
-    return [
-      tabManager!.createTab(resolveStarterFixtureUrl('page_a.html'), {
-        selected: true,
-        activate: true,
-      }),
-      tabManager!.createTab(resolveStarterFixtureUrl('page_b.html'), {
-        selected: true,
-        activate: false,
-      }),
-      tabManager!.createTab(resolveStarterFixtureUrl('page_c.html'), {
-        selected: true,
-        activate: false,
-      }),
-    ];
-  });
-
-  handleTrusted('tabs:openErrorConsoleSample', (e) => {
-    assertTrustedSender(e);
-    const mainSample = tabManager!.createTab(
-      resolveStarterFixtureUrl('fixture-error-dashboard-sanitized.html'),
-      { activate: true },
-    );
-    tabManager!.createTab(resolveStarterFixtureUrl('internal_error_console.html'), {
-      activate: false,
-    });
-    return mainSample;
-  });
-
-  handleTrusted('tabs:close', (e, tabId: string) => {
-    assertTrustedSender(e);
-    tabManager!.closeTab(tabId);
-  });
-
-  handleTrusted('tabs:activate', (e, tabId: string | null) => {
-    assertTrustedSender(e);
-    tabManager!.activateTab(tabId);
-  });
-
-  handleTrusted('tabs:navigate', (e, tabId: string, urlOrQuery: string) => {
-    assertTrustedSender(e);
-    tabManager!.navigate(tabId, urlOrQuery);
-  });
-
-  handleTrusted('tabs:goBack', (e, tabId: string) => {
-    assertTrustedSender(e);
-    tabManager!.goBack(tabId);
-  });
-
-  handleTrusted('tabs:goForward', (e, tabId: string) => {
-    assertTrustedSender(e);
-    tabManager!.goForward(tabId);
-  });
-
-  handleTrusted('tabs:reload', (e, tabId: string) => {
-    assertTrustedSender(e);
-    tabManager!.reload(tabId);
-  });
-
-  handleTrusted('tabs:toggleSelected', (e, tabId: string) => {
-    assertTrustedSender(e);
-    return tabManager!.toggleSelected(tabId);
-  });
-
-  handleTrusted('tabs:setViewportBounds', (e, bounds: ViewportBounds) => {
-    assertTrustedSender(e);
-    tabManager!.setViewportBounds(bounds);
-  });
-
-  handleTrusted(
-    'tabs:setAirlockOverlay',
-    (e, tabId: string, mode: 'auto' | 'landmark' | 'clear') => {
-      assertTrustedSender(e);
-      return tabManager!.setAirlockOverlay(tabId, mode);
-    },
-  );
-
-  handleTrusted('tabs:focusQuote', (e, sourceId: string, exactText?: string) => {
-    assertTrustedSender(e);
-    return tabManager!.focusSource(sourceId, exactText);
-  });
-
-  handleTrusted('tasks:list', (e) => {
-    assertTrustedSender(e);
-    return taskService!.listUserTasks(LOCAL_USER);
-  });
-
-  handleTrusted(
-    'tasks:createFromSelectedTabs',
-    async (
-      e,
-      input: {
-        goal: string;
-        template?: TaskTemplate;
-        tabIds: string[];
-        constraints: ComparePlansConstraints;
-      },
-    ) => {
-      assertTrustedSender(e);
-      const selectedInfos = input.tabIds
-        .map((id) => tabManager!.getTabInfo(id))
-        .filter((t): t is NonNullable<typeof t> => Boolean(t && !t.isNewTab));
-
-      if (selectedInfos.length === 0) {
-        throw new Error('请先打开并选择至少 1 个真实网页标签。');
-      }
-
-      const inferred = inferTemplateAndDimensions(input.goal);
-      const chosenTemplate: TaskTemplate = input.template ?? inferred.template;
-      const mergedConstraints: ComparePlansConstraints = {
-        ...input.constraints,
-        dimensions:
-          input.constraints.dimensions && input.constraints.dimensions.length > 0
-            ? input.constraints.dimensions
-            : inferred.dimensions,
-      };
-
-      const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-      for (const tab of selectedInfos) {
-        permissions.addGrant({
-          id: `grant_${Date.now()}_${tab.id}`,
-          principalId: LOCAL_USER.id,
-          taskId: '*',
-          resourceRef: tab.id,
-          documentVersion: tab.documentVersion,
-          stateFingerprint: tab.documentVersion,
-          actions: ['page:read_visible_text', 'model:send_excerpts'],
-          purpose: input.goal,
-          expiresAt,
-        });
-      }
-
-      return taskService!.createTask(
-        {
-          requestId: `ui_${Date.now()}`,
-          template: chosenTemplate,
-          goal: input.goal,
-          sources: selectedInfos.map((t) => ({
-            sourceId: t.id,
-            url: t.sanitizedUrl,
-            title: t.title,
-            tabId: t.id,
-            documentVersion: t.documentVersion,
-          })),
-          constraints: mergedConstraints,
-        },
-        LOCAL_USER,
-      );
-    },
-  );
-
-  handleTrusted(
-    'tasks:rerun',
-    async (
-      e,
-      input: {
-        taskId: string;
-        changes: Partial<ComparePlansConstraints>;
-        reuseFacts: boolean;
-      },
-    ) => {
-      assertTrustedSender(e);
-      if (!input.reuseFacts) {
-        const task = taskService!.store.getTask(input.taskId);
-        if (task) {
-          const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-          const refreshedSources = task.sources.map((s) => {
-            const liveTab = tabManager!.getTabInfo(s.sourceId);
-            const docVer = liveTab?.documentVersion ?? s.documentVersion;
-            permissions.addGrant({
-              id: `grant_refetch_${Date.now()}_${s.sourceId}`,
-              principalId: LOCAL_USER.id,
-              taskId: task.id,
-              resourceRef: s.sourceId,
-              documentVersion: docVer,
-              stateFingerprint: docVer,
-              actions: ['page:read_visible_text', 'model:send_excerpts'],
-              purpose: `Refetch for ${task.goal}`,
-              expiresAt,
-            });
-            return {
-              ...s,
-              documentVersion: docVer,
-              url: liveTab?.sanitizedUrl ?? s.url,
-              title: liveTab?.title ?? s.title,
-            };
-          });
-          return taskService!.rerunTask(
-            input.taskId,
-            {
-              requestId: `ui_refetch_${Date.now()}`,
-              changes: input.changes,
-              reuseFacts: false,
-              sources: refreshedSources,
-            },
-            LOCAL_USER,
-          );
-        }
-      }
-
-      return taskService!.rerunTask(
-        input.taskId,
-        {
-          requestId: `ui_rerun_${Date.now()}`,
-          changes: input.changes,
-          reuseFacts: input.reuseFacts,
-        },
-        LOCAL_USER,
-      );
-    },
-  );
-
-  handleTrusted('tasks:delete', (e, taskId: string) => {
-    assertTrustedSender(e);
-    taskService!.deleteTask(taskId, LOCAL_USER);
-  });
-
-  handleTrusted('runs:get', (e, runId: string) => {
-    assertTrustedSender(e);
-    return taskService!.getRun(runId, LOCAL_USER);
-  });
-
-  handleTrusted('runs:events', (e, runId: string, afterSeq = 0) => {
-    assertTrustedSender(e);
-    return taskService!.getRunEvents(runId, afterSeq, LOCAL_USER);
-  });
-
-  handleTrusted('runs:pause', (e, runId: string) => {
-    assertTrustedSender(e);
-    return taskService!.pauseRun(runId, LOCAL_USER);
-  });
-
-  handleTrusted('runs:resume', (e, runId: string) => {
-    assertTrustedSender(e);
-    return taskService!.resumeRun(runId, LOCAL_USER);
-  });
-
-  handleTrusted('runs:cancel', (e, runId: string) => {
-    assertTrustedSender(e);
-    return taskService!.cancelRun(runId, LOCAL_USER);
-  });
-
-  handleTrusted('artifacts:get', (e, artifactId: string) => {
-    assertTrustedSender(e);
-    return taskService!.getArtifact(artifactId, LOCAL_USER);
-  });
-
-  handleTrusted('artifacts:exportMarkdown', async (e, artifactId: string) => {
-    assertTrustedSender(e);
-    const art = taskService!.getArtifact(artifactId, LOCAL_USER);
-    const result = await dialog.showSaveDialog(mainWindow!, {
-      title: '导出 Intra 选型报告',
-      defaultPath: `intra-selection-v${art.version}.md`,
-      filters: [{ name: 'Markdown', extensions: ['md'] }],
-    });
-    if (result.canceled || !result.filePath) {
-      return { saved: false };
-    }
-    writeFileSync(result.filePath, art.markdown, 'utf8');
-    return { saved: true, filePath: result.filePath };
-  });
-
-  handleTrusted('evidence:get', (e, evidenceId: string) => {
-    assertTrustedSender(e);
-    return taskService!.getEvidence(evidenceId, LOCAL_USER);
-  });
-
-  const toSettingsView = (): ModelSettingsView => ({
-    mode: currentSettings.mode,
-    baseUrl: currentSettings.baseUrl,
-    modelId: currentSettings.modelId,
-    hasApiKey: Boolean(decryptApiKey(currentSettings)),
-    ipcSocketPath: socketPath,
+  const ctx: MainIpcContext = {
+    localUser: LOCAL_USER,
+    mainWindow,
+    tabManager,
+    taskService,
+    permissions,
+    ipcServer,
+    agentSession,
+    pendingApprovals,
+    settingsPath,
+    pairedClientsPath,
+    socketPath,
+    mcpCliScriptPath,
     pairClaudeCmd,
     pairCursorCmd,
-  });
-
-  handleTrusted('settings:get', (e) => {
-    assertTrustedSender(e);
-    return toSettingsView();
-  });
-
-  handleTrusted('settings:update', (e, input: UpdateModelSettingsInput) => {
-    assertTrustedSender(e);
-    const next: PersistedSettingsFile = {
-      ...currentSettings,
-      mode: input.mode,
-      baseUrl: input.baseUrl.trim() || 'https://api.openai.com/v1',
-      modelId: input.modelId.trim() || 'gpt-4o-mini',
-    };
-    if (input.apiKey !== undefined && input.apiKey.trim().length > 0) {
-      if (!safeStorage.isEncryptionAvailable()) {
-        throw new Error('系统钥匙串加密不可用，出于安全红线禁止明文落盘保存 API Key。');
-      }
-      next.encryptedApiKeyBase64 = safeStorage
-        .encryptString(input.apiKey.trim())
-        .toString('base64');
-    }
-    currentSettings = next;
-    mkdirSync(path.dirname(settingsPath), { recursive: true });
-    writeFileSync(settingsPath, JSON.stringify(currentSettings, null, 2), 'utf8');
-    taskService!.setModelAdapter(buildModelAdapter(currentSettings));
-    return toSettingsView();
-  });
-
-  handleTrusted('ipc:respondApproval', (e, approvalId: string, approved: boolean) => {
-    assertTrustedSender(e);
-    const resolver = pendingApprovals.get(approvalId);
-    if (resolver) {
-      pendingApprovals.delete(approvalId);
-      resolver(approved);
-    }
-  });
-
-  // ===== v0.1 Single-Use Snapshot Access Control Handlers =====
-
-  handleTrusted('ac:getState', (e) => {
-    assertTrustedSender(e);
-    return buildAccessControlState();
-  });
-
-  handleTrusted('ac:confirmPairing', (e, pairingId: string, approved: boolean) => {
-    assertTrustedSender(e);
-    const res = ipcServer!.broker.confirmPairing(pairingId, approved);
-    if (res.approved && res.token) {
-      saveEncryptedPairedClients(
-        pairedClientsPath,
-        ipcServer!.broker.exportPairedClientsForKeychain(),
-      );
-      lastPairedConfigJson = buildMcpClientConfigSnippet({
-        cliScriptPath: mcpCliScriptPath,
-        socketPath,
-        authToken: res.token,
-        agentLabel: res.label ?? 'Claude Code',
-      });
-    }
-    broadcastAccessControl();
-    return { approved: res.approved, mcpConfigJson: lastPairedConfigJson };
-  });
-
-  handleTrusted('ac:revokeClient', (e, clientId: string) => {
-    assertTrustedSender(e);
-    const ok = ipcServer!.broker.revokePairedClient(clientId);
-    saveEncryptedPairedClients(
-      pairedClientsPath,
-      ipcServer!.broker.exportPairedClientsForKeychain(),
-    );
-    broadcastAccessControl();
-    return ok;
-  });
-
-  handleTrusted(
-    'ac:preparePreview',
-    async (e, requestId: string, tabId: string, mode?: 'auto' | 'landmark') => {
-      assertTrustedSender(e);
-      const preview = await ipcServer!.broker.prepareCandidatePreview(requestId, tabId, undefined, {
-        extractionMode: mode ?? 'auto',
-      });
-      if (preview.payload) {
-        void tabManager!.setAirlockOverlay(
-          tabId,
-          mode === 'landmark' ? 'landmark' : 'auto',
-          undefined,
-          preview.recipient,
-        );
-      } else {
-        void tabManager!.setAirlockOverlay(tabId, 'clear');
-      }
-      return preview;
+    getSettings: () => currentSettings,
+    setSettings: (next) => {
+      currentSettings = next;
     },
-  );
-
-  handleTrusted('ac:updateFields', (e, requestId: string, selectedFieldKeys: string[]) => {
-    assertTrustedSender(e);
-    return ipcServer!.broker.updateCandidateFields(requestId, selectedFieldKeys);
-  });
-
-  handleTrusted('ac:checkFreshness', (e, requestId: string) => {
-    assertTrustedSender(e);
-    return ipcServer!.broker.checkCandidateFreshness(requestId);
-  });
-
-  handleTrusted('ac:approveOnce', async (e, requestId: string, previewHash: string) => {
-    assertTrustedSender(e);
-    const res = await ipcServer!.broker.approveOnce(requestId, previewHash);
-    const activeId = tabManager?.getActiveTabId();
-    if (activeId) void tabManager!.setAirlockOverlay(activeId, 'clear');
-    return res;
-  });
-
-  handleTrusted(
-    'ac:rejectOrStop',
-    (e, requestId: string, mode: 'rejected' | 'cancelled' = 'rejected') => {
-      assertTrustedSender(e);
-      const activeId = tabManager?.getActiveTabId();
-      if (activeId) void tabManager!.setAirlockOverlay(activeId, 'clear');
-      return ipcServer!.broker.rejectOrStopByUser(requestId, mode);
+    getLastPairedConfigJson: () => lastPairedConfigJson,
+    setLastPairedConfigJson: (json) => {
+      lastPairedConfigJson = json;
     },
-  );
+    setLocale: (locale) => {
+      currentLocale = locale;
+      updateTrayMenu();
+      setupApplicationMenu();
+    },
+    resolveFixtureUrl: (fileName) => resolveStarterFixtureUrl(__dirname, fileName),
+    buildAccessControlState,
+    broadcastAccessControl,
+    assertTrustedSender,
+    handleTrusted,
+  };
 
-  handleTrusted('ac:setFrozen', async (e, frozen: boolean) => {
-    assertTrustedSender(e);
-    const res = ipcServer!.broker.setFrozen(frozen);
-    if (frozen) {
-      const activeId = tabManager?.getActiveTabId();
-      if (activeId) await tabManager!.setAirlockOverlay(activeId, 'clear');
-    }
-    broadcastAccessControl();
-    return res;
-  });
-
-  handleTrusted('ac:locateEvidence', (e, evidenceId: string) => {
-    assertTrustedSender(e);
-    return ipcServer!.broker.locateEvidence(null, evidenceId);
-  });
-
-  handleTrusted('ac:pauseForLogin', (e, requestId: string) => {
-    assertTrustedSender(e);
-    const ok = ipcServer!.broker.pauseForManualLogin(requestId);
-    broadcastAccessControl();
-    return ok;
-  });
-
-  handleTrusted('ac:exportDiagnostics', async (e) => {
-    assertTrustedSender(e);
-    const metrics = ipcServer!.broker.getFunnelMetrics();
-    const res = await dialog.showSaveDialog(mainWindow!, {
-      title: '导出 Intra 纯数字脱敏诊断指标',
-      defaultPath: `intra-v01-metrics-${new Date().toISOString().slice(0, 10)}.json`,
-      filters: [{ name: 'JSON', extensions: ['json'] }],
-    });
-    if (res.canceled || !res.filePath) {
-      return { saved: false };
-    }
-    writeFileSync(res.filePath, `${JSON.stringify(metrics, null, 2)}\n`, 'utf8');
-    return { saved: true, filePath: res.filePath };
-  });
-
-  handleTrusted('ac:clearLocalRecords', (e) => {
-    assertTrustedSender(e);
-    ipcServer!.broker.clearLocalRecords();
-    broadcastAccessControl();
-  });
-
-  // ===== v0.2 Safe Controlled Browser Agent Session Handlers (Plan, Takeover & AI Chat) =====
-
-  handleTrusted('agent:getState', (e) => {
-    assertTrustedSender(e);
-    return agentSession.getState();
-  });
-
-  handleTrusted('agent:sendChat', (e, goal: string, tabId?: string) => {
-    assertTrustedSender(e);
-    return agentSession.runChatGoal(goal, tabId);
-  });
-
-  handleTrusted('agent:takeOver', (e) => {
-    assertTrustedSender(e);
-    return agentSession.takeOver();
-  });
-
-  handleTrusted('agent:resume', (e) => {
-    assertTrustedSender(e);
-    return agentSession.resumeFromTakeover();
-  });
-
-  handleTrusted('agent:stop', (e) => {
-    assertTrustedSender(e);
-    return agentSession.stopSession();
-  });
-
-  handleTrusted('agent:rewind', (e, stepId: string) => {
-    assertTrustedSender(e);
-    return agentSession.rewindToStep(stepId);
-  });
-
-  handleTrusted('agent:clear', (e) => {
-    assertTrustedSender(e);
-    return agentSession.clearChat();
-  });
-
-  handleTrusted('ac:triggerSimulatedRead', async (e) => {
-    assertTrustedSender(e);
-    // Open simulated internal error console if no real tab is open
-    const realTabs = tabManager!.listTabs().filter((t) => !t.isNewTab);
-    if (realTabs.length === 0) {
-      tabManager!.createTab(
-        resolveStarterFixtureUrl('fixture-error-dashboard-sanitized.html'),
-        { activate: true },
-      );
-    }
-
-    const demoToken = 'intra_pair_local_demo_claude_code';
-    const existingDemo = ipcServer!.broker
-      .listPairedClients()
-      .find((c) => c.clientId === 'claude_code_demo');
-    if (!existingDemo) {
-      ipcServer!.broker.restorePairedClient({
-        clientId: 'claude_code_demo',
-        label: 'Claude Code',
-        token: demoToken,
-      });
-    }
-
-    const client = new IntraIpcClient({
-      sendRawLine: (line) => ipcServer!.handleRawJsonLine(line),
-      authToken: demoToken,
-      agentId: 'claude_code_demo',
-      agentLabel: 'Claude Code',
-    });
-
-    // Fire non-blocking read request (`waitTimeoutMs: 0`) and let user experience Section 3.3 preview
-    const started = await client.delivery.requestRead({
-      purpose: '排查支付失败的调用路径',
-      waitTimeoutMs: 0,
-    });
-    return { ok: true, message: `已收到读取请求 (${started.requestId})` };
-  });
-
-  handleTrusted('ipc:triggerDemoCall', async (e) => {
-    assertTrustedSender(e);
-    return ipcRendererFallbackDemo();
-  });
-
-  async function ipcRendererFallbackDemo() {
-    tabManager!.createTab(resolveStarterFixtureUrl('internal_error_console.html'), {
-      activate: true,
-    });
-    const pairReq = await ipcServer!.broker.requestPairing({
-      clientLabel: 'Claude Code',
-      waitTimeoutMs: 0,
-    });
-    broadcastAccessControl();
-    return { ok: true, error: pairReq.pairingId };
-  }
+  registerTabsIpc(ctx);
+  registerTasksAndSettingsIpc(ctx);
+  registerControlPlaneIpc(ctx);
 
   if (process.env['ELECTRON_RENDERER_URL']) {
     await mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL']);
   } else {
     await mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   }
+
+  if (process.env['INTRA_AUTO_DEMO'] === 'multi-agent') {
+    const stepDelayMs = Number(process.env['INTRA_AUTO_DEMO_DELAY_MS']) || 650;
+    const recordDir = process.env['INTRA_RECORD_FRAMES_DIR'];
+    if (recordDir) {
+      void (async () => {
+        mkdirSync(recordDir, { recursive: true });
+        const frames: Array<{
+          index: number;
+          timeMs: number;
+          windowWidth: number;
+          windowHeight: number;
+          viewBounds: { x: number; y: number; width: number; height: number } | null;
+          hasView: boolean;
+        }> = [];
+        const startMs = Date.now();
+        let capturing = true;
+        let frameIndex = 0;
+
+        const captureLoop = (async () => {
+          while (capturing && mainWindow && !mainWindow.isDestroyed()) {
+            const loopStart = Date.now();
+            try {
+              const shellImg = await mainWindow.webContents.capturePage();
+              const viewSnap = tabManager ? await tabManager.captureActiveViewSnapshot() : null;
+              const [winW, winH] = mainWindow.getContentSize();
+              const prefix = `frame_${String(frameIndex).padStart(4, '0')}`;
+              writeFileSync(path.join(recordDir, `${prefix}.shell.png`), shellImg.toPNG());
+              if (viewSnap) {
+                writeFileSync(path.join(recordDir, `${prefix}.view.png`), viewSnap.png);
+              }
+              frames.push({
+                index: frameIndex,
+                timeMs: Math.max(0, loopStart - startMs),
+                windowWidth: winW ?? 1440,
+                windowHeight: winH ?? 900,
+                viewBounds: viewSnap?.bounds ?? null,
+                hasView: Boolean(viewSnap),
+              });
+              frameIndex += 1;
+            } catch {
+              // Skip transient frame capture errors during layout/exit
+            }
+            const elapsed = Date.now() - loopStart;
+            const waitMs = Math.max(30, 150 - elapsed);
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+        })();
+
+        popOpenWindow();
+        await new Promise((r) => setTimeout(r, 900));
+        const finalState = await agentSession.runMultiAgentDemo(undefined, { stepDelayMs });
+        await new Promise((r) => setTimeout(r, 3200));
+        capturing = false;
+        await captureLoop;
+        writeFileSync(
+          path.join(recordDir, 'manifest.json'),
+          JSON.stringify(
+            {
+              recordedAt: new Date().toISOString(),
+              stepDelayMs,
+              finalStatus: finalState.status,
+              finalGoal: finalState.goal,
+              finalActor: finalState.actor,
+              frameCount: frames.length,
+              frames,
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        await ipcServer?.stop();
+        isQuitting = true;
+        app.quit();
+      })();
+    } else {
+      setTimeout(() => {
+        popOpenWindow();
+        void agentSession.runMultiAgentDemo(undefined, { stepDelayMs });
+      }, 1200);
+    }
+  }
+}
+
+if (process.env['INTRA_USER_DATA_DIR']) {
+  mkdirSync(process.env['INTRA_USER_DATA_DIR'], { recursive: true });
+  app.setPath('userData', process.env['INTRA_USER_DATA_DIR']);
 }
 
 app.on('before-quit', () => {

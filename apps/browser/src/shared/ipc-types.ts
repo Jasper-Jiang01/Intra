@@ -3,9 +3,11 @@ import type {
   AgentSessionState,
   Artifact,
   CandidatePreviewView,
+  ClientScope,
   ComparePlansConstraints,
   DeliveryAuditRecord,
   Evidence,
+  LineageGraphSnapshot,
   OnboardingFunnelMetrics,
   PairedClientRecord,
   PendingPairingRequest,
@@ -16,6 +18,9 @@ import type {
   Task,
   TaskTemplate,
 } from '@intra/runtime';
+import type { SecurityAlertEvent } from '@intra/permissions';
+
+export type AppLocale = 'zh-CN' | 'en';
 
 export interface BrowserTabInfo {
   id: string;
@@ -31,7 +36,29 @@ export interface BrowserTabInfo {
   canGoForward: boolean;
   selectedForTask: boolean;
   leasedByAgents?: string[];
+  zoomPercent?: number;
 }
+
+export interface FindInPageResult {
+  tabId: string;
+  activeMatchOrdinal: number;
+  matches: number;
+}
+
+export type ShellShortcutAction =
+  | 'new-tab'
+  | 'close-tab'
+  | 'reopen-tab'
+  | 'focus-address'
+  | 'toggle-find'
+  | 'reload-tab'
+  | 'go-back'
+  | 'go-forward'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'zoom-reset'
+  | 'toggle-chat'
+  | 'switch-space';
 
 export interface ViewportBounds {
   x: number;
@@ -77,6 +104,8 @@ export interface AccessControlStateView {
   funnelMetrics?: OnboardingFunnelMetrics;
   policyRuleCount?: number;
   registeredProfileCount?: number;
+  securityAlerts?: SecurityAlertEvent[];
+  lineageSummary?: { nodeCount: number; edgeCount: number };
   frozen?: boolean;
   pairClaudeCmd: string;
   pairCursorCmd: string;
@@ -88,6 +117,17 @@ export interface TaskListEntry {
   runs: Run[];
 }
 
+export interface AppUpdateCheckResult {
+  status: 'up-to-date' | 'update-available' | 'error';
+  currentVersion: string;
+  latestVersion?: string;
+  releaseUrl: string;
+  downloadUrl: string;
+  releaseNotes?: string;
+  checkedAt: string;
+  error?: string;
+}
+
 export interface IntraBridgeApi {
   tabs: {
     list: () => Promise<{ tabs: BrowserTabInfo[]; activeTabId: string | null }>;
@@ -95,11 +135,19 @@ export interface IntraBridgeApi {
     openBenchmarkSample: () => Promise<BrowserTabInfo[]>;
     openErrorConsoleSample: () => Promise<BrowserTabInfo>;
     close: (tabId: string) => Promise<void>;
+    reopenClosed: () => Promise<BrowserTabInfo | null>;
     activate: (tabId: string | null) => Promise<void>;
     navigate: (tabId: string, urlOrQuery: string) => Promise<void>;
     goBack: (tabId: string) => Promise<void>;
     goForward: (tabId: string) => Promise<void>;
     reload: (tabId: string) => Promise<void>;
+    adjustZoom: (tabId: string, action: 'in' | 'out' | 'reset') => Promise<number>;
+    findInPage: (
+      tabId: string,
+      query: string,
+      options?: { forward?: boolean; findNext?: boolean },
+    ) => Promise<void>;
+    stopFindInPage: (tabId: string) => Promise<void>;
     toggleSelected: (tabId: string) => Promise<BrowserTabInfo[]>;
     setViewportBounds: (bounds: ViewportBounds) => Promise<void>;
     setAirlockOverlay: (
@@ -107,6 +155,8 @@ export interface IntraBridgeApi {
       mode: 'auto' | 'landmark' | 'clear',
     ) => Promise<{ includedCount: number; excludedCount: number }>;
     focusQuote: (sourceId: string, exactText?: string) => Promise<boolean>;
+    onFindResult: (cb: (result: FindInPageResult) => void) => () => void;
+    onShortcut: (cb: (action: ShellShortcutAction) => void) => () => void;
     onUpdated: (
       cb: (payload: { tabs: BrowserTabInfo[]; activeTabId: string | null }) => void,
     ) => () => void;
@@ -144,6 +194,11 @@ export interface IntraBridgeApi {
   settings: {
     get: () => Promise<ModelSettingsView>;
     update: (input: UpdateModelSettingsInput) => Promise<ModelSettingsView>;
+    setLocale: (locale: AppLocale) => Promise<void>;
+  };
+  updates: {
+    check: () => Promise<AppUpdateCheckResult>;
+    openDownload: (url?: string) => Promise<boolean>;
   };
   externalIpc: {
     triggerDemoCall: () => Promise<{ ok: boolean; error?: string }>;
@@ -155,6 +210,7 @@ export interface IntraBridgeApi {
     confirmPairing: (
       pairingId: string,
       approved: boolean,
+      scopes?: ClientScope[],
     ) => Promise<{ approved: boolean; mcpConfigJson?: string }>;
     revokeClient: (clientId: string) => Promise<boolean>;
     preparePreview: (
@@ -181,18 +237,24 @@ export interface IntraBridgeApi {
     pauseForLogin: (requestId: string) => Promise<boolean>;
     exportDiagnostics: () => Promise<{ saved: boolean; filePath?: string }>;
     clearLocalRecords: () => Promise<void>;
+    getLineageGraph: () => Promise<LineageGraphSnapshot>;
     setFrozen: (frozen: boolean) => Promise<{ frozen: boolean; wipedRequests: number }>;
     triggerSimulatedRead: () => Promise<{ ok: boolean; message?: string }>;
     onStateUpdated: (cb: (state: AccessControlStateView) => void) => () => void;
   };
   agentSession: {
     getState: () => Promise<AgentSessionState>;
-    sendChat: (goal: string, tabId?: string) => Promise<AgentSessionState>;
+    sendChat: (
+      goal: string,
+      tabId?: string,
+      options?: { readOnly?: boolean; actorLabel?: string },
+    ) => Promise<AgentSessionState>;
     takeOver: () => Promise<AgentSessionState>;
     resume: () => Promise<AgentSessionState>;
     stop: () => Promise<AgentSessionState>;
     rewind: (stepId: string) => Promise<AgentSessionState>;
     clear: () => Promise<AgentSessionState>;
+    runMultiAgentDemo: (tabId?: string) => Promise<AgentSessionState>;
     onStateUpdated: (cb: (state: AgentSessionState) => void) => () => void;
   };
 }
