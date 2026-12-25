@@ -8,21 +8,39 @@ export function redactSensitiveText(rawText: string): string {
   if (!rawText) return rawText;
   return (
     rawText
+      // 0. Strip zero-width & bidi invisible obfuscation characters
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+      // 0.1. Multi-line PEM private key blocks
+      .replace(
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+        '[REDACTED_PRIVATE_KEY]',
+      )
+      // 0.2. Embedded credentials in URLs & database connection strings
+      .replace(
+        /\b((?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|ftp):\/\/[^\/\s:@'"]+:)(?!\[REDACTED\])([^\/\s@'"]+)@/gi,
+        '$1[REDACTED]@',
+      )
       // 1. Authorization & Cookie HTTP headers (supports `:`, `=`, and table pipe ` | ` layouts)
       .replace(
         /\b(Authorization|Proxy-Authorization)\s*(?:[:=]|\|)\s*(?:Bearer\s+|Basic\s+|Token\s+|Digest\s+)?[^\s,;'"|\n]+/gi,
         '$1: [REDACTED]',
       )
       .replace(/\bBearer\s+[A-Za-z0-9._\-~+/=]{8,}\b/g, 'Bearer [REDACTED]')
+      .replace(/\bBearer%20(?!\[REDACTED\])[A-Za-z0-9._\-~+/=%]{8,}/gi, 'Bearer%20[REDACTED]')
       .replace(/\b(Cookie|Set-Cookie)\s*(?:[:=]|\|)\s*[^\n]+/gi, '$1: [REDACTED]')
       // 2. Explicit API key / token / secret / CSRF header & table cell assignments
       .replace(
         /\b(X-API-Key|X-Auth-Token|X-Access-Token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret[-_]?key|private[-_]?key|session[-_]?id|csrf(?:[-_]?token)?|password|passwd)\s*(?:[:=]|\|)\s*['"]?[A-Za-z0-9_\-./+=]{6,}['"]?/gi,
         '$1: [REDACTED]',
       )
-      // 3. Inline URL query tokens inside logs / stack traces / breadcrumbs / request tables
+      // 2.1. JSON-escaped sensitive key-value pairs (e.g., \"password\": \"secret\")
       .replace(
-        /([?&](?:token|auth|csrf|access_token|id_token|refresh_token|sso_token|api_key|apikey|key|secret|session|session_id|password|code)=)[^&\s#'"|]+/gi,
+        /\\"(password|passwd|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|api_key|apiKey|secret_key|secretKey|private_key|privateKey|authorization|cookie|cardPan|card_number|cardNumber|cvv)\\"\s*:\s*\\"(?!\[REDACTED)[^\\"]+\\"/gi,
+        '\\"$1\\": \\"[REDACTED]\\"',
+      )
+      // 3. Inline URL query tokens (raw & URL-encoded) inside logs / stack traces / breadcrumbs / request tables
+      .replace(
+        /((?:%3F|%26|[?&]|(?<![A-Za-z0-9_]))(?:token|auth|authz|csrf|access_token|id_token|refresh_token|sso_token|api_key|apikey|key|secret|session|session_id|sid|password|code|ticket|st|sig|signature)(?:=|%3D))(?!\[REDACTED)(?:[^&\s#'"|%]|%(?!26|23|20))+/gi,
         '$1[REDACTED]',
       )
       // 4. High-entropy credential token formats (JWT, GitHub PAT, OpenAI/Anthropic/Stripe/AWS/Slack keys)
@@ -102,11 +120,16 @@ export function buildDomCaptureScript(): string {
     function redactText(text) {
       if (!text) return text;
       return text
+        .replace(/[\\u200B-\\u200F\\u202A-\\u202E\\u2060\\uFEFF]/g, '')
+        .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+        .replace(/\\b((?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|redis(?:s)?|amqp(?:s)?|ftp):\\/\\/[^\\/\\s:@'"]+:)(?!\\[REDACTED\\])([^\\/\\s@'"]+)@/gi, '$1[REDACTED]@')
         .replace(/\\b(Authorization|Proxy-Authorization)\\s*(?:[:=]|\\|)\\s*(?:Bearer\\s+|Basic\\s+|Token\\s+|Digest\\s+)?[^\\s,;'"|\\n]+/gi, '$1: [REDACTED]')
         .replace(/\\bBearer\\s+[A-Za-z0-9._\\-~+/=]{8,}\\b/g, 'Bearer [REDACTED]')
+        .replace(/\\bBearer%20(?!\\[REDACTED\\])[A-Za-z0-9._\\-~+/=%]{8,}/gi, 'Bearer%20[REDACTED]')
         .replace(/\\b(Cookie|Set-Cookie)\\s*(?:[:=]|\\|)\\s*[^\\n]+/gi, '$1: [REDACTED]')
         .replace(/\\b(X-API-Key|X-Auth-Token|X-Access-Token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret[-_]?key|private[-_]?key|session[-_]?id|csrf(?:[-_]?token)?|password|passwd)\\s*(?:[:=]|\\|)\\s*['"]?[A-Za-z0-9_\\-./+=]{6,}['"]?/gi, '$1: [REDACTED]')
-        .replace(/([?&](?:token|auth|csrf|access_token|id_token|refresh_token|sso_token|api_key|apikey|key|secret|session|session_id|password|code)=)[^&\\s#'"|]+/gi, '$1[REDACTED]')
+        .replace(/\\\\"(password|passwd|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|api_key|apiKey|secret_key|secretKey|private_key|privateKey|authorization|cookie|cardPan|card_number|cardNumber|cvv)\\\\"\\s*:\\s*\\\\"(?!\\[REDACTED)[^\\\\"]+\\\\"/gi, '\\\\"$1\\\\": \\\\"[REDACTED]\\\\"')
+        .replace(/((?:%3F|%26|[?&]|(?<![A-Za-z0-9_]))(?:token|auth|authz|csrf|access_token|id_token|refresh_token|sso_token|api_key|apikey|key|secret|session|session_id|sid|password|code|ticket|st|sig|signature)(?:=|%3D))(?!\\[REDACTED)(?:[^&\\s#'"|%]|%(?!26|23|20))+/gi, '$1[REDACTED]')
         .replace(/\\beyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b/g, '[REDACTED_JWT]')
         .replace(/\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\\b/g, '[REDACTED_TOKEN]')
         .replace(/\\bgithub_pat_[A-Za-z0-9_]{20,}\\b/g, '[REDACTED_TOKEN]')

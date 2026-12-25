@@ -319,8 +319,11 @@ export class LocalIpcServer {
         const principal = this.resolveCallerPrincipal(req, false);
         return service.getRun(String(p.runId), principal);
       }
-      case 'runs.waitForCompletion':
+      case 'runs.waitForCompletion': {
+        const principal = this.resolveCallerPrincipal(req, false);
+        service.getRun(String(p.runId), principal);
         return service.waitForRun(String(p.runId));
+      }
       case 'runs.events': {
         const principal = this.resolveCallerPrincipal(req, false);
         return service.getRunEvents(String(p.runId), Number(p.afterSeq ?? 0), principal);

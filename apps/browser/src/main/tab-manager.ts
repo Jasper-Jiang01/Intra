@@ -32,10 +32,20 @@ interface ManagedTab {
 }
 
 const BROWSING_PARTITION = 'persist:intra-browsing';
+const TAINT_HEADER_NAMES = new Set([
+  'authorization',
+  'cookie',
+  'x-api-key',
+  'x-auth-token',
+  'x-csrf-token',
+  'x-access-token',
+]);
+const MAX_HEADER_TAINTS_PER_TAB = 64;
 
 export class ElectronTabManager implements BrowserEngine {
   private readonly win: BrowserWindow;
   private readonly tabs = new Map<string, ManagedTab>();
+  private readonly headerTaintsByWebContentsId = new Map<number, Set<string>>();
   private activeTabId: string | null = null;
   private tabSeq = 0;
   private bounds: ViewportBounds = { x: 0, y: 88, width: 1000, height: 640, visible: true };
@@ -48,6 +58,22 @@ export class ElectronTabManager implements BrowserEngine {
     this.configureBrowsingSession();
   }
 
+  private recordHeaderTaint(webContentsId: number | undefined, rawValue: string): void {
+    if (webContentsId === undefined) return;
+    const trimmed = rawValue.trim();
+    if (trimmed.length < 8) return;
+    let bucket = this.headerTaintsByWebContentsId.get(webContentsId);
+    if (!bucket) {
+      bucket = new Set<string>();
+      this.headerTaintsByWebContentsId.set(webContentsId, bucket);
+    }
+    if (bucket.size >= MAX_HEADER_TAINTS_PER_TAB) {
+      const oldest = bucket.values().next().value;
+      if (oldest !== undefined) bucket.delete(oldest);
+    }
+    bucket.add(trimmed);
+  }
+
   private configureBrowsingSession(): void {
     if (this.sessionConfigured) return;
     this.sessionConfigured = true;
@@ -56,6 +82,38 @@ export class ElectronTabManager implements BrowserEngine {
     // Deny sensitive hardware/ambient permissions by default
     browsingSession.setPermissionRequestHandler((_wc, _permission, callback) => {
       callback(false);
+    });
+
+    // Capture active session credentials purely in memory (never written to disk or renderer)
+    // so second-pass sanitization and egress checks block non-standard proprietary tokens.
+    browsingSession.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = details.requestHeaders;
+      for (const [headerName, headerVal] of Object.entries(headers)) {
+        const lower = headerName.toLowerCase();
+        if (!TAINT_HEADER_NAMES.has(lower)) continue;
+        const val = Array.isArray(headerVal) ? headerVal.join('; ') : String(headerVal ?? '');
+        if (!val) continue;
+
+        if (lower === 'cookie') {
+          for (const pair of val.split(';')) {
+            const eqIdx = pair.indexOf('=');
+            if (eqIdx === -1) continue;
+            const cookieVal = pair.slice(eqIdx + 1).trim();
+            if (cookieVal.length >= 8) {
+              this.recordHeaderTaint(details.webContentsId, cookieVal);
+            }
+          }
+        } else if (lower === 'authorization') {
+          const stripped = val.replace(/^(?:Bearer|Basic|Token|Digest)\s+/i, '').trim();
+          this.recordHeaderTaint(details.webContentsId, stripped);
+          if (stripped !== val.trim()) {
+            this.recordHeaderTaint(details.webContentsId, val);
+          }
+        } else {
+          this.recordHeaderTaint(details.webContentsId, val);
+        }
+      }
+      callback({ cancel: false });
     });
   }
 
@@ -142,11 +200,24 @@ export class ElectronTabManager implements BrowserEngine {
     wc.on('did-navigate', (_e, navUrl) => {
       if (navUrl === 'about:blank') return;
       if (managed.url && managed.url !== navUrl) {
+        try {
+          const prevOrigin = new URL(managed.url).origin;
+          const nextOrigin = new URL(navUrl).origin;
+          if (prevOrigin !== nextOrigin) {
+            this.headerTaintsByWebContentsId.delete(wc.id);
+          }
+        } catch {
+          this.headerTaintsByWebContentsId.delete(wc.id);
+        }
         managed.docSeq += 1;
       }
       managed.url = navUrl;
       this.syncLayout();
       this.onChange();
+    });
+
+    wc.on('destroyed', () => {
+      this.headerTaintsByWebContentsId.delete(wc.id);
     });
 
     wc.on('did-navigate-in-page', (_e, navUrl) => {
@@ -180,6 +251,7 @@ export class ElectronTabManager implements BrowserEngine {
     if (children.includes(managed.view)) {
       this.win.contentView.removeChildView(managed.view);
     }
+    this.headerTaintsByWebContentsId.delete(managed.view.webContents.id);
     managed.view.webContents.close();
     this.tabs.delete(tabId);
 
@@ -481,6 +553,37 @@ export class ElectronTabManager implements BrowserEngine {
     return true;
   }
 
+  async getSessionTaints(sourceId: string): Promise<string[]> {
+    const managed = this.tabs.get(sourceId);
+    if (!managed || managed.view.webContents.isDestroyed() || managed.url === NEWTAB_URL) {
+      return [];
+    }
+
+    const taints = new Set<string>();
+    const wcId = managed.view.webContents.id;
+    const headerSet = this.headerTaintsByWebContentsId.get(wcId);
+    if (headerSet) {
+      for (const v of headerSet) taints.add(v);
+    }
+
+    const info = this.toTabInfo(managed);
+    if (info.url.startsWith('http://') || info.url.startsWith('https://')) {
+      try {
+        const browsingSession = session.fromPartition(BROWSING_PARTITION);
+        const cookies = await browsingSession.cookies.get({ url: info.url });
+        for (const c of cookies) {
+          if (c.value && c.value.length >= 8) {
+            taints.add(c.value);
+          }
+        }
+      } catch {
+        // Ignore cookie lookup failures for inaccessible URLs
+      }
+    }
+
+    return [...taints];
+  }
+
   async extractErrorRecord(
     sourceId: string,
     profile: ErrorExtractorProfile = DEFAULT_ERROR_EXTRACTOR_PROFILE,
@@ -510,11 +613,13 @@ export class ElectronTabManager implements BrowserEngine {
       true,
     )) as RawDomErrorCandidate;
     const info = this.toTabInfo(managed);
+    const sessionTaints = await this.getSessionTaints(sourceId);
     return finalizeErrorRecordExtraction({
       raw,
       url: info.url,
       documentVersion: info.documentVersion,
       profile,
+      sessionTaints,
     });
   }
 }

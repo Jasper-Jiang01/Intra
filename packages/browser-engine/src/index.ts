@@ -52,7 +52,28 @@ export interface BrowserEngine {
     sourceId: string,
     profile?: ErrorExtractorProfile,
   ): Promise<ErrorRecordExtractionResult>;
+  getSessionTaints?(sourceId: string): Promise<string[]> | string[];
 }
+
+const DEFAULT_ALLOWED_QUERY_KEYS = new Set([
+  'env',
+  'environment',
+  'page',
+  'per_page',
+  'limit',
+  'offset',
+  'sort',
+  'order',
+  'tab',
+  'view',
+  'lang',
+  'locale',
+  'region',
+  'project',
+  'service',
+  'release',
+  'plan',
+]);
 
 const SENSITIVE_QUERY_KEYS = new Set([
   'token',
@@ -66,8 +87,10 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'x_api_key',
   'x-api-key',
   'auth',
+  'authz',
   'session',
   'session_id',
+  'sid',
   'code',
   'secret',
   'client_secret',
@@ -78,20 +101,45 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'sig',
   'signature',
   'credential',
+  'ticket',
+  'st',
 ]);
 
 /**
- * Strips sensitive query parameters and fragments from a URL before persistence or model dispatch.
+ * Allowlist-first URL sanitizer.
+ * Strips embedded credentials (`user:pass@`), fragments, and every query parameter not in
+ * the explicit allowlist (or whose value triggers `redactSensitiveText`).
  */
-export function sanitizeUrl(rawUrl: string): string {
+export function sanitizeUrl(
+  rawUrl: string,
+  options?: { allowedQueryKeys?: Iterable<string> },
+): string {
   try {
     const parsed = new URL(rawUrl);
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+    parsed.username = '';
+    parsed.password = '';
+    parsed.hash = '';
+
+    const allowed = new Set(DEFAULT_ALLOWED_QUERY_KEYS);
+    if (options?.allowedQueryKeys) {
+      for (const k of options.allowedQueryKeys) {
+        const lower = k.toLowerCase();
+        if (!SENSITIVE_QUERY_KEYS.has(lower)) {
+          allowed.add(lower);
+        }
+      }
+    }
+
+    for (const [key, val] of [...parsed.searchParams.entries()]) {
+      const lower = key.toLowerCase();
+      if (
+        SENSITIVE_QUERY_KEYS.has(lower) ||
+        !allowed.has(lower) ||
+        redactSensitiveText(val) !== val
+      ) {
         parsed.searchParams.delete(key);
       }
     }
-    parsed.hash = '';
     return parsed.toString();
   } catch {
     return rawUrl;
@@ -180,6 +228,7 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
   private readonly pages = new Map<string, FixturePageInput>();
   private readonly attempts = new Map<string, number>();
   private readonly leases = new Map<string, Set<string>>();
+  private readonly sessionTaints = new Map<string, string[]>();
   private activeSourceId: string | null = null;
   private tabCounter = 0;
   public readonly focusedHistory: Array<{ sourceId: string; exactText?: string }> = [];
@@ -210,6 +259,14 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
       ...existing,
       selectedText,
     });
+  }
+
+  setSessionTaints(sourceId: string, taints: string[]): void {
+    this.sessionTaints.set(sourceId, [...taints]);
+  }
+
+  getSessionTaints(sourceId: string): string[] {
+    return [...(this.sessionTaints.get(sourceId) ?? [])];
   }
 
   getDocumentVersion(sourceId: string): string {
@@ -356,6 +413,7 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
       url: page.url,
       documentVersion: page.documentVersion,
       profile,
+      sessionTaints: this.getSessionTaints(sourceId),
     });
   }
 }

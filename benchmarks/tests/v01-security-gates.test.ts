@@ -8,6 +8,7 @@ import {
   buildDomErrorExtractScript,
   finalizeErrorRecordExtraction,
   OfflineFixtureBrowserEngine,
+  sanitizeUrl,
   type RawDomErrorCandidate,
 } from '@intra/browser-engine';
 import { IntraMcpServer } from '@intra/mcp';
@@ -602,5 +603,181 @@ describe('Intra v0.1 Security & Two-Phase Snapshot Acceptance Gates (T13–T20)'
     browserEngine.setUserSelection('tab_custom_grafana', '');
     const located = await callMcpTool(claude.mcp, 'intra_locate_evidence', { evidenceId: evId });
     expect(located.json['located']).toBe(true);
+  });
+
+  it('T21: blocks anti-bypass obfuscation (multi-line JSON, zero-width chars, URL-encoded secrets, PEM keys, DB DSNs, Luhn cards) and enforces allowlist URL sanitization', async () => {
+    const { browserEngine, ipcServer, pairClient, callMcpTool } = createHarness();
+    const claude = await pairClient('Claude Code');
+
+    expect(
+      sanitizeUrl(
+        'https://user:pass@corp.internal/err?ticket=sso_999&st=ST-123&env=production#frag',
+      ),
+    ).toBe('https://corp.internal/err?env=production');
+
+    browserEngine.registerPage({
+      sourceId: 'tab_bypass_suite',
+      url: 'https://monitor.corp.internal/errors/E-2100?ticket=sso_secret_77&st=ST-999&env=prod#hash',
+      html: `<!DOCTYPE html><html><body>
+        <span data-intra-tenant="corp-cn-prod">corp-cn-prod</span>
+        <span data-intra-project="payment-core">payment-core</span>
+        <span data-intra-record-id="E-2100">E-2100</span>
+        <div data-intra-field="errorType">SanitizerBypassProbe</div>
+        <pre data-intra-field="stackSummary">Step 1: payload={
+  "cardPan": "4111111111111111",
+  "cvv": "998",
+  "password": "MySecretPassword99!",
+  "client_secret": "cs_live_secret_8877"
+}
+Step 2: header=Bea\u200Brer tok_zw_9988776655
+Step 3: query=token%3Dencoded_secret_991 and Bearer%20enc_bearer_992233
+Step 4: -----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAv3secretline1
+secretline2END
+-----END RSA PRIVATE KEY-----
+Step 5: dsn=postgres://admin:DbPass99!@db.internal:5432/prod
+Step 6: rawCard=4111 1111 1111 1111
+Step 7: escaped={\\"password\\": \\"EscapedPass42!\\"}</pre>
+      </body></html>`,
+      documentVersion: 'doc_v1',
+    });
+
+    const started = await callMcpTool(claude.mcp, 'intra_request_read', {
+      purpose: '测试反绕过第二遍脱敏',
+      waitTimeoutMs: 0,
+    });
+    const reqId = String(started.json['requestId']);
+    const preview = await ipcServer.broker.prepareCandidatePreview(reqId, 'tab_bypass_suite');
+    expect(preview.extractionError).toBeUndefined();
+    expect(preview.anchor?.sanitizedUrl).toBe('https://monitor.corp.internal/errors/E-2100?env=prod');
+
+    const lockRes = await ipcServer.broker.approveOnce(reqId, preview.previewHash);
+    expect(lockRes.ok).toBe(true);
+    const consumed = await callMcpTool(claude.mcp, 'intra_get_result', { requestId: reqId });
+    expect(consumed.isError).toBe(false);
+
+    const serialized = JSON.stringify(consumed.json);
+    const forbidden = [
+      '4111111111111111',
+      '4111 1111 1111 1111',
+      '998',
+      'MySecretPassword99!',
+      'cs_live_secret_8877',
+      'tok_zw_9988776655',
+      'encoded_secret_991',
+      'enc_bearer_992233',
+      'MIIEowIBAAKCAQEAv3secretline1',
+      'DbPass99!',
+      'EscapedPass42!',
+      'sso_secret_77',
+      'ST-999',
+    ];
+    for (const secret of forbidden) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(serialized).toContain('[REDACTED_RAW_BODY]');
+    expect(serialized).toContain('[REDACTED_PRIVATE_KEY]');
+    expect(serialized).toContain('[REDACTED_CARD]');
+  });
+
+  it('T22: redacts non-standard active session taints in raw, URL-encoded, and Base64 forms', async () => {
+    const { browserEngine, ipcServer, pairClient, callMcpTool } = createHarness();
+    const claude = await pairClient('Claude Code');
+
+    const proprietarySecret = 'mycorp_weird_sess_4419_xyz';
+    const urlEncoded = encodeURIComponent(`sid:${proprietarySecret}`);
+    const base64Secret = Buffer.from(proprietarySecret, 'utf8').toString('base64');
+
+    browserEngine.registerPage({
+      sourceId: 'tab_taint',
+      url: 'https://monitor.corp.internal/errors/E-2200',
+      html: `<!DOCTYPE html><html><body>
+        <span data-intra-tenant="corp-cn-prod">corp-cn-prod</span>
+        <span data-intra-project="auth-gateway">auth-gateway</span>
+        <span data-intra-record-id="E-2200">E-2200</span>
+        <div data-intra-field="errorType">SessionLeakProbe</div>
+        <pre data-intra-field="stackSummary">raw=${proprietarySecret}
+urlenc=${urlEncoded}
+b64=${base64Secret}
+normal=AuthMiddleware.verifyRequest failed at line 42</pre>
+      </body></html>`,
+      documentVersion: 'doc_v1',
+    });
+    browserEngine.setSessionTaints('tab_taint', [proprietarySecret]);
+
+    const started = await callMcpTool(claude.mcp, 'intra_request_read', {
+      purpose: '测试活跃会话动态污点拦截',
+      waitTimeoutMs: 0,
+    });
+    const reqId = String(started.json['requestId']);
+    const preview = await ipcServer.broker.prepareCandidatePreview(reqId, 'tab_taint');
+    expect(preview.extractionError).toBeUndefined();
+
+    const previewStr = JSON.stringify(preview.payload);
+    expect(previewStr).not.toContain(proprietarySecret);
+    expect(previewStr).not.toContain(urlEncoded);
+    expect(previewStr).not.toContain(base64Secret);
+    expect(previewStr).toContain('[REDACTED_SESSION_SECRET]');
+    expect(previewStr).toContain('AuthMiddleware.verifyRequest failed at line 42');
+
+    expect((await ipcServer.broker.approveOnce(reqId, preview.previewHash)).ok).toBe(true);
+    const consumed = await callMcpTool(claude.mcp, 'intra_get_result', { requestId: reqId });
+    expect(consumed.isError).toBe(false);
+    const deliveredStr = JSON.stringify(consumed.json);
+    expect(deliveredStr).not.toContain(proprietarySecret);
+    expect(deliveredStr).not.toContain(base64Secret);
+  });
+
+  it('T23: flags unknown high-entropy tokens with masked previews and fails closed at the egress gate when a live taint matches a locked snapshot', async () => {
+    const { browserEngine, ipcServer, pairClient, callMcpTool } = createHarness();
+    const claude = await pairClient('Claude Code');
+
+    const unknownToken = 'k9X7mQ2vP8nL4wR6zT1bC5fJ3hY0dN';
+    browserEngine.registerPage({
+      sourceId: 'tab_entropy_egress',
+      url: 'https://monitor.corp.internal/errors/E-2300',
+      html: `<!DOCTYPE html><html><body>
+        <span data-intra-tenant="corp-cn-prod">corp-cn-prod</span>
+        <span data-intra-project="settlement-api">settlement-api</span>
+        <span data-intra-record-id="E-2300">E-2300</span>
+        <div data-intra-field="errorType">EntropyGateProbe</div>
+        <pre data-intra-field="stackSummary">custom_sig=${unknownToken}
+request_uuid=550e8400-e29b-41d4-a716-446655440000
+at packages/core/src/PermissionGateway.ts:84</pre>
+      </body></html>`,
+      documentVersion: 'doc_v1',
+    });
+
+    const started = await callMcpTool(claude.mcp, 'intra_request_read', {
+      purpose: '测试高熵预警与出口不变量熔断',
+      waitTimeoutMs: 0,
+    });
+    const reqId = String(started.json['requestId']);
+    const preview = await ipcServer.broker.prepareCandidatePreview(reqId, 'tab_entropy_egress');
+    expect(preview.extractionError).toBeUndefined();
+
+    // High-entropy token flagged with maskedPreview ONLY (never leaks full secret); UUID & file path ignored
+    expect(preview.suspiciousSpans?.length).toBe(1);
+    const span = preview.suspiciousSpans![0]!;
+    expect(span.fieldKey).toBe('stackSummary');
+    expect(span.reason).toBe('high_entropy_token');
+    expect(span.maskedPreview).toBe('k9X7…0dN');
+    expect(JSON.stringify(preview.suspiciousSpans)).not.toContain(unknownToken);
+
+    // Approve & lock payload BEFORE the taint is discovered
+    expect((await ipcServer.broker.approveOnce(reqId, preview.previewHash)).ok).toBe(true);
+    expect(ipcServer.broker.hasInMemoryPayload(reqId)).toBe(true);
+
+    // Simulate live session taint appearing right before MCP consumes the snapshot
+    browserEngine.setSessionTaints('tab_entropy_egress', [unknownToken]);
+
+    const blocked = await callMcpTool(claude.mcp, 'intra_get_result', { requestId: reqId });
+    expect(blocked.isError).toBe(true);
+    expect(blocked.json['error']).toBe('PERMISSION_DENIED');
+    expect(JSON.stringify(blocked.json)).not.toContain(unknownToken);
+    expect(ipcServer.broker.hasInMemoryPayload(reqId)).toBe(false);
+
+    const audits = ipcServer.broker.listDeliveryAudits();
+    expect(audits.some((a) => a.decision === 'denied_egress_leak_blocked')).toBe(true);
   });
 });

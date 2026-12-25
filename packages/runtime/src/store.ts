@@ -39,6 +39,7 @@ export interface DeliveryAuditRecord {
     | 'cancelled'
     | 'denied_unauthorized'
     | 'denied_stale_or_switched'
+    | 'denied_egress_leak_blocked'
     | 'prompt_injection_flagged';
   sourceAnchorRef: string;
 }

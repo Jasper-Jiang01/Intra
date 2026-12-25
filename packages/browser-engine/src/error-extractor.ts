@@ -19,6 +19,7 @@ export interface ErrorExtractorProfile {
   recordIdSelectors: string[];
   fields: ErrorFieldRule[];
   defaultExcludedCategories: string[];
+  allowedQueryKeys?: string[];
 }
 
 export const DEFAULT_ERROR_EXTRACTOR_PROFILE: ErrorExtractorProfile = {
@@ -134,6 +135,14 @@ export type ExtractionFailureCode =
   | 'MISSING_REQUIRED_FIELDS'
   | 'TAB_UNAVAILABLE';
 
+export interface SuspiciousSpan {
+  fieldKey: string;
+  fieldLabel: string;
+  maskedPreview: string;
+  reason: 'high_entropy_token' | 'sensitive_keyword_context';
+  entropy?: number;
+}
+
 export interface ErrorRecordExtractionSuccess {
   ok: true;
   profileId: string;
@@ -145,6 +154,7 @@ export interface ErrorRecordExtractionSuccess {
   excludedCategories: string[];
   quoteAnchorText: string;
   capturedAt: string;
+  suspiciousSpans?: SuspiciousSpan[];
 }
 
 export interface ErrorRecordExtractionFailure {
@@ -170,31 +180,314 @@ export interface RawDomErrorCandidate {
   rawFields: Record<string, string>;
 }
 
+const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g;
+
+const RAW_BODY_SECRET_KEY_RE =
+  /(?:\\"|")(?:\s*)(?:cvv|cardPan|pan|card_number|cardNumber|password|passwd|client_secret|clientSecret)(?:\s*)(?:\\"|")\s*:/i;
+
+const JSON_KV_SECRET_RE =
+  /((?:\\"|")(?:password|passwd|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|api_key|apiKey|secret_key|secretKey|private_key|privateKey|authorization|cookie|cardPan|card_number|cardNumber|cvv)(?:\\"|")\s*:\s*)(?:\\"(?!\[REDACTED)[^\\"]+\\"|"(?!\[REDACTED)[^"]+")/gi;
+
+export function stripZeroWidthChars(raw: string): string {
+  return raw.replace(ZERO_WIDTH_RE, '');
+}
+
+/**
+ * Redacts balanced single-line and multi-line `{ ... }` JSON-like blocks that contain
+ * sensitive raw-body keys (e.g. `cardPan`, `cvv`, `password`, `client_secret`), as well as
+ * standalone sensitive JSON key-value pairs (both normal and `\"`-escaped).
+ */
+function redactMultiLineSensitiveJson(text: string): string {
+  if (!text.includes('{') && !text.includes(':')) return text;
+
+  let result = text;
+
+  // Innermost-first balanced brace scan so outer log envelopes are preserved while raw sensitive bodies vanish.
+  if (result.includes('{') && result.includes('}')) {
+    const stack: number[] = [];
+    const replacements: Array<{ start: number; end: number }> = [];
+
+    for (let i = 0; i < result.length; i += 1) {
+      const ch = result[i];
+      if (ch === '{') {
+        stack.push(i);
+      } else if (ch === '}' && stack.length > 0) {
+        const start = stack.pop()!;
+        const end = i + 1;
+        // Skip if already fully inside a queued replacement
+        if (replacements.some((r) => start >= r.start && end <= r.end)) {
+          continue;
+        }
+        const snippet = result.slice(start, end);
+        // Ignore outer objects whose only sensitive match is inside a nested block we already replaced
+        let residual = snippet;
+        const innerMatches = replacements.filter((r) => r.start >= start && r.end <= end);
+        for (let k = innerMatches.length - 1; k >= 0; k -= 1) {
+          const m = innerMatches[k]!;
+          residual =
+            residual.slice(0, m.start - start) +
+            '[REDACTED_RAW_BODY]' +
+            residual.slice(m.end - start);
+        }
+        if (RAW_BODY_SECRET_KEY_RE.test(residual)) {
+          // Drop any inner replacements superseded by this enclosing object
+          for (let k = replacements.length - 1; k >= 0; k -= 1) {
+            const m = replacements[k]!;
+            if (m.start >= start && m.end <= end) {
+              replacements.splice(k, 1);
+            }
+          }
+          replacements.push({ start, end });
+        }
+      }
+    }
+
+    if (replacements.length > 0) {
+      replacements.sort((a, b) => b.start - a.start);
+      for (const r of replacements) {
+        result = result.slice(0, r.start) + '[REDACTED_RAW_BODY]' + result.slice(r.end);
+      }
+    }
+  }
+
+  result = result.replace(JSON_KV_SECRET_RE, (_m, prefix: string) => {
+    const isEscaped = prefix.trimStart().startsWith('\\"');
+    return isEscaped ? `${prefix}\\"[REDACTED]\\"` : `${prefix}"[REDACTED]"`;
+  });
+
+  return result;
+}
+
+function passesLuhn(digits: string): boolean {
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    let digit = digits.charCodeAt(i) - 48;
+    if (digit < 0 || digit > 9) return false;
+    if (shouldDouble) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
+function redactPaymentCardNumbers(text: string): string {
+  return text.replace(/(?<![A-Za-z0-9_])(?:\d[ -]?){12,18}\d(?![A-Za-z0-9_])/g, (match) => {
+    const digits = match.replace(/[ -]/g, '');
+    if (digits.length < 13 || digits.length > 19) return match;
+    if (digits.length >= 16) {
+      if (passesLuhn(digits) || digits.startsWith('62')) {
+        return '[REDACTED_CARD]';
+      }
+      return match;
+    }
+    // For 13-15 digits, avoid redacting bare Unix millisecond timestamps
+    const hasSeparator = /[ -]/.test(match);
+    const isLikelyCardPrefix = /^(?:4|3[47]|5[1-5])/.test(digits);
+    if (passesLuhn(digits) && (hasSeparator || isLikelyCardPrefix)) {
+      return '[REDACTED_CARD]';
+    }
+    return match;
+  });
+}
+
+function expandTaintVariants(sessionTaints?: readonly string[]): string[] {
+  if (!sessionTaints || sessionTaints.length === 0) return [];
+  const variants = new Set<string>();
+  for (const raw of sessionTaints) {
+    const clean = raw.trim();
+    if (clean.length < 8) continue;
+    variants.add(clean);
+    const urlEnc = encodeURIComponent(clean);
+    if (urlEnc.length >= 8 && urlEnc !== clean) {
+      variants.add(urlEnc);
+    }
+    if (clean.length >= 10) {
+      const b64 = Buffer.from(clean, 'utf8').toString('base64');
+      variants.add(b64);
+      const b64NoPad = b64.replace(/=+$/, '');
+      if (b64NoPad.length >= 10 && b64NoPad !== b64) {
+        variants.add(b64NoPad);
+      }
+    }
+  }
+  return [...variants].sort((a, b) => b.length - a.length);
+}
+
+function redactSessionTaints(text: string, sessionTaints?: readonly string[]): string {
+  const variants = expandTaintVariants(sessionTaints);
+  if (variants.length === 0 || !text) return text;
+  let result = text;
+  for (const v of variants) {
+    if (result.includes(v)) {
+      result = result.split(v).join('[REDACTED_SESSION_SECRET]');
+    }
+  }
+  return result;
+}
+
+function redactPercentEncodedSecrets(text: string, sessionTaints?: readonly string[]): string {
+  if (!text.includes('%')) return text;
+  return text.replace(/[^\s"'<>|]+/g, (chunk) => {
+    if (!/%[0-9A-Fa-f]{2}/.test(chunk)) return chunk;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(chunk);
+    } catch {
+      return chunk;
+    }
+    if (decoded === chunk) return chunk;
+    if (
+      redactSessionTaints(decoded, sessionTaints) !== decoded ||
+      redactSensitiveText(decoded) !== decoded ||
+      redactMultiLineSensitiveJson(decoded) !== decoded
+    ) {
+      return '[REDACTED_ENCODED_SECRET]';
+    }
+    return chunk;
+  });
+}
+
+function shannonEntropy(str: string): number {
+  const freq = new Map<string, number>();
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i]!;
+    freq.set(ch, (freq.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  const len = str.length;
+  for (const count of freq.values()) {
+    const p = count / len;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+/**
+ * Flags high-entropy unknown tokens in sanitized output so human reviewers can inspect them
+ * in the approval preview. Stores ONLY a masked preview — never the full secret value.
+ */
+export function detectSuspiciousSpans(fields: readonly SanitizedFieldEntry[]): SuspiciousSpan[] {
+  const spans: SuspiciousSpan[] = [];
+  const seen = new Set<string>();
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const fileExtRe = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|java|rs|json|html|css|yml|yaml|sql|log)$/i;
+  const pureIdentRe = /^[A-Za-z._]+$/;
+
+  for (const field of fields) {
+    const parts = field.value.split(/[\s,;:'"()\[\]{}=|<>]+/);
+    for (const rawTok of parts) {
+      const tok = rawTok.replace(/^[.`]+|[.`]+$/g, '');
+      if (tok.length < 20) continue;
+      if (tok.startsWith('[REDACTED') || tok.includes('[REDACTED')) continue;
+      if (tok.includes('/') || tok.includes('\\')) continue;
+      if (/^https?:\/\//i.test(tok)) continue;
+      if (uuidRe.test(tok)) continue;
+      if (fileExtRe.test(tok)) continue;
+      if (pureIdentRe.test(tok)) continue;
+
+      const hasDigit = /\d/.test(tok);
+      const hasUpper = /[A-Z]/.test(tok);
+      const hasLower = /[a-z]/.test(tok);
+      const hasSymbol = /[^A-Za-z0-9]/.test(tok);
+      if (!hasDigit || !((hasUpper && hasLower) || hasSymbol)) continue;
+
+      const entropy = Number(shannonEntropy(tok).toFixed(2));
+      if (entropy < 4.0) continue;
+
+      const maskedPreview = `${tok.slice(0, 4)}…${tok.slice(-3)}`;
+      const dedupeKey = `${field.key}:${maskedPreview}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      spans.push({
+        fieldKey: field.key,
+        fieldLabel: field.label,
+        maskedPreview,
+        reason: 'high_entropy_token',
+        entropy,
+      });
+    }
+  }
+  return spans;
+}
+
 /**
  * Second-pass value-level sensitive data scrubber (`PayloadSanitizer`).
- * Scrubs emails, mobile phone numbers, raw JSON card/password payloads,
- * Authorization/Cookie/X-API-Key headers, JWTs, PATs, and inline URL query tokens.
+ * Strips zero-width obfuscation characters, runs up to 2 fixpoint iterations of:
+ * active session taint matching, credential/PEM/DSN/URL-encoded regex scrubbing,
+ * balanced multi-line JSON body redaction, Luhn payment card scrubbing, emails, phones,
+ * and percent-encoded secret checks.
  */
-export function sanitizePayloadValue(rawValue: string): string {
+export function sanitizePayloadValue(
+  rawValue: string,
+  options?: { sessionTaints?: readonly string[] },
+): string {
   if (!rawValue) return '';
-  let text = redactSensitiveText(rawValue);
+  let text = stripZeroWidthChars(rawValue);
+  const taints = options?.sessionTaints;
 
-  text = text.replace(
-    /\{[^{}\n]*(?:"(?:cvv|cardPan|pan|card_number|password|client_secret)"\s*:)[^{}\n]*\}/gi,
-    '[REDACTED_RAW_BODY]',
-  );
-
-  text = text.replace(
-    /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
-    '[REDACTED_EMAIL]',
-  );
-
-  text = text.replace(
-    /(?:\+?86[-\s]?)?1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}\b/g,
-    '[REDACTED_PHONE]',
-  );
+  for (let i = 0; i < 2; i += 1) {
+    const prev = text;
+    text = redactSessionTaints(text, taints);
+    text = redactSensitiveText(text);
+    text = redactMultiLineSensitiveJson(text);
+    text = redactPaymentCardNumbers(text);
+    text = text.replace(
+      /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+      '[REDACTED_EMAIL]',
+    );
+    text = text.replace(
+      /(?:\+?86[-\s]?)?1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}\b/g,
+      '[REDACTED_PHONE]',
+    );
+    text = redactPercentEncodedSecrets(text, taints);
+    if (text === prev) break;
+  }
 
   return text.trim();
+}
+
+/**
+ * Fail-closed Egress Invariant Gate executed immediately before returning a frozen
+ * single-use snapshot to an external MCP client.
+ */
+export function scanForSecretLeak(input: {
+  serializedJson: string;
+  leafStrings: readonly string[];
+  sessionTaints?: readonly string[];
+  pairedTokens?: readonly string[];
+}): { leaked: boolean; reason?: string } {
+  if (/\bintra_pair_[0-9a-f]{16,}\b/i.test(input.serializedJson)) {
+    return { leaked: true, reason: 'paired_token_leak' };
+  }
+  if (input.pairedTokens) {
+    for (const tok of input.pairedTokens) {
+      if (tok && tok.length >= 8 && input.serializedJson.includes(tok)) {
+        return { leaked: true, reason: 'paired_token_leak' };
+      }
+    }
+  }
+
+  const taintVariants = expandTaintVariants(input.sessionTaints);
+  for (const variant of taintVariants) {
+    if (input.serializedJson.includes(variant)) {
+      return { leaked: true, reason: 'session_taint_leak' };
+    }
+  }
+
+  for (const val of input.leafStrings) {
+    if (!val) continue;
+    const trimmed = val.trim();
+    if (sanitizePayloadValue(trimmed, { sessionTaints: input.sessionTaints }) !== trimmed) {
+      return { leaked: true, reason: 'egress_sanitizer_invariant_failed' };
+    }
+  }
+
+  return { leaked: false };
 }
 
 /**
@@ -589,9 +882,11 @@ export function finalizeErrorRecordExtraction(input: {
   url: string;
   documentVersion: string;
   profile?: ErrorExtractorProfile;
+  sessionTaints?: readonly string[];
 }): ErrorRecordExtractionResult {
   const profile = input.profile ?? DEFAULT_ERROR_EXTRACTOR_PROFILE;
   const { raw } = input;
+  const sanitizeOpts = input.sessionTaints ? { sessionTaints: input.sessionTaints } : undefined;
 
   if (raw.authWallDetected) {
     return {
@@ -610,11 +905,11 @@ export function finalizeErrorRecordExtraction(input: {
     };
   }
 
-  const accountOrTenant = sanitizePayloadValue(raw.accountOrTenant);
-  const project = sanitizePayloadValue(raw.project);
-  const recordId = sanitizePayloadValue(raw.recordId);
+  const accountOrTenant = sanitizePayloadValue(raw.accountOrTenant, sanitizeOpts);
+  const project = sanitizePayloadValue(raw.project, sanitizeOpts);
+  const recordId = sanitizePayloadValue(raw.recordId, sanitizeOpts);
 
-  const cleanUrl = sanitizeUrl(input.url);
+  const cleanUrl = sanitizeUrl(input.url, { allowedQueryKeys: profile.allowedQueryKeys });
 
   // Fallback Mode: User explicitly highlighted a specific snippet with their mouse on an unadapted page
   if ((!accountOrTenant || !project || !recordId) && raw.selectedText && raw.selectedText.trim().length >= 4) {
@@ -625,7 +920,7 @@ export function finalizeErrorRecordExtraction(input: {
       host = 'local-page';
     }
 
-    let sanitizedExcerpt = sanitizePayloadValue(raw.selectedText);
+    let sanitizedExcerpt = sanitizePayloadValue(raw.selectedText, sanitizeOpts);
     let truncated = false;
     const truncatedFields: string[] = [];
     if (sanitizedExcerpt.length > 3200) {
@@ -636,7 +931,7 @@ export function finalizeErrorRecordExtraction(input: {
 
     const selHash = createHash('sha256').update(sanitizedExcerpt).digest('hex').slice(0, 8);
     const selRecordId = `SEL-${selHash}`;
-    const cleanTitle = sanitizePayloadValue(raw.pageTitle || host) || host;
+    const cleanTitle = sanitizePayloadValue(raw.pageTitle || host, sanitizeOpts) || host;
 
     const selFields: SanitizedFieldEntry[] = [
       { key: 'pageTitle', label: '页面标题', value: cleanTitle, truncated: false },
@@ -670,8 +965,9 @@ export function finalizeErrorRecordExtraction(input: {
       missingFields: [],
       truncatedFields,
       excludedCategories: [...profile.defaultExcludedCategories, '划选区外的整页未授权内容'],
-      quoteAnchorText: firstCleanLine.slice(0, 90),
+      quoteAnchorText: sanitizePayloadValue(firstCleanLine.slice(0, 90), sanitizeOpts),
       capturedAt: new Date().toISOString(),
+      suspiciousSpans: detectSuspiciousSpans(selFields),
     };
   }
 
@@ -701,7 +997,7 @@ export function finalizeErrorRecordExtraction(input: {
       continue;
     }
 
-    let sanitized = sanitizePayloadValue(rawVal);
+    let sanitized = sanitizePayloadValue(rawVal, sanitizeOpts);
     const maxLen = rule.maxLength ?? 2000;
     let truncated = false;
     if (sanitized.length > maxLen) {
@@ -730,8 +1026,8 @@ export function finalizeErrorRecordExtraction(input: {
     .digest('hex')
     .slice(0, 16);
 
-  const sourceLabel = sanitizePayloadValue(`内部监控 / ${project} / 记录 ${recordId}`);
-  const quoteAnchorText = raw.quoteAnchorHint || recordId;
+  const sourceLabel = sanitizePayloadValue(`内部监控 / ${project} / 记录 ${recordId}`, sanitizeOpts);
+  const quoteAnchorText = sanitizePayloadValue(raw.quoteAnchorHint || recordId, sanitizeOpts);
 
   return {
     ok: true,
@@ -751,5 +1047,6 @@ export function finalizeErrorRecordExtraction(input: {
     excludedCategories: [...profile.defaultExcludedCategories],
     quoteAnchorText,
     capturedAt: new Date().toISOString(),
+    suspiciousSpans: detectSuspiciousSpans(fields),
   };
 }

@@ -2,10 +2,12 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   DEFAULT_ERROR_EXTRACTOR_PROFILE,
   sanitizePayloadValue,
+  scanForSecretLeak,
   type ErrorExtractorProfile,
   type ErrorRecordExtractionSuccess,
   type RecordIdentityAnchor,
   type SanitizedFieldEntry,
+  type SuspiciousSpan,
 } from '@intra/browser-engine';
 import { PermissionError, type PermissionGateway, type Principal } from '@intra/permissions';
 import type {
@@ -53,6 +55,7 @@ export interface CandidatePreviewView {
   anchor?: RecordIdentityAnchor;
   availableFields: SanitizedFieldEntry[];
   selectedFieldKeys: string[];
+  suspiciousSpans?: SuspiciousSpan[];
   payload?: ApprovedDeliveryPayload;
 }
 
@@ -114,6 +117,13 @@ interface LocalEvidenceAnchor {
   quoteAnchorText: string;
 }
 
+interface LockedDeliveryEntry {
+  payload: ApprovedDeliveryPayload;
+  frozenJson: string;
+  tabId: string;
+  sessionTaints: string[];
+}
+
 export interface EphemeralDeliveryBrokerOptions {
   store: RuntimeStore;
   permissions: PermissionGateway;
@@ -126,6 +136,7 @@ export interface EphemeralDeliveryBrokerOptions {
       | { ok: false; errorCode: string; message: string; authWallDetected?: boolean }
     >;
     findQuote?: (sourceId: string, exactText: string) => Promise<{ found: boolean }>;
+    getSessionTaints?: (sourceId: string) => Promise<string[]> | string[];
     focusSource: (sourceId: string, exactText?: string) => Promise<boolean>;
   };
   ownerUserId?: string;
@@ -158,7 +169,7 @@ export class EphemeralDeliveryBroker {
 
   private readonly requests = new Map<string, ReadRequestSummary>();
   private readonly candidates = new Map<string, InMemoryCandidate>();
-  private readonly lockedPayloads = new Map<string, ApprovedDeliveryPayload>();
+  private readonly lockedPayloads = new Map<string, LockedDeliveryEntry>();
   private readonly evidenceAnchors = new Map<string, LocalEvidenceAnchor>();
   private readonly requestWaiters = new Map<string, Set<(req: ReadRequestSummary) => void>>();
 
@@ -212,6 +223,7 @@ export class EphemeralDeliveryBroker {
     const requestedLabel =
       sanitizePayloadValue((input.clientLabel ?? 'External Coding Agent').slice(0, 48)) ||
       'External Coding Agent';
+    this.pruneTerminalState();
     const pairingId = this.nextId('pair');
     const pending: PendingPairingRequest & { authToken?: string } = {
       pairingId,
@@ -495,6 +507,7 @@ export class EphemeralDeliveryBroker {
       ? input.requestedFields.map((f) => String(f).trim()).filter(Boolean)
       : [];
 
+    this.pruneTerminalState();
     const now = new Date().toISOString();
     const requestId = this.nextId('req');
     const summary: ReadRequestSummary = {
@@ -767,7 +780,23 @@ export class EphemeralDeliveryBroker {
       this.options.profile ?? DEFAULT_ERROR_EXTRACTOR_PROFILE,
     );
 
-    if (!live.ok || !this.anchorsMatch(cand.extraction.anchor, live.anchor)) {
+    let anchorStillValid = live.ok && this.anchorsMatch(cand.extraction.anchor, live.anchor);
+    if (
+      !anchorStillValid &&
+      !live.ok &&
+      live.errorCode === 'MISSING_IDENTITY_ANCHOR' &&
+      cand.extraction.profileId === 'manual_selection.v1' &&
+      engine.findQuote
+    ) {
+      // Allow manual selection approvals if user cleared text selection while inspecting the dialog,
+      // provided the sanitized quote snippet is still live in the page (never bypasses auth/loading walls).
+      const quoteCheck = await engine.findQuote(cand.tabId, cand.extraction.quoteAnchorText);
+      if (quoteCheck.found) {
+        anchorStillValid = true;
+      }
+    }
+
+    if (!anchorStillValid) {
       cand.stale = true;
       cand.staleReason = !live.ok
         ? live.message
@@ -798,12 +827,22 @@ export class EphemeralDeliveryBroker {
       return { ok: false, reason: 'CANCELLED_DURING_APPROVAL' };
     }
 
+    const sessionTaints = engine.getSessionTaints
+      ? [...(await engine.getSessionTaints(cand.tabId))]
+      : [];
+
     const approvedPayload: ApprovedDeliveryPayload = {
       ...structuredClone(cand.payload),
       approvedAt: new Date().toISOString(),
     };
+    const frozenJson = JSON.stringify(approvedPayload);
 
-    this.lockedPayloads.set(requestId, approvedPayload);
+    this.lockedPayloads.set(requestId, {
+      payload: approvedPayload,
+      frozenJson,
+      tabId: cand.tabId,
+      sessionTaints,
+    });
     this.evidenceAnchors.set(cand.evidenceId, {
       evidenceId: cand.evidenceId,
       requestId,
@@ -813,6 +852,7 @@ export class EphemeralDeliveryBroker {
       anchor: structuredClone(cand.extraction.anchor),
       quoteAnchorText: cand.extraction.quoteAnchorText,
     });
+    this.pruneTerminalState();
 
     // Candidate buffer no longer needed once locked
     this.candidates.delete(requestId);
@@ -942,12 +982,55 @@ export class EphemeralDeliveryBroker {
       throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
     }
 
-    const payload = this.lockedPayloads.get(requestId);
-    if (!payload) {
+    const entry = this.lockedPayloads.get(requestId);
+    if (!entry) {
+      throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
+    }
+
+    // Fail-Closed Egress Invariant Gate: merge locked + live sync session taints and verify zero leakage
+    const mergedTaints = new Set<string>(entry.sessionTaints);
+    const engine = this.options.getBrowserEngine();
+    if (engine.getSessionTaints) {
+      const liveTaints = engine.getSessionTaints(entry.tabId);
+      if (Array.isArray(liveTaints)) {
+        for (const t of liveTaints) mergedTaints.add(t);
+      }
+    }
+
+    const leafStrings: string[] = [
+      entry.payload.recipient,
+      entry.payload.purpose,
+      entry.payload.source,
+      ...Object.values(entry.payload.fields),
+      ...entry.payload.fieldItems.map((f) => f.value),
+    ];
+
+    const leak = scanForSecretLeak({
+      serializedJson: entry.frozenJson,
+      leafStrings,
+      sessionTaints: [...mergedTaints],
+      pairedTokens: [...this.pairedByToken.keys()],
+    });
+
+    if (leak.leaked) {
+      this.wipeRequestMemory(requestId);
+      req.status = 'cancelled';
+      req.updatedAt = new Date().toISOString();
+      this.writeZeroBodyAudit({
+        requestId,
+        principalId: principal.id,
+        clientLabel: req.clientLabel,
+        fieldCategories: entry.payload.fieldItems.map((f) => f.label),
+        decision: 'denied_egress_leak_blocked',
+        sourceAnchorRef: entry.payload.evidenceId,
+      });
+      this.notifyRequestWaiters(req);
+      this.options.onStateChanged?.();
       throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
     }
 
     // Single-use burn: purge from memory BEFORE returning (`T19`)
+    const { frozenJson, payload } = entry;
     this.wipeRequestMemory(requestId);
     req.status = 'consumed';
     req.updatedAt = new Date().toISOString();
@@ -979,7 +1062,7 @@ export class EphemeralDeliveryBroker {
     });
 
     this.options.onStateChanged?.();
-    return payload;
+    return JSON.parse(frozenJson) as ApprovedDeliveryPayload;
   }
 
   /**
@@ -1101,6 +1184,38 @@ export class EphemeralDeliveryBroker {
     this.lockedPayloads.delete(requestId);
   }
 
+  private pruneTerminalState(maxEntries = 200): void {
+    const terminalRequests = [...this.requests.values()]
+      .filter(
+        (r) => r.status === 'consumed' || r.status === 'rejected' || r.status === 'cancelled',
+      )
+      .sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
+    if (terminalRequests.length > maxEntries) {
+      for (const old of terminalRequests.slice(0, terminalRequests.length - maxEntries)) {
+        this.requests.delete(old.requestId);
+      }
+    }
+
+    const terminalPairings = [...this.pendingPairings.values()]
+      .filter((p) => p.status !== 'pending_user')
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    if (terminalPairings.length > maxEntries) {
+      for (const old of terminalPairings.slice(0, terminalPairings.length - maxEntries)) {
+        this.pendingPairings.delete(old.pairingId);
+      }
+    }
+
+    if (this.evidenceAnchors.size > maxEntries) {
+      const overflow = this.evidenceAnchors.size - maxEntries;
+      let removed = 0;
+      for (const key of this.evidenceAnchors.keys()) {
+        this.evidenceAnchors.delete(key);
+        removed += 1;
+        if (removed >= overflow) break;
+      }
+    }
+  }
+
   private anchorsMatch(a: RecordIdentityAnchor, b: RecordIdentityAnchor): boolean {
     return (
       a.accountOrTenant === b.accountOrTenant &&
@@ -1119,12 +1234,16 @@ export class EphemeralDeliveryBroker {
       .update(
         JSON.stringify({
           anchor,
+          requestId: payload.requestId,
           recipient: payload.recipient,
           purpose: payload.purpose,
           source: payload.source,
           evidenceId: payload.evidenceId,
           fields: payload.fields,
+          fieldItems: payload.fieldItems,
           excludedCategories: payload.excludedCategories,
+          missingFields: payload.missingFields,
+          truncatedFields: payload.truncatedFields,
         }),
       )
       .digest('hex')
@@ -1148,6 +1267,9 @@ export class EphemeralDeliveryBroker {
       anchor: structuredClone(cand.extraction.anchor),
       availableFields: structuredClone(cand.extraction.fields),
       selectedFieldKeys: [...cand.selectedFieldKeys],
+      suspiciousSpans: cand.extraction.suspiciousSpans
+        ? structuredClone(cand.extraction.suspiciousSpans)
+        : [],
       payload: structuredClone(cand.payload),
     };
   }
