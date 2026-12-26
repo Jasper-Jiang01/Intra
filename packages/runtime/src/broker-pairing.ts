@@ -72,7 +72,7 @@ export interface BrokerPairingDeps {
 
 /**
  * Manages explicit user-confirmed client pairing, SHA-256 constant-time token verification,
- * capability scopes (`read_airlock` | `browser_actions`), and immediate revocation.
+ * capability scopes (`read_airlock` | `browser_actions` | `page_content`), and immediate revocation.
  */
 export class BrokerPairingManager {
   private readonly deps: BrokerPairingDeps;
@@ -304,6 +304,13 @@ export class BrokerPairingManager {
     return { ...matched.principal };
   }
 
+  pairedPrincipal(clientId: string): Principal | undefined {
+    for (const { principal } of this.pairedByToken.values()) {
+      if (principal.id === clientId) return { ...principal };
+    }
+    return undefined;
+  }
+
   getClientScopes(principalId: string): ClientScope[] {
     for (const entry of this.pairedByToken.values()) {
       if (entry.principal.id === principalId) {
@@ -407,6 +414,36 @@ export class BrokerPairingManager {
       this.deps.onStateChanged?.();
     }
     return removed;
+  }
+
+  updatePairedClientScopes(
+    clientId: string,
+    scopes: readonly ClientScope[],
+  ): PairedClientRecord | null {
+    for (const entry of this.pairedByToken.values()) {
+      if (entry.principal.id === clientId) {
+        entry.scopes = normalizeClientScopes(scopes);
+        const label = entry.principal.label ?? clientId;
+        this.deps.writeZeroBodyAudit({
+          requestId: 'scope_update',
+          principalId: clientId,
+          clientLabel: label,
+          fieldCategories: [...entry.scopes],
+          decision: 'pairing_scopes_updated',
+          sourceAnchorRef: 'client_pairing',
+        });
+        this.deps.onStateChanged?.();
+        return {
+          clientId: entry.principal.id,
+          label,
+          tokenPreview: `${entry.token.slice(0, 14)}…${entry.token.slice(-4)}`,
+          scopes: [...entry.scopes],
+          pairedAt: entry.pairedAt,
+          lastSeenAt: entry.lastSeenAt,
+        };
+      }
+    }
+    return null;
   }
 
   pruneTerminalPairings(maxEntries: number): void {

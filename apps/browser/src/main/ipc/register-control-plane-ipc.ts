@@ -3,6 +3,7 @@ import { dialog } from 'electron';
 import { buildMcpClientConfigSnippet } from '@intra/mcp';
 import type { ClientScope } from '@intra/runtime';
 import { createReadDemo } from '../simulated-read.ts';
+import { checkConnection } from '../connection-check.ts';
 import { saveEncryptedPairedClients } from '../storage.ts';
 import type { MainIpcContext } from './types.ts';
 
@@ -30,7 +31,7 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
 
   handleTrusted(
     'ac:confirmPairing',
-    async (e, pairingId: string, approved: boolean, scopes?: ClientScope[]) => {
+    async (e, pairingId: string, approved: boolean, scopes?: ClientScope[], tabId?: string) => {
       assertTrustedSender(e);
       const decision = ipcServer.broker.confirmPairing(
         pairingId,
@@ -40,6 +41,9 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
       );
       // A CLI approval is provisional until that same client finishes installing its config.
       const res = decision.pendingInstall ? await decision.pendingInstall : decision;
+      // Bind only after CLI installation succeeds, rechecking availability after the wait.
+      const tabAssigned = Boolean(res.approved && res.clientId && tabId &&
+        ipcServer.broker.assignClientTab(res.clientId, tabId));
       if (res.approved && res.token) {
         saveEncryptedPairedClients(
           pairedClientsPath,
@@ -57,10 +61,31 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
       broadcastAccessControl();
       return {
         approved: res.approved,
+        tabAssigned,
         mcpConfigJson: res.approved && res.token ? ctx.getLastPairedConfigJson() : undefined,
       };
     },
   );
+
+  handleTrusted('ac:assignClientTab', (e, clientId: string, tabId: string | null) => {
+    assertTrustedSender(e);
+    return ipcServer.broker.assignClientTab(clientId, tabId);
+  });
+
+  handleTrusted('ac:setTaskPaused', (e, clientId: string, taskId: string, paused: boolean) => {
+    assertTrustedSender(e);
+    return ipcServer.broker.setTaskPaused(clientId, taskId, paused);
+  });
+
+  handleTrusted('ac:transferTask', (e, from: string, taskId: string, handoffId: string, to: string) => {
+    assertTrustedSender(e);
+    return ipcServer.broker.transferTask(from, taskId, handoffId, to);
+  });
+
+  handleTrusted('ac:endTask', (e, clientId: string, taskId: string) => {
+    assertTrustedSender(e);
+    return ipcServer.broker.endTask(clientId, taskId);
+  });
 
   handleTrusted('ac:revokeClient', (e, clientId: string) => {
     assertTrustedSender(e);
@@ -74,16 +99,34 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
   });
 
   handleTrusted(
+    'ac:updateClientScopes',
+    (e, clientId: string, scopes: ClientScope[]) => {
+      assertTrustedSender(e);
+      const updated = ipcServer.broker.updatePairedClientScopes(clientId, scopes);
+      if (updated) {
+        saveEncryptedPairedClients(
+          pairedClientsPath,
+          ipcServer.broker.exportPairedClientsForKeychain(),
+        );
+        broadcastAccessControl();
+      }
+      return updated;
+    },
+  );
+
+  handleTrusted(
     'ac:preparePreview',
-    async (e, requestId: string, tabId: string, mode?: 'auto' | 'landmark') => {
+    async (e, requestId: string, tabId: string, mode?: 'initial' | 'auto' | 'landmark') => {
       assertTrustedSender(e);
       const preview = await ipcServer.broker.prepareCandidatePreview(requestId, tabId, undefined, {
-        extractionMode: mode ?? 'auto',
+        extractionMode: mode === 'landmark' ? 'landmark' : 'auto',
+        initial: mode === 'initial',
       });
+      if (preview.tabId !== tabId || preview.extractionError?.code === 'CANCELLED') return preview;
       if (preview.payload) {
         void tabManager.setAirlockOverlay(
           tabId,
-          mode === 'landmark' ? 'landmark' : 'auto',
+          preview.extractionMode === 'landmark' ? 'landmark' : 'auto',
           undefined,
           preview.recipient,
         );
@@ -173,13 +216,27 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
     return ipcServer.broker.getLineageGraph();
   });
 
-  handleTrusted('ac:triggerSimulatedRead', async (e) => {
+  handleTrusted('ac:simulatePolicy', (e, clientId: string, tabId: string, version: string) => {
+    assertTrustedSender(e);
+    return ipcServer.broker.simulatePolicy(clientId, tabId, version);
+  });
+
+  handleTrusted('ac:checkConnection', (e) => {
+    assertTrustedSender(e);
+    return checkConnection(socketPath, ipcServer);
+  });
+
+  handleTrusted('ac:triggerSimulatedRead', async (e, source?: 'sample') => {
     assertTrustedSender(e);
     if (ipcServer.broker.isFrozen()) return { ok: false };
     const activeId = tabManager.getActiveTabId();
-    if (!activeId || tabManager.getTabInfo(activeId)?.isNewTab) {
+    const active = activeId ? tabManager.getTabInfo(activeId) : undefined;
+    // A first-run click must never fall back to reading a different active page.
+    if (source === 'sample' && active && !active.isNewTab) return { ok: false };
+    if (!active || active.isNewTab) {
       tabManager.createTab(resolveFixtureUrl('fixture-error-dashboard-sanitized.html'), {
         activate: true,
+        partition: active?.partition,
       });
     }
 
@@ -188,9 +245,27 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
   });
 
   // Safe Controlled Browser Agent Session Handlers
+  handleTrusted('agent:reviewControls', (e, tabId: string, documentVersion: string) => {
+    assertTrustedSender(e);
+    return agentSession.reviewControls(tabId, documentVersion);
+  });
+
   handleTrusted('agent:getState', (e) => {
     assertTrustedSender(e);
     return agentSession.getState();
+  });
+
+  // Zero-body page-state/action graph (fingerprints, origins, @N refs, outcomes only)
+  handleTrusted('agent:getActionGraph', (e) => {
+    assertTrustedSender(e);
+    return agentSession.getActionGraph();
+  });
+
+  // Unified zero-body activity events (seq-ordered, with eviction gap flag)
+  handleTrusted('agent:getActivityEvents', (e, sinceSeq?: number) => {
+    assertTrustedSender(e);
+    const since = typeof sinceSeq === 'number' && Number.isInteger(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0;
+    return ipcServer.activityLog.list(since);
   });
 
   handleTrusted(
@@ -199,12 +274,88 @@ export function registerControlPlaneIpc(ctx: MainIpcContext): void {
       e,
       goal: string,
       tabId?: string,
-      options?: { readOnly?: boolean; actorLabel?: string },
+      options?: {
+        readOnly?: boolean;
+        actorLabel?: string;
+        systemPromptAddon?: string;
+        temperature?: number;
+      },
     ) => {
       assertTrustedSender(e);
       return agentSession.runChatGoal(goal, tabId, options);
     },
   );
+
+  handleTrusted('agent:insertContextDivider', (e) => {
+    assertTrustedSender(e);
+    return agentSession.insertContextDivider();
+  });
+
+  handleTrusted('agent:deleteMessage', (e, messageId: string) => {
+    assertTrustedSender(e);
+    return agentSession.deleteMessage(messageId);
+  });
+
+  handleTrusted('agent:selectMessageVersion', (e, messageId: string, versionIndex: number) => {
+    assertTrustedSender(e);
+    return agentSession.selectMessageVersion(messageId, versionIndex);
+  });
+
+  handleTrusted(
+    'agent:editAndResend',
+    (
+      e,
+      messageId: string,
+      newText: string,
+      tabId?: string,
+      options?: {
+        readOnly?: boolean;
+        actorLabel?: string;
+        systemPromptAddon?: string;
+        temperature?: number;
+      },
+    ) => {
+      assertTrustedSender(e);
+      return agentSession.editAndResendMessage(messageId, newText, tabId, options);
+    },
+  );
+
+  handleTrusted(
+    'agent:regenerateMessage',
+    (
+      e,
+      messageId: string,
+      tabId?: string,
+      options?: {
+        readOnly?: boolean;
+        actorLabel?: string;
+        systemPromptAddon?: string;
+        temperature?: number;
+      },
+    ) => {
+      assertTrustedSender(e);
+      return agentSession.regenerateAssistantMessage(messageId, tabId, options);
+    },
+  );
+
+  handleTrusted('agent:exportMarkdown', async (e, markdown: string, suggestedTitle?: string) => {
+    assertTrustedSender(e);
+    if (!markdown || !markdown.trim()) return { saved: false };
+    const safeSlug = (suggestedTitle ?? 'intra-chat')
+      .replace(/[^\w\u4e00-\u9fa5-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'intra-chat';
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: '导出 AI 对话',
+      defaultPath: `${safeSlug}-${new Date().toISOString().slice(0, 10)}.md`,
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    });
+    if (result.canceled || !result.filePath) {
+      return { saved: false };
+    }
+    writeFileSync(result.filePath, markdown, 'utf8');
+    return { saved: true, filePath: result.filePath };
+  });
 
   handleTrusted('agent:takeOver', (e) => {
     assertTrustedSender(e);

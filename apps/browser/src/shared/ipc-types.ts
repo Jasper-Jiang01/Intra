@@ -1,5 +1,9 @@
 import type {
+  ActionStateGraphSnapshot,
+  ActivityEvent,
+  ActivityEventPage,
   AgentActivityStep,
+  TaskResult,
   AgentSessionState,
   Artifact,
   CandidatePreviewView,
@@ -23,6 +27,7 @@ import type { SecurityAlertEvent } from '@intra/permissions';
 export type AppLocale = 'zh-CN' | 'en';
 
 export interface BrowserTabInfo {
+  crashed?: boolean;
   id: string;
   title: string;
   url: string;
@@ -73,6 +78,8 @@ export interface ModelSettingsView {
   baseUrl: string;
   modelId: string;
   hasApiKey: boolean;
+  temperature?: number;
+  customSystemPrompt?: string;
   ipcSocketPath: string;
   pairClaudeCmd: string;
   pairCursorCmd: string;
@@ -83,6 +90,21 @@ export interface UpdateModelSettingsInput {
   baseUrl: string;
   modelId: string;
   apiKey?: string;
+  temperature?: number;
+  customSystemPrompt?: string;
+}
+
+export interface ModelConnectionTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface AgentChatSendOptions {
+  readOnly?: boolean;
+  actorLabel?: string;
+  systemPromptAddon?: string;
+  temperature?: number;
 }
 
 export interface PendingExternalApproval {
@@ -100,6 +122,7 @@ export interface AccessControlStateView {
   lockedRequests: ReadRequestSummary[];
   activePreview: CandidatePreviewView | null;
   deliveryAudits: DeliveryAuditRecord[];
+  taskResults?: TaskResult[];
   activityFeed?: AgentActivityStep[];
   funnelMetrics?: OnboardingFunnelMetrics;
   policyRuleCount?: number;
@@ -138,6 +161,22 @@ export interface AppUpdateCheckResult {
 
 export const DEMO_CLIENT_ID = 'claude_code_demo';
 
+export const HOST_PROBE_TIMEOUT_MS = 1500;
+
+/** Metadata only. A pairing or a prior RPC is not a live client connection. */
+export interface AgentConnectionCheck {
+  hostOnline: boolean;
+  reason?: 'not_listening' | 'socket_timeout' | 'socket_error' | 'invalid_reply';
+  frozen: boolean;
+  clients: Array<{
+    clientId: string;
+    toolCount: number;
+    assignedTabId?: string;
+    pageContent: boolean;
+    lastSeenAt?: string;
+  }>;
+}
+
 export interface IntraBridgeApi {
   tabs: {
     list: () => Promise<{ tabs: BrowserTabInfo[]; activeTabId: string | null }>;
@@ -148,6 +187,7 @@ export interface IntraBridgeApi {
     reopenClosed: () => Promise<BrowserTabInfo | null>;
     activate: (tabId: string | null) => Promise<void>;
     navigate: (tabId: string, urlOrQuery: string) => Promise<void>;
+    suggest: (query: string) => Promise<string[]>;
     goBack: (tabId: string) => Promise<void>;
     goForward: (tabId: string) => Promise<void>;
     reload: (tabId: string) => Promise<void>;
@@ -169,6 +209,7 @@ export interface IntraBridgeApi {
       enabled: boolean,
     ) => Promise<{ ok: boolean; safeCount: number; lockedCount: number }>;
     focusQuote: (sourceId: string, exactText?: string) => Promise<boolean>;
+    focusAgentCursor: (sourceId: string, actorLabel: string | null) => Promise<void>;
     onFindResult: (cb: (result: FindInPageResult) => void) => () => void;
     onShortcut: (cb: (action: ShellShortcutAction) => void) => () => void;
     onUpdated: (
@@ -204,6 +245,11 @@ export interface IntraBridgeApi {
   settings: {
     get: () => Promise<ModelSettingsView>;
     update: (input: UpdateModelSettingsInput) => Promise<ModelSettingsView>;
+    testConnection: (input: {
+      baseUrl: string;
+      modelId: string;
+      apiKey?: string;
+    }) => Promise<ModelConnectionTestResult>;
     setLocale: (locale: AppLocale) => Promise<void>;
   };
   updates: {
@@ -221,12 +267,21 @@ export interface IntraBridgeApi {
       pairingId: string,
       approved: boolean,
       scopes?: ClientScope[],
-    ) => Promise<{ approved: boolean; mcpConfigJson?: string }>;
+      tabId?: string,
+    ) => Promise<{ approved: boolean; tabAssigned: boolean; mcpConfigJson?: string }>;
+    assignClientTab: (clientId: string, tabId: string | null) => Promise<boolean>;
+    setTaskPaused: (clientId: string, taskId: string, paused: boolean) => Promise<boolean>;
+    transferTask: (from: string, taskId: string, handoffId: string, to: string) => Promise<boolean>;
+    endTask: (clientId: string, taskId: string) => Promise<boolean>;
     revokeClient: (clientId: string) => Promise<boolean>;
+    updateClientScopes: (
+      clientId: string,
+      scopes: ClientScope[],
+    ) => Promise<PairedClientRecord | null>;
     preparePreview: (
       requestId: string,
       tabId: string,
-      mode?: 'auto' | 'landmark',
+      mode?: 'initial' | 'auto' | 'landmark',
     ) => Promise<CandidatePreviewView>;
     updateFields: (
       requestId: string,
@@ -249,16 +304,44 @@ export interface IntraBridgeApi {
     clearLocalRecords: () => Promise<void>;
     getLineageGraph: () => Promise<LineageGraphSnapshot>;
     setFrozen: (frozen: boolean) => Promise<{ frozen: boolean; wipedRequests: number }>;
-    triggerSimulatedRead: () => Promise<{ ok: boolean; message?: string }>;
+    simulatePolicy: (clientId: string, tabId: string, documentVersion: string) =>
+      Promise<import('@intra/permissions').PolicyExplanation | null>;
+    checkConnection: () => Promise<AgentConnectionCheck>;
+    triggerSimulatedRead: (source?: 'sample') => Promise<{ ok: boolean; message?: string }>;
     onStateUpdated: (cb: (state: AccessControlStateView) => void) => () => void;
   };
   agentSession: {
+    reviewControls: (tabId: string, documentVersion: string) => Promise<import('@intra/runtime').ControlReview>,
     getState: () => Promise<AgentSessionState>;
+    getActionGraph: () => Promise<ActionStateGraphSnapshot>;
+    getActivityEvents: (sinceSeq?: number) => Promise<ActivityEventPage>;
+    onActivityEvent: (cb: (event: ActivityEvent) => void) => () => void;
     sendChat: (
       goal: string,
       tabId?: string,
-      options?: { readOnly?: boolean; actorLabel?: string },
+      options?: AgentChatSendOptions,
     ) => Promise<AgentSessionState>;
+    insertContextDivider: () => Promise<AgentSessionState>;
+    deleteMessage: (messageId: string) => Promise<AgentSessionState>;
+    selectMessageVersion: (
+      messageId: string,
+      versionIndex: number,
+    ) => Promise<AgentSessionState>;
+    editAndResend: (
+      messageId: string,
+      newText: string,
+      tabId?: string,
+      options?: AgentChatSendOptions,
+    ) => Promise<AgentSessionState>;
+    regenerateMessage: (
+      messageId: string,
+      tabId?: string,
+      options?: AgentChatSendOptions,
+    ) => Promise<AgentSessionState>;
+    exportMarkdown: (
+      markdown: string,
+      suggestedTitle?: string,
+    ) => Promise<{ saved: boolean; filePath?: string }>;
     takeOver: () => Promise<AgentSessionState>;
     resume: () => Promise<AgentSessionState>;
     confirmDemoResult: (sessionId: string) => Promise<AgentSessionState>;

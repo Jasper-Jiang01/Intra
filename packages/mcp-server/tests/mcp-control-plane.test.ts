@@ -108,7 +108,8 @@ describe('Converged 5-Tool @intra/mcp Protocol & Long-Poll Handshake', () => {
       fields: Record<string, string>;
     };
     expect(payload.source).toBe('内部监控 / 支付服务 / 记录 E-1842');
-    expect(payload.evidenceId).toBe('E1');
+    expect(payload.evidenceId).toMatch(/^E1-[A-Za-z0-9_-]{16}$/);
+    expect(payload.evidenceId).toBe(preview.payload?.evidenceId);
     expect(payload.fields['发布版本']).toBe('pay-api 2.8.4');
     expect(modelAdapter.callCount).toBe(0);
   });
@@ -274,7 +275,7 @@ describe('Converged 5-Tool @intra/mcp Protocol & Long-Poll Handshake', () => {
       fields: Record<string, string>;
     };
     expect(payload.source).toBe('内部监控 / 支付服务 / 记录 E-1842');
-    expect(payload.evidenceId).toBe('E1');
+    expect(payload.evidenceId).toBe(preview.payload?.evidenceId);
 
     // Replay must be rejected because snapshot was burned on consume
     const replayRes = await runIntraCliCommand(['result', '--request', waiting.requestId], {
@@ -284,7 +285,7 @@ describe('Converged 5-Tool @intra/mcp Protocol & Long-Poll Handshake', () => {
     expect(replayRes.exitCode).toBe(1);
 
     // 3. Locate evidence works via CLI
-    const locateRes = await runIntraCliCommand(['locate', '--evidence', 'E1'], {
+    const locateRes = await runIntraCliCommand(['locate', '--evidence', payload.evidenceId], {
       env: { INTRA_AGENT_TOKEN: confirmedRead.token },
       sendRawLine,
     });
@@ -324,6 +325,7 @@ describe('Converged 5-Tool @intra/mcp Protocol & Long-Poll Handshake', () => {
       'CLI Actions',
       { scopes: ['read_airlock', 'browser_actions'] },
     );
+    expect(ipcServer.broker.assignClientTab(confirmedActions.clientId!, 'tab_cli_err')).toBe(true);
     const allowedObserve = await runIntraCliCommand(['observe', '--tab', 'tab_cli_err'], {
       env: { INTRA_AGENT_TOKEN: confirmedActions.token },
       sendRawLine,

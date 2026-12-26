@@ -1,0 +1,227 @@
+.ego-bottom-dock .settings-launcher {
+  width: 100%;
+  height: 32px;
+  justify-content: flex-start;
+  gap: 8px;
+  padding-inline: 9px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.settings-dialog,
+.settings-confirm {
+  margin: auto;
+  padding: 0;
+  color: var(--text);
+  background: var(--surface);
+  border: 0;
+  border-radius: 16px;
+  box-shadow: 0 30px 90px -24px #09090b52, 0 0 0 1px #09090b12;
+  overflow-wrap: anywhere;
+  -webkit-app-region: no-drag;
+}
+.settings-dialog {
+  width: min(764px, 96vw);
+  height: min(562px, 92vh);
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+}
+.settings-dialog::backdrop {
+  background: rgba(24, 24, 27, .27);
+  backdrop-filter: blur(3px);
+}
+.settings-confirm { width: min(384px, 90vw); padding: 22px; }
+.settings-confirm::backdrop { background: rgba(24, 24, 27, .32); }
+.settings-confirm p { margin: 10px 0 20px; color: var(--text-secondary); line-height: 1.65; }
+.settings-layout {
+  display: grid;
+  grid-template-columns: 182px minmax(0, 1fr);
+  height: 100%;
+}
+.settings-layout nav {
+  padding: 0 12px;
+  background: var(--bg);
+  border-right: 1px solid var(--border);
+  overflow: auto;
+}
+.settings-layout h1,
+.settings-pane > header {
+  height: 68px;
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.settings-layout h1 { padding: 0 12px; font-size: 18px; font-weight: 650; }
+.settings-layout nav button {
+  display: flex;
+  width: 100%;
+  height: 36px;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 4px;
+  padding-inline: 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 500;
+  cursor: pointer;
+}
+.settings-layout nav button:hover { background: var(--surface-hover); }
+.settings-layout nav button[aria-current] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.settings-dot {
+  background: var(--intra-info);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-left: auto;
+}
+.settings-pane,
+.settings-model {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.settings-model { flex: 1; }
+.settings-pane > header { padding: 0 20px 0 28px; gap: 10px; }
+.settings-dialog h2 { font-size: 17px; font-weight: 650; margin-right: auto; }
+.settings-scroll { flex: 1; overflow: auto; padding: 1px 28px 26px; overscroll-behavior: contain; }
+.settings-stack { display: flex; flex-direction: column; gap: 24px; min-width: 0; border: none; }
+.settings-stack h3 {
+  color: var(--text-secondary);
+  font-weight: 550;
+  font-size: 12px;
+}
+.settings-stack section > :first-child { margin-bottom: 9px; }
+.settings-group {
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+.settings-row,
+.settings-tool > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+}
+.settings-group > .settings-row,
+.settings-tool > summary {
+  padding: 15px 16px;
+  min-height: 68px;
+}
+.settings-group > :is(.settings-row, .settings-tool) + * { border-top: 1px solid var(--border); }
+button.settings-row,
+.settings-permissions button[aria-pressed] {
+  background: transparent;
+  border: none;
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}
+button.settings-row:hover,
+.settings-tool > summary:hover { background: var(--bg); }
+.settings-dialog :is(button, summary):focus-visible { outline: 2px solid var(--intra-info); outline-offset: -2px; }
+.settings-dialog svg { flex-shrink: 0; }
+.settings-row > svg, .settings-tool > summary > svg { color: var(--text-secondary); }
+.settings-copy { flex: 1; min-width: 0; display: grid; gap: 3px; grid-template-columns: minmax(0, 1fr); }
+.settings-copy strong { font-weight: 550; }
+.settings-copy small,
+.settings-dialog code,
+.settings-empty,
+.settings-note,
+.settings-pair p,
+.settings-offline p {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+.settings-dialog code { font: 11px/1.6 var(--intra-font-mono); user-select: text; }
+.settings-value { max-width: 42%; font-size: 12.5px; color: var(--text-secondary); }
+.settings-truncate { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.settings-empty { padding: 24px 16px; text-align: center; }
+.settings-note { display: flex; gap: 7px; align-items: flex-start; }
+.settings-note svg { margin-top: 2px; }
+.settings-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.settings-model .settings-footer { border-top: 1px solid var(--border); padding: 14px 28px; }
+.settings-footer .muted { margin-right: auto; }
+.settings-model .settings-stack { gap: 14px; }
+.settings-offline {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 48px 16px 20px;
+  text-align: center;
+}
+.settings-offline > svg { box-sizing: content-box; padding: 14px; border-radius: 16px; background: var(--bg); }
+.settings-offline strong { font-size: 15px; }
+.settings-offline p { max-width: 320px; margin-bottom: 6px; }
+.settings-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.settings-fields .intra-field { min-width: 0; }
+.settings-test-row { display: flex; align-items: center; gap: 12px; font-size: 12px; }
+.settings-test-row .is-ok { color: #047857; }
+.settings-test-row .is-err, .settings-dialog .settings-danger { color: var(--danger); }
+.settings-advanced { border-top: 1px solid var(--border); }
+.settings-dialog summary { list-style: none; cursor: pointer; }
+.settings-advanced summary { display: flex; align-items: center; gap: 6px; padding-block: 12px; font-size: 12px; font-weight: 550; }
+.settings-dialog details[open] > summary > svg { transform: rotate(90deg); }
+.settings-slider-field,
+.settings-textarea-field { display: grid; gap: 6px; margin: 4px 0 12px; font-size: 12px; }
+.settings-slider-field input { accent-color: var(--accent); }
+.settings-textarea-field textarea {
+  border-radius: 8px;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  line-height: 1.5;
+  resize: vertical;
+}
+.settings-pair { display: grid; justify-items: start; gap: 12px; padding: 16px; }
+.settings-command {
+  width: 100%;
+  background: var(--bg);
+  border-radius: 8px;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+}
+.settings-command code { color: var(--text); }
+.settings-permissions { padding: 0 12px 12px; }
+.settings-permissions button[aria-pressed] { display: flex; gap: 9px; padding: 10px; border-radius: 8px; }
+.settings-permissions button[aria-pressed]:hover { background: var(--surface-subtle); }
+.settings-permissions button[aria-pressed="true"] { background: var(--bg); cursor: default; }
+.settings-radio {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  margin-top: 3px;
+}
+[aria-pressed="true"] .settings-radio { border: 4px solid var(--accent); }
+.settings-permissions .settings-row { padding: 10px 0 0 10px; margin-top: 8px; border-top: 1px solid var(--border); }
+.settings-counts { display: grid; grid-template-columns: repeat(3, 1fr); padding-block: 14px; }
+.settings-counts div { text-align: center; font-size: 12px; color: var(--text-secondary); }
+.settings-counts div + div { border-left: 1px solid var(--border); }
+.settings-counts strong { display: block; font-size: 20px; font-weight: 600; color: var(--text); }
+
+@media (max-width: 680px) {
+  .settings-layout { display: flex; flex-direction: column; }
+  .settings-layout nav { display: flex; flex-shrink: 0; padding: 6px; border: none; }
+  .settings-layout nav button { flex: none; width: auto; white-space: nowrap; padding-inline: 9px; margin: 0; }
+  .settings-layout nav svg, .settings-layout h1 { display: none; }
+  .settings-pane { flex: 1; }
+  .settings-pane > header { height: 54px; padding: 0 16px; }
+  .settings-scroll, .settings-model .settings-footer { padding-inline: 16px; }
+  .settings-group > .settings-row { flex-wrap: wrap; gap: 8px; }
+  .settings-row .settings-copy { min-width: 110px; }
+}

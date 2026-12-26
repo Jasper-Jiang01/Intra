@@ -11,6 +11,8 @@ import {
 import {
   LocalIpcServer,
   SafeBrowserAgentController,
+  ActivityEventLog,
+  EgressGateway,
   TaskService,
   type AgentSessionState,
 } from '@intra/runtime';
@@ -28,11 +30,13 @@ import { registerTasksAndSettingsIpc } from './ipc/register-tasks-ipc.ts';
 import type { MainIpcContext } from './ipc/types.ts';
 import {
   buildAgentLlmChat,
+  buildAgentStructuredChat,
   buildModelAdapter,
   createPersistentStore,
   loadEncryptedPairedClients,
   loadEnterprisePolicyRules,
   loadSettings,
+  normalizeEndpointKey,
   resolveIntraIpcPath,
   resolveMcpCliScriptPath,
   resolveStarterFixtureUrl,
@@ -340,6 +344,7 @@ async function createMainWindow(): Promise<void> {
       lockedRequests,
       activePreview: firstWaiting ? broker!.getCandidatePreview(firstWaiting.requestId) : null,
       deliveryAudits: broker?.listDeliveryAudits().slice(0, 30) ?? [],
+      taskResults: broker?.listTaskResults() ?? [],
       activityFeed: broker?.listActivityFeed(30) ?? [],
       funnelMetrics: broker?.getFunnelMetrics(),
       policyRuleCount: policyEngine.listRules().length,
@@ -371,12 +376,29 @@ async function createMainWindow(): Promise<void> {
     mainWindow.webContents.send('tabs:findResult', result);
   };
 
-  tabManager = new ElectronTabManager(mainWindow, broadcastTabs, broadcastFindResult);
+  tabManager = new ElectronTabManager(mainWindow, broadcastTabs, broadcastFindResult,
+    (tabId, crashed) => {
+      ipcServer?.broker.releaseClosedTab(tabId, crashed);
+      if (crashed) ipcServer?.agentSession.handleTabCrash(tabId);
+    });
+  // One unified zero-body event stream shared by the agent controller and the delivery broker,
+  // and one EgressGateway guarding every runtime-initiated outbound channel (models, page writes).
+  const activityLog = new ActivityEventLog();
+  // Push each zero-body event to the trusted renderer; it re-syncs by seq if any are missed.
+  activityLog.subscribe((event) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('agent:activityEvent', event);
+  });
+  const egressGateway = new EgressGateway({
+    activityLog,
+    isFrozen: () => ipcServer?.broker.isFrozen() ?? false,
+  });
   taskService = new TaskService({
     store,
     permissions,
     browserEngine: tabManager,
     modelAdapter: buildModelAdapter(currentSettings),
+    egressGateway,
   });
   taskService.simulateAppRestart();
 
@@ -392,6 +414,12 @@ async function createMainWindow(): Promise<void> {
   };
 
   const agentSession = new SafeBrowserAgentController({
+    activityLog,
+    egressGateway,
+    modelContextKey:
+      currentSettings.mode === 'byok'
+        ? `byok:${normalizeEndpointKey(currentSettings.baseUrl)}:${currentSettings.modelId}`
+        : undefined,
     permissions,
     getBrowserEngine: () => tabManager!,
     isFrozen: () => ipcServer?.broker.isFrozen() ?? false,
@@ -399,13 +427,23 @@ async function createMainWindow(): Promise<void> {
     resolveStarterErrorUrl: () =>
       resolveStarterFixtureUrl(__dirname, 'fixture-error-dashboard-sanitized.html'),
     callLlmChat: buildAgentLlmChat(currentSettings),
+    callLlmStructured: buildAgentStructuredChat(currentSettings),
     onStateChanged: broadcastAgentSession,
+    // Zero-body action-graph anomalies feed the SecurityAlertEngine (repeated anomalies auto-freeze).
+    onActionGraphAlert: (alert) => {
+      ipcServer?.broker.reportAgentActionAnomaly({
+        principalId: alert.actorId,
+        ruleId: alert.ruleId,
+      });
+      broadcastAccessControl();
+    },
   });
 
   ipcServer = new LocalIpcServer({
     socketPath,
     service: taskService,
     agentSession,
+    activityLog,
     ownerUserId: LOCAL_USER.ownerUserId,
     requireAuthToken: true,
     autoFreezeOnAlert: true,
@@ -484,7 +522,7 @@ async function createMainWindow(): Promise<void> {
   tabManager.createTab(NEWTAB_URL, { activate: true });
 
   const assertTrustedSender = (event: Electron.IpcMainInvokeEvent) => {
-    if (!mainWindow || event.sender !== mainWindow.webContents) {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
       throw new Error('Untrusted IPC sender rejected.');
     }
   };
@@ -620,6 +658,29 @@ async function createMainWindow(): Promise<void> {
         void agentSession.runMultiAgentDemo(undefined, { stepDelayMs });
       }, 1200);
     }
+  } else if (process.env['INTRA_AUTO_DEMO'] === 'chat-thread') {
+    const paceMs = Number(process.env['INTRA_AUTO_DEMO_DELAY_MS']) || 2800;
+    setTimeout(() => {
+      void (async () => {
+        popOpenWindow();
+        await new Promise((r) => setTimeout(r, 2500));
+        await agentSession.runChatGoal('打开示例报错页并排查');
+        await new Promise((r) => setTimeout(r, paceMs));
+        await agentSession.runChatGoal('向下滚动浏览');
+        await new Promise((r) => setTimeout(r, paceMs));
+        const activeTabId = tabManager?.getActiveTabId() ?? undefined;
+        const snap = await agentSession.observePage('Intra AI', activeTabId);
+        const lockedRef = (
+          snap.refs.find((r) => r.locked && r.lockReason === 'destructive_or_submit') ??
+          snap.refs.find((r) => r.locked)
+        )?.ref;
+        if (lockedRef) {
+          await agentSession.runChatGoal(`点击 ${lockedRef}`, activeTabId);
+        }
+      })().catch((err) => {
+        console.warn('[Intra] chat-thread showcase error:', err);
+      });
+    }, 1000);
   }
 }
 

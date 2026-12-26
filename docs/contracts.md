@@ -239,12 +239,36 @@ created → planning → running → verifying → succeeded
 
 ### 4.2 Zero-LLM 直通 IPC 方法与 MCP Tools 映射
 
-| IPC 方法 | MCP Tool 名称 | 关键安全与交互语义 |
-|---|---|---|
-| `browser.listTabs` | `intra_list_tabs` | 列出当前容器内受控标签页的 `tabId`、`title`、脱敏 `url`、`stateFingerprint`（`documentVersion`）及当前 Agent 对该页是否已获 `granted` 授权（绝不返回未授权页正文或敏感 URL 参数） |
-| `browser.openTab` | `intra_open_tab` | 受控打开或聚焦指定 `http(s)://` 标签页（阻断 `javascript:` / `file:` 等危险协议），新开标签页默认未获正文读取授权，仍需走 `readPage` 授权闸门 |
-| `browser.readPage` | `intra_read_page` | 校验 `(principalId, tabId, stateFingerprint)` 的 `page:read_visible_text` 授权；若无授权则挂起触发浏览器逐页审批。通过后执行脱敏采集（剥离隐藏节点、输入框、Authorization/Cookie/Secret 凭证文本与侧栏越界导航），落盘 `Snapshot` 并检测记录 Prompt Injection 审计告警 |
-| `browser.highlightQuote` | `intra_highlight_quote` | 在真实 `WebContentsView` 中滚动定位并高亮展示指定原文证据片段（让人类实时“看得见” Agent 正在依据哪段原文下结论） |
-| `browser.requestTakeover` | `intra_request_human_takeover` | 当页面遇到 SSO 登录过期、2FA 验证码或人工确认节点时挂起任务并提示用户接管鼠标；支持 `waitTimeoutMs`（默认 25s，防止 MCP 60s 调用断连），超时未完成返回 `{ status: 'waiting_user', takeoverId }` 供后续查询，用户点击「已完成接管并授权当前页」后原子签发跳转后最新 `stateFingerprint` 的只读授权 |
-| `browser.getTakeoverStatus` | `intra_check_takeover` | 查询 `takeoverId` 的最新状态（`waiting_user` / `completed` / `cancelled`）以及登录跳转完成后的最新 `stateFingerprint` |
-| `grants.list` / `grants.revoke` | —（宿主控制面） | 列出或单页即时撤销已签发给外部 Agent 的有效 `Grant` |
+工具、作用域和输入参数由 `INTRA_TOOL_SCHEMA` 定义，IPC 方法从 MCP 实际分发路径提取。修改工具后运行 `pnpm docs:sync`，再用 `pnpm docs:check` 检查中英文说明和契约。持续集成通过 `pnpm verify:security` 执行同一检查。
+
+<!-- intra:mcp:start -->
+默认配对可发现 5 个工具，启用 `browser_actions` 后共 10 个。额外授予 `page_content` 只影响观察结果，不增加工具。
+
+| 授权范围 | MCP 工具 | IPC 方法 | 必填参数 | 可选参数 |
+|---|---|---|---|---|
+| `read_airlock` | `intra_request_read` | `delivery.requestRead` | `purpose` | `requestedFields`、`waitTimeoutMs` |
+| `read_airlock` | `intra_get_status` | `delivery.getStatus` | `requestId` | `waitTimeoutMs` |
+| `read_airlock` | `intra_get_result` | `delivery.getResult` | `requestId` | — |
+| `read_airlock` | `intra_cancel_request` | `delivery.cancel` | `requestId` | — |
+| `read_airlock` | `intra_locate_evidence` | `delivery.locateEvidence` | `evidenceId` | — |
+| `browser_actions` | `intra_observe_page` | `browser.observePage` | — | `region`、`sinceFingerprint`、`handoffTask`、`tabId` |
+| `browser_actions` | `intra_navigate` | `browser.navigate` | `url` | `tabId` |
+| `browser_actions` | `intra_click` | `browser.clickRef` | `ref`、`stateFingerprint` | `tabId` |
+| `browser_actions` | `intra_fill` | `browser.fillRef` | `ref`、`value`、`stateFingerprint` | `tabId` |
+| `browser_actions` | `intra_scroll` | `browser.scrollPage` | — | `direction`、`amount`、`tabId` |
+<!-- intra:mcp:end -->
+
+### 4.3 局部观察与增量合并
+
+1. 调用 `intra_observe_page({ "region": "main" })` 获取主体区域。默认 `full`，也可指定 `viewport`、`dialog` 或 `form`。地标必须唯一且可见。视口模式可能略去部分行在屏幕外的长文本。局部观察与交接提议需分开调用。
+2. 在同一任务、同一页面和同一区域，用最近一次返回的 `stateFingerprint` 作为 `sinceFingerprint`。每个授权只保留最近一次观察。先移除 `delta.removed`，再按全局 `@N` 合并返回的新增和变更控件，后续操作统一使用新的指纹。
+3. 仅在授予 `page_content` 且 `delta.textChanged` 为真时，用本次 `visibleText` 替换原正文，包括正文变为空串的情况。权限变更时清空客户端缓存。
+4. `REGION_UNAVAILABLE` 表示未找到唯一可用的区域。`STALE_OBSERVATION` 表示需丢弃旧基线，不带 `sinceFingerprint` 重新观察。`SOURCE_STATE_CHANGED` 表示应先停下，请用户核验页面和账号。
+
+### 4.4 协议协商与任务控制
+
+- stdio 的 `initialize` 支持 `2024-11-05`、`2025-03-26`、`2025-06-18` 和 `2025-11-25` 的工具子集。支持的版本按请求返回，未知版本返回 `2025-11-25`，省略版本兼容 `2024-11-05`。空白或非字符串版本返回 `-32602`。客户端无法使用协商版本时应断开。工具可见性仍由实时配对权限决定。
+- 任务在 `ready`、`running`、`paused_human` 间转换。仅就绪任务可发起已核验的交接。人工接管与交还均更换引用，冻结保留人工暂停和待接收约束。结束、撤权、转交均注销旧授权。
+- Electron 点击和填写前检查目标绑定、可见性、禁用或只读状态、连续两次位置采样及命中测试。预览后最多等待 1 秒让布局稳定，发出操作前再次检查权限、身份和控件。遮挡、不可编辑、超时等情况直接阻止操作。
+- 填写后在隔离世界核对草稿，点击后检查控件状态、网址或新窗口信号。观察到变化仅代表浏览器侧效果，无法保证服务端的业务结果。无法确认时返回 `ACTION_OUTCOME_UNKNOWN`，使引用失效并暂停给人核对。客户端不得重放操作。
+- 桌面策略模拟以已配对身份、标签页和文档版本为输入，检查 `resource:read` 在标签页 URI 与脱敏网址上的命中，拒绝优先。模拟不会发放权限、读取页面或产生交付，MCP 客户端无法调用。

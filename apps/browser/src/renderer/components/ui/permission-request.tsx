@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useI18n } from '@/i18n/index.tsx';
 import { Button } from './button';
 
 export interface PermissionDecision {
@@ -42,6 +43,8 @@ export function PermissionRequest({
   decision,
   onDecisionChange,
 }: PermissionRequestProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
   const activeScope = scopes[0] ?? 'once';
 
   return (
@@ -75,7 +78,7 @@ export function PermissionRequest({
       <div className="intra-perm__foot">
         {decision ? (
           <span className={['intra-perm__verdict', decision.allow ? 'is-allow' : 'is-deny'].join(' ')}>
-            {decision.allow ? 'Allowed (once)' : 'Denied'}
+            {decision.allow ? (isEn ? 'Allowed once' : '已允许一次') : (isEn ? 'Denied' : '已拒绝')}
           </span>
         ) : (
           <>
@@ -84,14 +87,14 @@ export function PermissionRequest({
               variant="secondary"
               onClick={() => onDecisionChange({ allow: false, scope: activeScope })}
             >
-              Deny
+              {isEn ? 'Deny' : '拒绝'}
             </Button>
             <Button
               size="sm"
               variant="primary"
               onClick={() => onDecisionChange({ allow: true, scope: activeScope })}
             >
-              Allow once
+              {isEn ? 'Allow once' : '仅允许一次'}
             </Button>
           </>
         )}

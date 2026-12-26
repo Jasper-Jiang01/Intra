@@ -4,6 +4,7 @@ import path from 'node:path';
 export default defineConfig({
   resolve: {
     alias: {
+      '@': path.resolve(__dirname, 'apps/browser/src/renderer'),
       '@intra/permissions': path.resolve(__dirname, 'packages/permissions/src/index.ts'),
       '@intra/browser-engine': path.resolve(__dirname, 'packages/browser-engine/src/index.ts'),
       '@intra/models': path.resolve(__dirname, 'packages/models/src/index.ts'),
@@ -13,7 +14,7 @@ export default defineConfig({
     },
   },
   test: {
-    include: ['benchmarks/**/*.test.ts', 'packages/**/*.test.ts'],
+    include: ['scripts/**/*.test.mjs', 'benchmarks/**/*.test.ts', 'packages/**/*.test.ts', 'apps/browser/src/**/*.test.tsx'],
     environment: 'node',
   },
 });

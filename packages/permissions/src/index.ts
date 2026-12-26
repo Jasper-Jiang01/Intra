@@ -96,7 +96,14 @@ export interface GrantCheckRequest {
  * Open Core extension point: Enterprise / Cloud Policy-as-Code engine hook.
  * Returning 'abstain' falls back to local interactive grants.
  */
+export interface PolicyExplanation {
+  decision: 'allow' | 'deny' | 'abstain';
+  allowedBy: string[];
+  deniedBy: string[];
+}
+
 export interface PolicyEngine {
+  explain?(req: GrantCheckRequest): PolicyExplanation;
   evaluate(req: GrantCheckRequest): 'allow' | 'deny' | 'abstain';
 }
 
@@ -152,8 +159,13 @@ export class DeclarativePolicyEngine implements PolicyEngine {
   }
 
   evaluate(req: GrantCheckRequest): 'allow' | 'deny' | 'abstain' {
+    return this.explain(req).decision;
+  }
+
+  explain(req: GrantCheckRequest): PolicyExplanation {
     const reqUri = req.resourceUri ?? toBrowserResourceUri(req.resourceRef);
-    let matchedAllow = false;
+    const allowedBy: string[] = [];
+    const deniedBy: string[] = [];
 
     for (const rule of this.rules) {
       if (
@@ -180,13 +192,9 @@ export class DeclarativePolicyEngine implements PolicyEngine {
         if (!matchesPrefix) continue;
       }
 
-      if (rule.effect === 'deny') {
-        return 'deny';
-      }
-      matchedAllow = true;
+      (rule.effect === 'deny' ? deniedBy : allowedBy).push(rule.id);
     }
-
-    return matchedAllow ? 'allow' : 'abstain';
+    return { decision: deniedBy.length ? 'deny' : allowedBy.length ? 'allow' : 'abstain', allowedBy, deniedBy };
   }
 
   private cloneRule(rule: DeclarativePolicyRule): DeclarativePolicyRule {
@@ -299,6 +307,16 @@ export const DEFAULT_SECURITY_ALERT_RULES: readonly SecurityAlertRule[] = [
     severity: 'critical',
     autoFreeze: true,
     description: 'Egress secret leak gate blocked a live credential/taint leak attempt.',
+  },
+  {
+    id: 'burst-agent-action-anomaly',
+    matchDecisions: ['agent_action_anomaly'],
+    threshold: 3,
+    windowMs: 10 * 60_000,
+    severity: 'critical',
+    autoFreeze: true,
+    description:
+      'Same principal triggered 3 agent action-graph anomalies (loops, oscillation, cross-origin or failure bursts) within 10 minutes.',
   },
 ];
 
@@ -492,6 +510,11 @@ export class PermissionGateway {
       }
     }
     return count;
+  }
+
+  explainPolicy(req: GrantCheckRequest): PolicyExplanation {
+    return this.policyEngine?.explain?.(req) ??
+      { decision: this.evaluatePolicy(req), allowedBy: [], deniedBy: [] };
   }
 
   evaluatePolicy(req: GrantCheckRequest): 'allow' | 'deny' | 'abstain' {

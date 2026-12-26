@@ -1,3 +1,4 @@
+import { fixtureTabGrant } from './fixture-tab-grant.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OfflineFixtureBrowserEngine } from '@intra/browser-engine';
 import { PermissionGateway } from '@intra/permissions';
@@ -149,7 +150,8 @@ describe('agent session ownership across asynchronous boundaries', () => {
     const { session, engine } = fixture();
     const observation = hold(engine.observePage.bind(engine));
     engine.observePage = observation.run;
-    const task = session.observePage({ id: 'client', type: 'external_agent', ownerUserId: 'local' }, 'a');
+    const grant = fixtureTabGrant(engine, 'client', 'a');
+    const task = session.observePage({ id: 'client', type: 'external_agent', ownerUserId: 'local' }, 'a', grant);
     await observation.started;
     const stopped = session.stopSession();
     observation.release();

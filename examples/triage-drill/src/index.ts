@@ -131,7 +131,7 @@ async function runGate4TriageDrill() {
       (resultMsg?.result as { content: Array<{ text: string }> }).content[0]!.text,
     ) as ApprovedDeliveryPayload;
 
-    console.log('\n--- [Claude Code 结合受控证据 E1 输出的排查路径建议] ---');
+    console.log(`\n--- [Claude Code 结合受控证据 ${delivered.evidenceId} 输出的排查路径建议] ---`);
     console.log(
       `• 已知事实 [${delivered.evidenceId}]: ${delivered.fields['发布版本']} 在 ${delivered.fields['接口与状态']} 抛出 ${delivered.fields['错误类型']}: ${delivered.fields['异常信息']}。`,
     );
@@ -143,7 +143,7 @@ async function runGate4TriageDrill() {
     );
     console.log('• 仍缺信息: SSO 刷新触发时上层调用方是否携带重试幂等键。');
 
-    // Locate evidence E1
+    // Locate evidence with the full ID returned by the broker.
     const locMsg = await claudeMcp.handleJsonRpcMessage({
       jsonrpc: '2.0',
       id: 'drill-3',

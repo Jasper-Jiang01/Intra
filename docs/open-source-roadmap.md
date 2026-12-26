@@ -31,7 +31,7 @@
    - 将 `compare_plans.v1` 多页比选流程从 `packages/runtime` 核心下沉至 `examples/compare-plans-demo`，让核心包聚焦「零信任容器 + 受控动作」。
 4. **Tab 租借强制隔离与 UI 作用域开关**
    - [x] 在配对确认弹窗中增加「默认仅只读气闸」/「同时允许受控网页操作 (`browser_actions`)」勾选框，并在已配对列表显示作用域徽章，对接 `ac:confirmPairing(id, approved, scopes)`。
-   - [ ] 在 `LocalIpcServer` / `SafeBrowserAgentController` 中强制校验外部 `browser_actions` 只能操作已显式租借（`leasedByAgents`）的 `tabId`。
+   - [x] 外部 `browser_actions` 只允许操作用户明确绑定的 HTTP(S) 标签页。会话授权按客户端身份校验，与执行期间的短时租借分开。
 5. **SQLite 增量迁移与分页加载**
    - 基于 `PRAGMA user_version` 引入顺序迁移表；将 `delivery_audits` / `events` 改为按窗口查询而非启动全量载入内存。
 6. **引入代码风格与静态检查工具**

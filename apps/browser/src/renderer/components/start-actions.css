@@ -1,0 +1,15 @@
+.start-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.start-actions p {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text-secondary);
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.6;
+}

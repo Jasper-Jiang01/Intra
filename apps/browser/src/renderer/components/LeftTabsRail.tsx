@@ -6,8 +6,8 @@ import {
   Loader2,
   PanelLeft,
   Plus,
-  RotateCcw,
   RotateCw,
+  Settings,
   X,
 } from 'lucide-react';
 import { useState } from 'react';
@@ -40,7 +40,8 @@ export interface LeftTabsRailProps {
   viewportFrameState: 'idle' | 'loading' | 'live' | 'paused' | 'frozen';
   activeAgentColor: string;
   onNewTab: () => void;
-  onReopenClosedTab: () => void;
+  onReopenClosedTab?: () => void;
+  onOpenSettings: () => void;
   onSwitchToWebTab: (tabId: string) => void;
 }
 
@@ -54,10 +55,10 @@ export function LeftTabsRail({
   viewportFrameState,
   activeAgentColor,
   onNewTab,
-  onReopenClosedTab,
+  onOpenSettings,
   onSwitchToWebTab,
 }: LeftTabsRailProps) {
-  const { locale, setLocale, t } = useI18n();
+  const { t } = useI18n();
 
   return (
     <aside
@@ -192,27 +193,17 @@ export function LeftTabsRail({
         </div>
 
         <div className="ego-bottom-dock">
-          <div className="ego-dock-actions">
-            <button
-              type="button"
-              className="ego-dock-icon-btn"
-              title={t('toolbar.reopenTabTitle')}
-              aria-label={t('toolbar.reopenTabTitle')}
-              onClick={onReopenClosedTab}
-            >
-              <RotateCcw size={13.5} />
-            </button>
-            <button
-              type="button"
-              className="ego-dock-icon-btn"
-              title={t('common.switchLangTitle')}
-              aria-label={t('common.switchLangTitle')}
-              style={{ fontSize: 10, fontWeight: 700, letterSpacing: '-0.02em' }}
-              onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')}
-            >
-              {t('common.switchLangBadge')}
-            </button>
-          </div>
+          <button
+            type="button"
+            className="ego-dock-icon-btn settings-launcher"
+            aria-haspopup="dialog"
+            title={t('toolbar.settingsTitle')}
+            aria-label={t('toolbar.settingsAria')}
+            onClick={onOpenSettings}
+          >
+            <Settings size={15} />
+            {t('settings.dialogAria')}
+          </button>
         </div>
       </div>
     </aside>

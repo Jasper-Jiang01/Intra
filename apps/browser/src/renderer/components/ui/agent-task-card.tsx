@@ -1,4 +1,12 @@
-import React, { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import React, {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import {
   Clock,
   GitBranch,
@@ -9,6 +17,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { formatDuration, useI18n } from '@/i18n/index.tsx';
+import { type TaskTrailSubstep } from '@/lib/agent-trail-model';
 
 export type TaskStatus = 'todo' | 'in-progress' | 'in-review' | 'done' | 'stopped';
 export type TaskSecurityState = 'safe' | 'paused' | 'blocked';
@@ -21,6 +30,14 @@ export interface TaskSubtask {
   interrupted?: boolean;
   paused?: boolean;
   blocked?: boolean;
+  declined?: boolean;
+  gate?: boolean;
+  durationMs?: number;
+  statusText?: string;
+  startedAtMs?: number;
+  detail?: string;
+  substeps?: TaskTrailSubstep[];
+  needsApprovalReview?: boolean;
   attempt?: number;
   agent?: string;
   retry?: string;
@@ -54,6 +71,9 @@ export interface AgentTaskCardProps {
   agents: TaskAgentItem[];
   menu?: TaskMenuItem[];
   onRewind?: (subtask: TaskSubtask) => void;
+  onOpenApproval?: () => void;
+  onLocateEvidence?: (evidenceId: string) => void;
+  onOpenChatTab?: () => void;
 }
 
 const STACK = 3;
@@ -62,11 +82,21 @@ const MAIN = 6;
 const LANE = 12;
 const DEFAULT_RAIL_COLOR = '#83c7fe';
 
-type DotState = 'done' | 'live' | 'paused' | 'blocked' | 'todo';
+type DotState = 'done' | 'live' | 'paused' | 'blocked' | 'declined' | 'gate' | 'todo';
 type RailRow = { state: DotState; lane: number; color: string };
 
 function okColor(c?: string): boolean {
   return Boolean(c) && (typeof CSS === 'undefined' || CSS.supports('color', c!));
+}
+
+function getDotState(s: TaskSubtask): DotState {
+  if (s.declined) return 'declined';
+  if (s.blocked) return 'blocked';
+  if (s.paused) return 'paused';
+  if (s.done) return 'done';
+  if (s.working) return 'live';
+  if (s.gate) return 'gate';
+  return 'todo';
 }
 
 function Rail({ rows }: { rows: RailRow[] }) {
@@ -226,6 +256,10 @@ function Rail({ rows }: { rows: RailRow[] }) {
               <circle r={4.5} fill="#f59e0b" stroke="#ffffff" strokeWidth={2} />
             ) : r.state === 'blocked' ? (
               <circle r={4.5} fill="#ef4444" stroke="#ffffff" strokeWidth={2} />
+            ) : r.state === 'declined' ? (
+              <circle r={4} fill="#94a3b8" stroke="#ffffff" strokeWidth={2} />
+            ) : r.state === 'gate' ? (
+              <circle r={3.5} fill="#ffffff" stroke="#f59e0b" strokeWidth={1.5} />
             ) : r.state === 'todo' ? (
               <circle r={3.5} fill="#ffffff" stroke={dotFill} strokeWidth={1.5} />
             ) : (
@@ -258,12 +292,47 @@ export function AgentTaskCard({
   agents,
   menu = [],
   onRewind,
+  onOpenApproval,
+  onLocateEvidence: _onLocateEvidence,
+  onOpenChatTab,
 }: AgentTaskCardProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const [open, setOpen] = useState(defaultOpen);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
+
   const menuWrapRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const tail = subtasks.at(-1);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && followLatest.current) el.scrollTop = el.scrollHeight;
+  }, [open, tail?.id, tail?.working, tail?.paused]);
+  const prevStatesRef = useRef<Map<string, DotState>>(new Map());
+
+  // Announce meaningful transitions politely for screen readers
+  useEffect(() => {
+    const prevMap = prevStatesRef.current;
+    const nextMap = new Map<string, DotState>();
+    let nextAnnouncement = '';
+    for (const sub of subtasks) {
+      const cur = getDotState(sub);
+      nextMap.set(sub.id, cur);
+      const prev = prevMap.get(sub.id);
+      if (prev && prev !== cur) {
+        if (cur === 'done') nextAnnouncement = t('trail.announceDone', { title: sub.label });
+        else if (cur === 'paused') nextAnnouncement = t('trail.announceWaiting', { title: sub.label });
+        else if (cur === 'blocked') nextAnnouncement = t('trail.announceBlocked', { title: sub.label });
+        else if (cur === 'declined') nextAnnouncement = t('trail.announceDeclined', { title: sub.label });
+      }
+    }
+    prevStatesRef.current = nextMap;
+    if (nextAnnouncement) {
+      setAnnouncement(nextAnnouncement);
+    }
+  }, [subtasks, t]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -323,16 +392,7 @@ export function AgentTaskCard({
   const rows: RailRow[] = subtasks.map((s) => {
     const actor = s.agent ? agentMap.get(s.agent) : undefined;
     const rowColor = okColor(actor?.color) ? actor!.color! : DEFAULT_RAIL_COLOR;
-    const dotState: DotState = s.done
-      ? 'done'
-      : s.paused
-        ? 'paused'
-        : s.blocked
-          ? 'blocked'
-          : s.working
-            ? 'live'
-            : 'todo';
-    const row: RailRow = { state: dotState, lane, color: rowColor };
+    const row: RailRow = { state: getDotState(s), lane, color: rowColor };
     if (s.retry !== undefined) lane += 1;
     return row;
   });
@@ -378,19 +438,20 @@ export function AgentTaskCard({
       </div>
     ) : null;
 
-  const progressBlock = status === 'stopped' ? (
-    <span className="intra-task-card__prog">{isEn ? 'Stopped' : '已停止'}</span>
-  ) : (
-    <span className="intra-task-card__prog" aria-label={`${clampedPct}%`}>
-      <span className="intra-task-card__bar" aria-hidden="true">
-        <i
-          style={{ width: `${clampedPct}%` }}
-          data-live={hasWorking ? '' : undefined}
-        />
+  const progressBlock =
+    status === 'stopped' ? (
+      <span className="intra-task-card__prog">{isEn ? 'Stopped' : '已停止'}</span>
+    ) : (
+      <span className="intra-task-card__prog" aria-label={`${clampedPct}%`}>
+        <span className="intra-task-card__bar" aria-hidden="true">
+          <i
+            style={{ width: `${clampedPct}%` }}
+            data-live={hasWorking ? '' : undefined}
+          />
+        </span>
+        <span className="intra-task-card__pct">{clampedPct}%</span>
       </span>
-      <span className="intra-task-card__pct">{clampedPct}%</span>
-    </span>
-  );
+    );
 
   return (
     <div
@@ -403,6 +464,10 @@ export function AgentTaskCard({
         .join(' ')}
       style={{ '--intra-tc-accent': primaryColor } as CSSProperties}
     >
+      <span role="status" aria-live="polite" className="intra-task-card__sr">
+        {announcement}
+      </span>
+
       {menuNode}
 
       {!open ? (
@@ -412,7 +477,11 @@ export function AgentTaskCard({
           aria-expanded={false}
           onClick={() => setOpen(true)}
         >
-          <span className={['intra-task-card__line', menuNode ? 'has-menu' : ''].filter(Boolean).join(' ')}>
+          <span
+            className={['intra-task-card__line', menuNode ? 'has-menu' : '']
+              .filter(Boolean)
+              .join(' ')}
+          >
             <span className="intra-task-card__ico" style={{ color: primaryColor }}>
               {icon}
             </span>
@@ -454,7 +523,11 @@ export function AgentTaskCard({
         </button>
       ) : (
         <div className="intra-task-card__open">
-          <div className={['intra-task-card__head', menuNode ? 'has-menu' : ''].filter(Boolean).join(' ')}>
+          <div
+            className={['intra-task-card__head', menuNode ? 'has-menu' : '']
+              .filter(Boolean)
+              .join(' ')}
+          >
             <button
               type="button"
               className="intra-task-card__headbtn"
@@ -474,6 +547,10 @@ export function AgentTaskCard({
           {subtasks.length > 0 ? (
             <div
               className="intra-task-card__steps-scroll"
+              ref={scrollRef}
+              onScroll={({ currentTarget: el }) => {
+                followLatest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+              }}
               style={{ '--intra-tc-lanes': maxLanes } as CSSProperties}
             >
               <div className="intra-task-card__steps">
@@ -483,16 +560,15 @@ export function AgentTaskCard({
                     const actor = sub.agent ? agentMap.get(sub.agent) : undefined;
                     const actorColor = okColor(actor?.color) ? actor!.color! : primaryColor;
                     const isHead = headId === sub.id;
-                    const canRewind = Boolean(onRewind && !isHead && !sub.working);
-                    const state = sub.done
-                      ? 'done'
-                      : sub.paused
-                        ? 'paused'
-                        : sub.blocked
-                          ? 'blocked'
-                          : sub.working
-                            ? 'live'
-                            : 'todo';
+                    const canRewind = Boolean(
+                      onRewind &&
+                        !isHead &&
+                        !sub.working &&
+                        !sub.id.startsWith('airlock:') &&
+                        !sub.id.startsWith('access:') &&
+                        !sub.id.startsWith('graph:'),
+                    );
+                    const state = getDotState(sub);
 
                     return (
                       <li
@@ -501,13 +577,31 @@ export function AgentTaskCard({
                         data-state={state}
                         data-head={isHead ? '' : undefined}
                       >
-                        <span className="intra-task-card__sublabel" dir="auto" title={sub.label}>
+                        <span
+                          className={[
+                            'intra-task-card__sublabel',
+                            state === 'declined' ? 'is-declined' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}
+                          dir="auto"
+                          title={sub.label}
+                        >
                           {sub.label}
                         </span>
                         {sub.attempt && (
                           <span className="intra-task-card__branch">
                             <GitBranch size={9.5} />#{sub.attempt}
                           </span>
+                        )}
+                        {state === 'paused' && sub.needsApprovalReview && onOpenApproval && (
+                          <button
+                            type="button"
+                            className="intra-task-card__gate-pill is-review"
+                            onClick={onOpenApproval}
+                          >
+                            {t('trail.gateReview')}
+                          </button>
                         )}
                         {actor && (
                           <span
@@ -541,9 +635,30 @@ export function AgentTaskCard({
             </div>
           ) : (
             <div className="intra-task-card__empty">
-              {isEn
-                ? 'Waiting for agent steps…'
-                : '等待 Agent 发起浏览或操作步骤…'}
+              <div style={{ lineHeight: 1.55 }}>{t('plan.emptyFlowHint')}</div>
+              {onOpenChatTab && (
+                <button
+                  type="button"
+                  onClick={onOpenChatTab}
+                  style={{
+                    marginTop: 10,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    height: 28,
+                    padding: '0 11px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--surface-elevated, #ffffff)',
+                    color: 'var(--text)',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {t('plan.goToChat')}
+                </button>
+              )}
             </div>
           )}
 

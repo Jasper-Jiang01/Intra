@@ -1,3 +1,4 @@
+import { DEEPSEEK_FLASH, DEEPSEEK_URL, isDeepSeekEndpoint } from '@intra/models';
 import type {
   ComparePlansConstraints,
   Run,
@@ -72,11 +73,11 @@ export const MODEL_PRESETS: ModelPreset[] = [
   },
   {
     id: 'deepseek',
-    name: 'DeepSeek V3',
+    name: 'DeepSeek Flash',
     description: 'DeepSeek · 中文理解与对比强',
     mode: 'byok',
-    baseUrl: 'https://api.deepseek.com/v1',
-    modelId: 'deepseek-chat',
+    baseUrl: DEEPSEEK_URL,
+    modelId: DEEPSEEK_FLASH,
     requiresKey: true,
   },
   {
@@ -113,7 +114,7 @@ export function detectPresetId(settings: ModelSettingsView | null): string {
     (p) =>
       p.id !== 'fixture' &&
       p.id !== 'custom' &&
-      settings.baseUrl.startsWith(p.baseUrl) &&
+      (p.id === 'deepseek' ? isDeepSeekEndpoint(settings.baseUrl) : settings.baseUrl.startsWith(p.baseUrl)) &&
       settings.modelId === p.modelId,
   );
   return found ? found.id : 'custom';

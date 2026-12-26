@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { INTRA_MCP_TOOLS } from '../packages/mcp-server/src/index.ts';
+import { INTRA_MCP_TOOLS, INTRA_TOOL_SCHEMA } from '../packages/mcp-server/src/index.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -87,10 +87,69 @@ const ipcServerSrc = readFileSync(
   path.join(rootDir, 'packages/runtime/src/ipc-server.ts'),
   'utf8',
 );
-assert(
-  ipcServerSrc.includes("assertClientScope(principal.id, 'browser_actions')"),
-  'LocalIpcServer must enforce browser_actions scope on controlled action RPCs',
+const tabGrantSrc = readFileSync(
+  path.join(rootDir, 'packages/runtime/src/ephemeral-broker.ts'), 'utf8',
 );
+assert(
+  ipcServerSrc.includes('authorizeTabAction(principal.id, p.tabId)') &&
+    tabGrantSrc.includes("assertClientScope(clientId, 'browser_actions')") &&
+    tabGrantSrc.includes('requestedTabId !== grant.tabId') &&
+    !ipcServerSrc.includes('assignClientTab('),
+  'Every external browser action must require browser_actions and a host-only tab assignment',
+);
+assert(
+  tabGrantSrc.includes("getClientScopes(clientId).includes('page_content')") &&
+    ipcServerSrc.includes('includeContent: grant.includeContent()') &&
+    ipcServerSrc.includes('projectObservationForCaller('),
+  'LocalIpcServer must withhold observe page body text unless the client holds page_content',
+);
+
+// EgressGateway must sit in front of every runtime-initiated outbound channel.
+{
+  const sessionSrc = readFileSync(
+    path.join(rootDir, 'packages/runtime/src/agent-session.ts'),
+    'utf8',
+  );
+  const llmCallIdx = sessionSrc.indexOf('await callLlmChat(systemPrompt, userPrompt');
+  const llmEgressIdx = sessionSrc.lastIndexOf("channel: 'model'", llmCallIdx);
+  assert(
+    llmCallIdx > 0 && llmEgressIdx > 0 && llmEgressIdx < llmCallIdx,
+    'Built-in planner must pass EgressGateway (channel: model) before calling the model endpoint',
+  );
+  const structuredCallIdx = sessionSrc.indexOf('await callLlmStructured(');
+  const structuredEgressIdx = sessionSrc.lastIndexOf("channel: 'model'", structuredCallIdx);
+  assert(
+    structuredCallIdx > 0 && structuredEgressIdx > 0 && structuredEgressIdx < structuredCallIdx,
+    'Built-in structured chat must pass EgressGateway (channel: model) before calling the model endpoint',
+  );
+  const fillCallIdx = sessionSrc.indexOf('await engine.fillRef(');
+  const fillEgressIdx = sessionSrc.lastIndexOf("channel: 'page_write'", fillCallIdx);
+  assert(
+    fillCallIdx > 0 && fillEgressIdx > 0 && fillEgressIdx < fillCallIdx,
+    'fill must pass EgressGateway (channel: page_write) before writing into the page',
+  );
+  const serviceSrc = readFileSync(path.join(rootDir, 'packages/runtime/src/service.ts'), 'utf8');
+  const taskModelIdx = serviceSrc.indexOf('this.modelAdapter.extractPageResearch({');
+  const taskEgressIdx = serviceSrc.lastIndexOf("slot: 'task_model'", taskModelIdx);
+  assert(
+    taskModelIdx > 0 && taskEgressIdx > 0 && taskEgressIdx < taskModelIdx,
+    'TaskService must pass EgressGateway (task_model) before sending page text to the model adapter',
+  );
+}
+
+// Unified ActivityEvent contract must stay zero-body: no free-text fields in the event schema.
+const activityEventsSrc = readFileSync(
+  path.join(rootDir, 'packages/runtime/src/activity-events.ts'),
+  'utf8',
+);
+const eventIfaceMatch = /export interface ActivityEvent \{([\s\S]*?)\n\}/.exec(activityEventsSrc);
+assert(Boolean(eventIfaceMatch), 'ActivityEvent interface not found in activity-events.ts');
+for (const forbiddenField of ['title', 'detail', 'text', 'url', 'value', 'prompt', 'message', 'body']) {
+  assert(
+    !new RegExp(`\\n\\s*${forbiddenField}\\??:`).test(eventIfaceMatch![1]!),
+    `ActivityEvent must not declare free-text field "${forbiddenField}"`,
+  );
+}
 
 const agentSessionSrc = readFileSync(
   path.join(rootDir, 'packages/runtime/src/agent-session.ts'),
@@ -159,6 +218,10 @@ const expectedTools = [
 assert(
   JSON.stringify(toolNames) === JSON.stringify(expectedTools),
   `MCP tools surface mismatch: got ${JSON.stringify(toolNames)}`,
+);
+assert(
+  INTRA_TOOL_SCHEMA.every((tool, index) => tool.scope === (index < 5 ? 'read_airlock' : 'browser_actions')),
+  'MCP default and opt-in tool assignments must match the security allowlist',
 );
 for (const forbidden of ['intra_list_tabs', 'intra_open_tab', 'intra_eval']) {
   assert(!toolNames.includes(forbidden), `Forbidden MCP tool exposed: ${forbidden}`);

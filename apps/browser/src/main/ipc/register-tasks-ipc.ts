@@ -1,3 +1,4 @@
+import { modelKeyIssue } from '@intra/models';
 import { writeFileSync } from 'node:fs';
 import { app, dialog, safeStorage, shell } from 'electron';
 import {
@@ -9,10 +10,12 @@ import type { ModelSettingsView, TaskRerunRequest, UpdateModelSettingsInput } fr
 import { matchResearchTabs } from '../../shared/research-recovery.ts';
 import {
   buildAgentLlmChat,
+  buildAgentStructuredChat,
   buildModelAdapter,
   decryptApiKey,
   normalizeEndpointKey,
   saveSettings,
+  testAgentLlmConnection,
   type PersistedSettingsFile,
 } from '../storage.ts';
 import {
@@ -132,9 +135,10 @@ export function registerTasksAndSettingsIpc(ctx: MainIpcContext): void {
           ) throw new Error('Invalid research selection or changed source');
           const sources = task.sources.map((s, i) => {
             const liveTab = matched ? matched[i] : tabManager.getTabInfo(s.sourceId);
+            if (matched && !liveTab) throw new Error('Invalid research selection or changed source');
             return {
               ...s,
-              ...(matched && { sourceId: matched[i].id, tabId: matched[i].id }),
+              ...(matched && liveTab && { sourceId: liveTab.id, tabId: liveTab.id }),
               documentVersion: liveTab?.documentVersion ?? s.documentVersion,
               url: liveTab?.sanitizedUrl ?? s.url,
               title: liveTab?.title ?? s.title,
@@ -237,11 +241,14 @@ export function registerTasksAndSettingsIpc(ctx: MainIpcContext): void {
 
   const toSettingsView = (): ModelSettingsView => {
     const s = ctx.getSettings();
+    const key = decryptApiKey(s);
     return {
       mode: s.mode,
       baseUrl: s.baseUrl,
       modelId: s.modelId,
-      hasApiKey: Boolean(decryptApiKey(s)),
+      hasApiKey: Boolean(key) && !modelKeyIssue(s.baseUrl, key),
+      temperature: s.temperature,
+      customSystemPrompt: s.customSystemPrompt,
       ipcSocketPath: socketPath,
       pairClaudeCmd,
       pairCursorCmd,
@@ -252,6 +259,19 @@ export function registerTasksAndSettingsIpc(ctx: MainIpcContext): void {
     assertTrustedSender(e);
     return toSettingsView();
   });
+
+  handleTrusted(
+    'settings:testConnection',
+    async (e, input: { baseUrl: string; modelId: string; apiKey?: string }) => {
+      assertTrustedSender(e);
+      return testAgentLlmConnection({
+        baseUrl: input.baseUrl,
+        modelId: input.modelId,
+        apiKey: input.apiKey,
+        persistedSettings: ctx.getSettings(),
+      });
+    },
+  );
 
   handleTrusted('settings:setLocale', (e, locale: string) => {
     assertTrustedSender(e);
@@ -289,19 +309,35 @@ export function registerTasksAndSettingsIpc(ctx: MainIpcContext): void {
       }
     }
 
-    if (input.apiKey !== undefined && input.apiKey.trim().length > 0) {
+    const trimmedKey = input.apiKey?.trim();
+    if (trimmedKey || input.mode === 'byok') {
+      const issue = modelKeyIssue(nextBaseUrl, trimmedKey || decryptApiKey(current, nextBaseUrl));
+      if (issue) throw new Error(issue);
+    }
+    if (trimmedKey) {
       if (!safeStorage.isEncryptionAvailable()) {
         throw new Error('系统钥匙串加密不可用，出于安全红线禁止明文落盘保存 API Key。');
       }
       keysByEndpoint[nextEndpoint] = safeStorage
-        .encryptString(input.apiKey.trim())
+        .encryptString(trimmedKey)
         .toString('base64');
     }
+
+    const nextTemp =
+      typeof input.temperature === 'number' && Number.isFinite(input.temperature)
+        ? Math.max(0, Math.min(2, input.temperature))
+        : current.temperature;
+    const nextSystemPrompt =
+      typeof input.customSystemPrompt === 'string'
+        ? input.customSystemPrompt.slice(0, 1200)
+        : current.customSystemPrompt;
 
     const next: PersistedSettingsFile = {
       mode: input.mode,
       baseUrl: nextBaseUrl,
       modelId: nextModelId,
+      temperature: nextTemp,
+      customSystemPrompt: nextSystemPrompt,
       encryptedApiKeysByEndpoint: keysByEndpoint,
       encryptedApiKeyBase64: undefined,
       legacyApiKeyEndpoint: undefined,
@@ -313,6 +349,7 @@ export function registerTasksAndSettingsIpc(ctx: MainIpcContext): void {
     agentSession.setCallLlmChat(
       buildAgentLlmChat(next),
       `${next.mode}:${nextEndpoint}:${next.modelId}`,
+      buildAgentStructuredChat(next),
     );
     return toSettingsView();
   });

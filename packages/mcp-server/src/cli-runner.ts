@@ -231,8 +231,18 @@ export async function runIntraCliCommand(
 
   // subcommand === 'observe' (enforces opt-in browser_actions scope server-side)
   const tabId = readFlag(args, '--tab')?.trim();
+  const region = readFlag(args, '--region')?.trim();
+  const sinceFingerprint = readFlag(args, '--since')?.trim();
+  for (const flag of ['--tab', '--region', '--since']) {
+    const value = readFlag(args, flag)?.trim();
+    if (args.includes(flag) && (!value || value.startsWith('--'))) {
+      return { exitCode: 1, stdout: '', stderr: `Missing value for ${flag}\n` };
+    }
+  }
   const res = await callToolViaMcp(server, 'intra_observe_page', {
     ...(tabId ? { tabId } : {}),
+    ...(region ? { region } : {}),
+    ...(sinceFingerprint ? { sinceFingerprint } : {}),
   });
   return res.isError
     ? { exitCode: 1, stdout: '', stderr: `${res.text}\n` }

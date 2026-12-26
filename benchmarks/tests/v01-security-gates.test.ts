@@ -140,6 +140,26 @@ describe('Intra v0.1 Security & Two-Phase Snapshot Acceptance Gates (T13–T20)'
     };
   }
 
+  it('keeps the selected preview when the approval drawer mounts during extraction or approval', async () => {
+    const { ipcServer: { broker }, pairClient, callMcpTool } = createHarness();
+    const { mcp } = await pairClient('Research');
+    const read = await callMcpTool(mcp, 'intra_request_read', { purpose: 'Review issue', waitTimeoutMs: 0 });
+    const requestId = String(read.json.requestId);
+    const initial = () => broker.prepareCandidatePreview(requestId, 'tab_unapproved_hr', undefined, { initial: true });
+    const [chosen, automatic] = await Promise.all([
+      broker.prepareCandidatePreview(requestId, 'tab_err_console'), initial(),
+    ]);
+    expect(chosen.payload?.fieldItems.length).toBeGreaterThan(1);
+    expect(automatic).toEqual(chosen);
+    const reduced = await broker.updateCandidateFields(requestId, [chosen.payload!.fieldItems[0]!.key]);
+    const approval = broker.approveOnce(requestId, reduced.previewHash);
+    expect((await initial()).previewHash).toBe(reduced.previewHash);
+    expect((await approval).ok).toBe(true);
+    const result = await callMcpTool(mcp, 'intra_get_result', { requestId });
+    expect(result.json.fieldItems).toEqual(reduced.payload!.fieldItems);
+    expect(broker.hasInMemoryPayload(requestId)).toBe(false);
+  });
+
   it('T13: rejects unpaired connections, revoked credentials, and cross-client requestId hijacking with PERMISSION_DENIED', async () => {
     const { ipcServer, pairClient, callMcpTool } = createHarness();
 
@@ -246,6 +266,64 @@ describe('Intra v0.1 Security & Two-Phase Snapshot Acceptance Gates (T13–T20)'
       expect(parsed.error?.code).toBe('PERMISSION_DENIED');
       expect(rawLine).not.toContain('高管薪酬');
       expect(rawLine).not.toContain('executive-payroll');
+    }
+  });
+
+  it('never resolves a previous delivery to a reused tab or counter after a SQLite restart', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'intra-evidence-restart-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'runtime.db');
+    const deliver = async (server: LocalIpcServer, token: string) => {
+      const broker = server.broker;
+      const principal = broker.authenticateToken(token);
+      const { requestId } = await broker.requestRead(principal, { purpose: 'Investigate', waitTimeoutMs: 0 });
+      const preview = await broker.prepareCandidatePreview(requestId, 'tab_err_console');
+      const updated = await broker.updateCandidateFields(requestId, ['errorType']);
+      expect(updated.payload?.evidenceId).toBe(preview.payload?.evidenceId);
+      expect((await broker.approveOnce(requestId, updated.previewHash)).ok).toBe(true);
+      const payload = await broker.consumeApprovedResult(principal, requestId);
+      expect(payload.evidenceId).toBe(preview.payload?.evidenceId);
+      return payload.evidenceId;
+    };
+
+    const first = createHarness(dbPath);
+    const { clientId, token } = await first.pairClient('Claude Code');
+    let oldId: string;
+    try {
+      oldId = await deliver(first.ipcServer, token);
+      const receipt = first.store!.listDeliveryAudits().find((r) => r.decision === 'delivered_once')!;
+      expect(receipt.sourceAnchorRef).toBe(oldId);
+      // Include a receipt written by a pre-migration version with no suffix.
+      first.store!.saveDeliveryAudit({ ...receipt, id: 'legacy_receipt', sourceAnchorRef: 'E1' });
+    } finally {
+      first.store!.close();
+    }
+
+    // The client, page, tab ID, record, document version and display label are identical.
+    const second = createHarness(dbPath);
+    try {
+      const broker = second.ipcServer.broker;
+      const owner = broker.restorePairedClient({ clientId, label: 'Claude Code', token });
+      const newId = await deliver(second.ipcServer, token);
+      expect(newId).toMatch(/^E1-/);
+      expect(newId).not.toBe(oldId);
+      const other = await second.pairClient('Claude Code');
+      const outsider = broker.authenticateToken(other.token);
+      for (const evidenceId of [oldId, 'E1']) {
+        for (const caller of [null, owner]) {
+          const expired = await broker.locateEvidence(caller, evidenceId);
+          expect(expired).toMatchObject({ located: false, stale: true, evidenceId });
+          expect(expired.source).toBeUndefined();
+        }
+        await expect(broker.locateEvidence(outsider, evidenceId)).rejects.toThrow(/Access denied/);
+      }
+      await expect(broker.locateEvidence(outsider, newId)).rejects.toThrow(/Access denied/);
+      expect(broker.listActivityFeed().some((s) => s.phase === 'evidence_located')).toBe(false);
+      await expect(broker.locateEvidence(owner, newId)).resolves.toMatchObject({
+        located: true, stale: false, evidenceId: newId,
+      });
+    } finally {
+      second.store!.close();
     }
   });
 
@@ -1815,15 +1893,7 @@ at packages/core/src/PermissionGateway.ts:84</pre>
       };
     };
 
-    // 1. Policy blocks navigation to HR origin
-    const blockedNav = await callP('intra_navigate', {
-      url: 'https://hr.corp.internal/payroll',
-      tabId: 'tab_t36',
-    });
-    expect(blockedNav.isError).toBe(true);
-    expect(blockedNav.json['error']).toBe('POLICY_DENIED');
-
-    // 2. Allowed page: navigate -> observe (scrubs secrets) -> fill draft -> click safe -> scroll
+    // Prepare an existing user-assigned tab before any navigation attempt.
     const fillerBody = 'Customer ticket history context entry for settlement timeout analysis. '.repeat(12);
     browserEngine.registerPage({
       sourceId: 'tab_t36',
@@ -1841,6 +1911,17 @@ at packages/core/src/PermissionGateway.ts:84</pre>
       documentVersion: 'doc_v1',
     });
 
+    expect(pServer.broker.assignClientTab(pc.clientId!, 'tab_t36')).toBe(true);
+
+    // 1. Policy blocks navigation to HR origin
+    const blockedNav = await callP('intra_navigate', {
+      url: 'https://hr.corp.internal/payroll',
+      tabId: 'tab_t36',
+    });
+    expect(blockedNav.isError).toBe(true);
+    expect(blockedNav.json['error']).toBe('POLICY_DENIED');
+
+    // 2. Allowed page: navigate -> observe -> fill draft -> click safe -> scroll
     const navOk = await callP('intra_navigate', {
       url: 'https://ops.corp.internal/tickets/42',
       tabId: 'tab_t36',
@@ -1871,16 +1952,21 @@ at packages/core/src/PermissionGateway.ts:84</pre>
     const lockedClick = await callP('intra_click', { ref: submitRef.ref, stateFingerprint: fp2, tabId: 'tab_t36' });
     expect(lockedClick.json['ok']).toBe(false);
     expect(lockedClick.json['code']).toBe('REF_LOCKED_HUMAN_ONLY');
-    expect(pServer.agentSession.getState().takeoverActive).toBe(true);
+    const task = pServer.broker.listPairedClients().find((c) => c.clientId === pc.clientId)!.task!;
+    expect(task).toMatchObject({ status: 'paused_human', pauseReason: 'protected', tabId: 'tab_t36' });
+    expect(pServer.agentSession.getState().takeoverActive).toBe(false);
 
     // 4. While human takeover is active, external actions are blocked with HUMAN_TAKEOVER_ACTIVE
     const blockedDuringTakeover = await callP('intra_scroll', { direction: 'up', tabId: 'tab_t36' });
     expect(blockedDuringTakeover.isError).toBe(true);
     expect(blockedDuringTakeover.json['error']).toBe('HUMAN_TAKEOVER_ACTIVE');
 
-    // Resume and verify password fill is still locked
+    // A global chat resume cannot release a protected client task. Hand back explicitly.
     pServer.agentSession.resumeFromTakeover();
-    const pwdFill = await callP('intra_fill', { ref: pwdRef.ref, value: 'guess', stateFingerprint: fp2, tabId: 'tab_t36' });
+    expect((await callP('intra_scroll', { direction: 'up' })).json['error']).toBe('HUMAN_TAKEOVER_ACTIVE');
+    expect(await pServer.broker.setTaskPaused(pc.clientId!, task.taskId, false)).toBe(true);
+    const fresh = await callP('intra_observe_page', { tabId: 'tab_t36' });
+    const pwdFill = await callP('intra_fill', { ref: pwdRef.ref, value: 'guess', stateFingerprint: fresh.json['stateFingerprint'], tabId: 'tab_t36' });
     expect(pwdFill.json['ok']).toBe(false);
     expect(pwdFill.json['code']).toBe('REF_LOCKED_HUMAN_ONLY');
 
@@ -2244,6 +2330,7 @@ at packages/core/src/PermissionGateway.ts:84</pre>
     });
     expect(actPair.scopes).toEqual(['read_airlock', 'browser_actions']);
 
+    expect(server.broker.assignClientTab(actPair.clientId!, 'tab_t41')).toBe(true);
     const fileNav = await invoke(actPair.token!, 'intra_navigate', {
       url: 'file:///etc/passwd',
       tabId: 'tab_t41',
@@ -2273,5 +2360,46 @@ at packages/core/src/PermissionGateway.ts:84</pre>
     });
     expect(policyObs.isError).toBe(true);
     expect(policyObs.json['error']).toBe('POLICY_DENIED');
+  });
+
+  it('allows trusted host to toggle paired client scopes in place with zero-body audit', async () => {
+    const { ipcServer } = createHarness();
+    const req = await ipcServer.broker.requestPairing({
+      clientLabel: 'Antigravity',
+      waitTimeoutMs: 0,
+    });
+    const confirmed = ipcServer.broker.confirmPairing(req.pairingId, true);
+    expect(confirmed.approved).toBe(true);
+    const clientId = confirmed.clientId!;
+
+    // Default pairing is read_airlock only.
+    expect(() => ipcServer.broker.assertClientScope(clientId, 'browser_actions')).toThrowError(
+      /SCOPE_DENIED|browser_actions/,
+    );
+
+    // Enable browser_actions in place.
+    const enabled = ipcServer.broker.updatePairedClientScopes(clientId, [
+      'read_airlock',
+      'browser_actions',
+    ]);
+    expect(enabled?.scopes).toEqual(['read_airlock', 'browser_actions']);
+    expect(() => ipcServer.broker.assertClientScope(clientId, 'browser_actions')).not.toThrow();
+
+    const auditsAfterEnable = ipcServer.broker.listDeliveryAudits();
+    expect(
+      auditsAfterEnable.some(
+        (a) =>
+          a.decision === 'pairing_scopes_updated' &&
+          a.principalId === clientId &&
+          a.fieldCategories.includes('browser_actions'),
+      ),
+    ).toBe(true);
+
+    // Restore back to read_airlock only.
+    const disabled = ipcServer.broker.updatePairedClientScopes(clientId, ['read_airlock']);
+    expect(disabled?.scopes).toEqual(['read_airlock']);
+    expect(() => ipcServer.broker.assertClientScope(clientId, 'browser_actions')).toThrowError(
+      /SCOPE_DENIED|browser_actions/,
+    );
   });
 });

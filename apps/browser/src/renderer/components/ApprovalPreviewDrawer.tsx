@@ -4,10 +4,12 @@ import type { RedactionDiffEntry } from '@intra/browser-engine';
 import type { CandidatePreviewView, ClientScope } from '@intra/runtime';
 import type { AccessControlStateView, BrowserTabInfo } from '../../shared/ipc-types.ts';
 import { DEMO_CLIENT_ID } from '../../shared/ipc-types.ts';
+import { TabAssignmentSelect } from './TabAssignmentSelect';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/components/ui/toaster';
 import { useI18n } from '@/i18n/index.tsx';
+import { evidenceLabel } from '@/lib/evidence';
 
 export interface ApprovalPreviewDrawerProps {
   state: AccessControlStateView;
@@ -90,7 +92,9 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
   const [editingFields, setEditingFields] = useState(false);
   const [livePreview, setLivePreview] = useState<CandidatePreviewView | null>(state.activePreview);
   const [busy, setBusy] = useState(false);
+  const [pairTabs, setPairTabs] = useState<Record<string, string>>({});
   const [allowActionsByPairing, setAllowActionsByPairing] = useState<Record<string, boolean>>({});
+  const [allowContentByPairing, setAllowContentByPairing] = useState<Record<string, boolean>>({});
   const { locale, t } = useI18n();
 
   const currentReq = state.waitingRequests[0];
@@ -98,6 +102,13 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
   const realTabs = tabs.filter((t) => !t.isNewTab);
   const selectedTab = realTabs.find(
     (tab) => tab.id === (livePreview?.tabId ?? activeTabId ?? realTabs[0]?.id),
+  );
+  const needsLoginAction = Boolean(
+    currentReq &&
+      !currentReq.loginPaused &&
+      (livePreview?.authWallDetected ||
+        livePreview?.extractionError?.code === 'AUTH_WALL_PAUSED' ||
+        currentReq.handoffReason === 'need_login'),
   );
   const redactedCount = livePreview?.payload
     ? countRedactedTokens(livePreview.payload.fieldItems)
@@ -121,6 +132,25 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
   useEffect(() => {
     setLivePreview(state.activePreview);
   }, [state.activePreview]);
+
+  // Broadcasts replace the request and tabs arrays while extraction is in flight.
+  // Cancel only when the actual request, document or user choice changes.
+  const activeRealTab = realTabs.find((tab) => tab.id === activeTabId);
+  const initialRequest = currentReq && !currentReq.loginPaused && !busy &&
+    livePreview?.requestId !== currentReq.requestId && state.activePreview?.requestId !== currentReq.requestId
+    ? currentReq.requestId : undefined;
+  const initialTab = !activeRealTab?.isLoading ? activeRealTab?.id : undefined;
+  useEffect(() => {
+    if (!initialRequest || !initialTab) return;
+    let mounted = true;
+    void window.intra.accessControl
+      .preparePreview(initialRequest, initialTab, 'initial')
+      .then((next) => {
+        if (mounted && next.extractionError?.code !== 'CANCELLED') setLivePreview(next);
+      })
+      .catch(() => { /* A closed or revoked source has no approvable preview. */ });
+    return () => { mounted = false; };
+  }, [initialRequest, initialTab, activeRealTab?.documentVersion]);
 
   // Live freshness watchdog (`T15` / Sprint 3.1): freezes "仅允许本次" if SPA record/tenant/DOM changes
   useEffect(() => {
@@ -190,7 +220,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
       setEditingFields(false);
       toast.success(
         t(res.simulatedRead ? 'approval.demoConsumed' : 'approval.approvedLockedToast', {
-          evidenceId: livePreview.payload?.evidenceId ?? 'E1',
+          evidenceId: evidenceLabel(livePreview.payload?.evidenceId),
         }),
       );
     } finally {
@@ -304,12 +334,14 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
             <input
               type="checkbox"
               checked={Boolean(allowActionsByPairing[pair.pairingId])}
-              onChange={(e) =>
-                setAllowActionsByPairing((prev) => ({
-                  ...prev,
-                  [pair.pairingId]: e.target.checked,
-                }))
-              }
+              onChange={(e) => {
+                const enabled = e.target.checked;
+                setAllowActionsByPairing((prev) => ({ ...prev, [pair.pairingId]: enabled }));
+                if (!enabled) {
+                  setAllowContentByPairing((prev) => ({ ...prev, [pair.pairingId]: false }));
+                  setPairTabs((prev) => ({ ...prev, [pair.pairingId]: '' }));
+                }
+              }}
               style={{ marginTop: 2 }}
             />
             <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -319,6 +351,51 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               </span>
             </span>
           </label>
+          {allowActionsByPairing[pair.pairingId] && (
+            <>
+              <TabAssignmentSelect
+                tabs={tabs}
+                clients={state.pairedClients}
+                value={pairTabs[pair.pairingId]}
+                onChange={(id) => setPairTabs((prev) => ({ ...prev, [pair.pairingId]: id }))}
+              />
+              <span className="muted" style={{ fontSize: 11 }}>{t('access.tabHint')}</span>
+            </>
+          )}
+          {allowActionsByPairing[pair.pairingId] && (
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: 'rgba(245, 158, 11, 0.07)',
+                border: '1px solid rgba(245, 158, 11, 0.3)',
+                fontSize: 11.5,
+                lineHeight: 1.45,
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(allowContentByPairing[pair.pairingId])}
+                onChange={(e) =>
+                  setAllowContentByPairing((prev) => ({
+                    ...prev,
+                    [pair.pairingId]: e.target.checked,
+                  }))
+                }
+                style={{ marginTop: 2 }}
+              />
+              <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <span style={{ fontWeight: 600 }}>{t('approval.pairScopeContentLabel')}</span>
+                <span className="muted" style={{ fontSize: 11 }}>
+                  {t('approval.pairScopeContentHint')}
+                </span>
+              </span>
+            </label>
+          )}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <Button
               size="sm"
@@ -339,18 +416,29 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               variant="primary"
               onClick={async () => {
                 const allowActions = Boolean(allowActionsByPairing[pair.pairingId]);
+                const allowContent = allowActions && Boolean(allowContentByPairing[pair.pairingId]);
                 const scopes: ClientScope[] = allowActions
-                  ? ['read_airlock', 'browser_actions']
+                  ? allowContent
+                    ? ['read_airlock', 'browser_actions', 'page_content']
+                    : ['read_airlock', 'browser_actions']
                   : ['read_airlock'];
                 setAllowActionsByPairing((prev) => {
                   const next = { ...prev };
                   delete next[pair.pairingId];
                   return next;
                 });
+                setAllowContentByPairing((prev) => {
+                  const next = { ...prev };
+                  delete next[pair.pairingId];
+                  return next;
+                });
+                const tabId = allowActions ? pairTabs[pair.pairingId] : undefined;
                 const res = await window.intra.accessControl
-                  .confirmPairing(pair.pairingId, true, scopes)
+                  .confirmPairing(pair.pairingId, true, scopes, tabId)
                   .catch(() => null);
-                if (res?.approved) {
+                if (res?.approved && tabId && !res.tabAssigned) {
+                  toast.error(t('access.pairedUnassigned'));
+                } else if (res?.approved) {
                   toast.success(t('approval.pairConnectedToast', { label: pair.requestedLabel }));
                 } else {
                   toast.error(t('approval.pairFailedToast', { label: pair.requestedLabel }));
@@ -381,7 +469,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
           }}
         >
           <div>
-            <strong>{t('approval.lockedTitle', { evidenceId: locked.evidenceId ?? 'E1' })}</strong> ·{' '}
+            <strong title={locked.evidenceId}>{t('approval.lockedTitle', { evidenceId: evidenceLabel(locked.evidenceId) })}</strong> ·{' '}
             {t('approval.lockedWaiting', { client: locked.clientLabel })}
           </div>
           <Button
@@ -423,30 +511,32 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
               <span className="muted" style={{ fontSize: 11.5 }}>
                 {t('approval.requestMeta')}
               </span>
-              <button
-                type="button"
-                title={t('perm.humanTakeover')}
-                aria-label={t('perm.humanTakeover')}
-                onClick={async () => {
-                  await window.intra.accessControl.pauseForLogin(currentReq.requestId);
-                  setLivePreview(null);
-                  toast(t('approval.loginPausedToast'));
-                }}
-                style={{
-                  border: 'none',
-                  background: 'none',
-                  color: '#b45309',
-                  fontSize: 11.5,
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                }}
-              >
-                <KeyRound size={11.5} />
-                <span>{t('approval.iWillLogin')}</span>
-              </button>
+              {needsLoginAction && (
+                <button
+                  type="button"
+                  title={t('perm.humanTakeover')}
+                  aria-label={t('perm.humanTakeover')}
+                  onClick={async () => {
+                    await window.intra.accessControl.pauseForLogin(currentReq.requestId);
+                    setLivePreview(null);
+                    toast(t('approval.loginPausedToast'));
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'none',
+                    color: '#b45309',
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                  }}
+                >
+                  <KeyRound size={11.5} />
+                  <span>{t('approval.iWillLogin')}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -683,6 +773,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                     </Button>
                     <Button
                       size="sm"
+                      data-action="extract-landmark"
                       variant="secondary"
                       disabled={busy}
                       onClick={() =>
@@ -805,6 +896,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                   </span>
                   <button
                     type="button"
+                    data-action="edit-fields"
                     onClick={() => setEditingFields((v) => !v)}
                     style={{
                       border: 'none',
@@ -851,6 +943,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                           {editingFields && (
                             <input
                               type="checkbox"
+                              data-action="include-field"
                               checked={checked}
                               onChange={() => void handleToggleField(f.key)}
                               aria-label={t('approval.fieldCheckboxAria', { label: f.label })}
@@ -888,7 +981,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                     <span className="muted" style={{ fontWeight: 600 }}>
                       {t('approval.evidenceIdLabel')}
                     </span>
-                    <span style={{ fontWeight: 600 }}>{livePreview.payload.evidenceId}</span>
+                    <span style={{ fontWeight: 600 }} title={livePreview.payload.evidenceId}>{evidenceLabel(livePreview.payload.evidenceId)}</span>
                   </div>
                 </div>
               </div>
@@ -1045,6 +1138,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
                 livePreview.stale ||
                 Boolean(livePreview.extractionError)
               }
+              data-action="approve-once"
               onClick={() => void handleApproveOnce()}
             >
               <Check size={13} />

@@ -167,7 +167,7 @@ describe('CLI pairing over a live socket', () => {
         id: 'capabilities', method: 'pairing.getCapabilities', authToken: entry.env.INTRA_AGENT_TOKEN,
       }));
       expect(JSON.parse(capabilities)).toEqual({
-        id: 'capabilities', ok: true, result: { browserActions: actions },
+        id: 'capabilities', ok: true, result: { browserActions: actions, pageContent: false },
       });
       expect(host.broker.revokePairedClient(installed!.clientId!)).toBe(true);
       expect((await rpc('tools/list')).tools).toHaveLength(5);

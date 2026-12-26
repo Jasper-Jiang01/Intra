@@ -32,6 +32,7 @@ export interface DeliveryAuditRecord {
   decision:
     | 'pairing_approved'
     | 'pairing_revoked'
+    | 'pairing_scopes_updated'
     | 'paused_for_login'
     | 'approved_locked'
     | 'delivered_once'
@@ -259,6 +260,15 @@ export class RuntimeStore {
 
   listDeliveryAudits(): DeliveryAuditRecord[] {
     return this.deliveryAudits.map((r) => structuredClone(r));
+  }
+
+  /** Only the local host (null) may inspect receipts from any client. */
+  hasDeliveredEvidence(evidenceId: string, principalId: string | null): boolean {
+    return this.deliveryAudits.some((record) =>
+      record.decision === 'delivered_once' &&
+      record.sourceAnchorRef === evidenceId &&
+      (principalId === null || record.principalId === principalId),
+    );
   }
 
   clearDeliveryAudits(): void {

@@ -260,3 +260,4 @@ function parseBenchmarkText(visibleText: string): ExtractedPlanCandidate {
 }
 
 export * from './openai-compatible.ts';
+export * from './provider-config.ts';

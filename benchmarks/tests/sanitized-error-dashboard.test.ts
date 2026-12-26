@@ -213,21 +213,21 @@ describe('Real-World Sanitized Internal APM Dashboard Benchmark (ISSUE-48291)', 
     expect(payload.fields['关键链路']).toContain(
       'Unhandled exception thrown in PermissionGateway.verify',
     );
-    expect(payload.evidenceId).toBe('E1');
+    expect(payload.evidenceId).toMatch(/^E1-[A-Za-z0-9_-]{16}$/);
 
     const payloadJson = JSON.stringify(payload);
     for (const secret of FORBIDDEN_SECRETS) {
       expect(payloadJson).not.toContain(secret);
     }
 
-    // 4. Evidence jump-back (`E1`) locates original record accurately
+    // 4. The full evidence ID locates the original record accurately
     const locResp = await mcp.handleJsonRpcMessage({
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
       params: {
         name: 'intra_locate_evidence',
-        arguments: { evidenceId: 'E1' },
+        arguments: { evidenceId: payload.evidenceId },
       },
     });
     const locData = JSON.parse(

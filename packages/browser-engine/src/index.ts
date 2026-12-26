@@ -11,6 +11,8 @@ import {
 import {
   classifyInteractiveRefLock,
   type InteractiveRefEntry,
+  type ObservationRegion,
+  type RefBinding,
 } from './page-ref-registry.ts';
 import { extractSemanticLandmarkFromHtml } from './profile-registry.ts';
 
@@ -44,6 +46,10 @@ export interface QuoteMatch {
 }
 
 export interface ObservedPageSnapshot {
+  region?: ObservationRegion;
+  /** Host-only DOM identities. Removed before projecting observations. */
+  nodeTokens?: Record<string, string>;
+  delta?: { added: string[]; changed: string[]; removed: string[]; textChanged?: boolean };
   tabId: string;
   title: string;
   sanitizedUrl: string;
@@ -63,7 +69,9 @@ export interface BrowserEngine {
     options?: { activate?: boolean },
   ): Promise<ControlledTabSummary> | ControlledTabSummary;
   getActiveTabId?(): string | null;
-  observePage?(sourceId: string): Promise<ObservedPageSnapshot>;
+  /** Ephemeral binding for explicit task handoff. No body or draft values, null if unavailable. */
+  getTaskIdentity?(sourceId: string, requireAnchor?: boolean): Promise<string | null>;
+  observePage?(sourceId: string, region?: ObservationRegion): Promise<ObservedPageSnapshot>;
   navigateControlled?(
     sourceId: string,
     url: string,
@@ -73,12 +81,16 @@ export interface BrowserEngine {
     sourceId: string,
     refNumber: number,
     actorLabel?: string,
+    checkAccess?: () => void,
+    binding?: RefBinding,
   ): Promise<{ ok: boolean; label?: string; error?: string }>;
   fillRef?(
     sourceId: string,
     refNumber: number,
     value: string,
     actorLabel?: string,
+    checkAccess?: () => void,
+    binding?: RefBinding,
   ): Promise<{ ok: boolean; label?: string; error?: string }>;
   scrollPage?(
     sourceId: string,
@@ -323,6 +335,23 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
     return page.documentVersion;
   }
 
+  async getTaskIdentity(sourceId: string, requireAnchor = false): Promise<string | null> {
+    const page = this.pages.get(sourceId);
+    if (!page || !/^https?:\/\//i.test(page.url)) return null;
+    const raw = parseRawCandidateFromHtml(page.html, page.url, DEFAULT_ERROR_EXTRACTOR_PROFILE);
+    if (
+      (requireAnchor && !raw.recordId && !raw.accountOrTenant && !raw.project &&
+        !/<main\b|role=["']main["']/i.test(page.html)) ||
+      raw.authWallDetected ||
+      raw.asyncLoadingDetected ||
+      /<input\b[^>]*autocomplete=['"]?(?:current-password|one-time-code)\b/i.test(page.html) ||
+      extractVisibleTextFromHtml(page.html, page.url).authWallDetected
+    ) return null;
+    return createHash('sha256').update(JSON.stringify([
+      sourceId, page.documentVersion, page.url, raw.accountOrTenant, raw.project, raw.recordId,
+    ])).digest('hex');
+  }
+
   listControlledTabs(): ControlledTabSummary[] {
     return [...this.pages.values()].map((p) => {
       const { title } = extractVisibleTextFromHtml(p.html, p.url);
@@ -505,7 +534,10 @@ export class OfflineFixtureBrowserEngine implements BrowserEngine {
     return refs;
   }
 
-  async observePage(sourceId: string): Promise<ObservedPageSnapshot> {
+  async observePage(sourceId: string, region: ObservationRegion = 'full'): Promise<ObservedPageSnapshot> {
+    if (region !== 'full') {
+      throw Object.assign(new Error('This engine has no live DOM layout.'), { code: 'REGION_UNAVAILABLE' });
+    }
     const page = this.pages.get(sourceId);
     if (!page) {
       throw new Error(`Page not found: ${sourceId}`);

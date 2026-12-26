@@ -1,0 +1,46 @@
+.task-result-card {
+  flex: none;
+  max-height: 40%;
+  overflow-y: auto;
+  padding: 8px 12px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+.task-result-heading,
+.task-result-pages,
+.task-result-delivery {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.task-result-heading {
+  min-height: 24px;
+  color: var(--text);
+}
+.task-result-heading time {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.task-result-pages {
+  margin-left: auto;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.task-result-client {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-result-delivery {
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+.task-result-delivery [role="status"] {
+  color: var(--warning);
+}

@@ -19,6 +19,7 @@ import {
   type ReadRequestSummary,
 } from './ephemeral-broker.ts';
 import type { TaskService } from './service.ts';
+import { ActivityEventLog } from './activity-events.ts';
 import type { CreateTaskInput, RerunTaskInput } from './types.ts';
 
 export type IpcRpcMethod =
@@ -78,6 +79,8 @@ export interface LocalIpcServerOptions {
   service: TaskService;
   broker?: EphemeralDeliveryBroker;
   agentSession?: SafeBrowserAgentController;
+  /** Shared unified activity event stream; pass the same log given to an injected agentSession. */
+  activityLog?: ActivityEventLog;
   ownerUserId?: string;
   /**
    * Enforces explicit client pairing credentials on all external read/delivery methods (`T13`).
@@ -100,22 +103,23 @@ export interface LocalIpcServerOptions {
 }
 
 /**
- * Restricted local Unix domain socket IPC server for Intra v0.1.
- * Exposes ONLY explicit pairing + the 5 single-use Two-Phase Snapshot delivery methods
- * (plus offline `compare_plans.v1` SDK baseline methods).
- * Never exposes tab enumeration (`listTabs`) or external navigation/tab-opening (`openTab`) (`T14`).
+ * Local IPC for pairing, single-use delivery, explicitly assigned tab actions and SDK tasks.
+ * Remote callers cannot enumerate, create or assign tabs.
  */
 export class LocalIpcServer {
   private server: net.Server | null = null;
   private readonly options: LocalIpcServerOptions;
   readonly broker: EphemeralDeliveryBroker;
   readonly agentSession: SafeBrowserAgentController;
+  readonly activityLog: ActivityEventLog;
 
   constructor(options: LocalIpcServerOptions) {
     this.options = options;
+    this.activityLog = options.activityLog ?? new ActivityEventLog();
     this.broker =
       options.broker ??
       new EphemeralDeliveryBroker({
+        activityLog: this.activityLog,
         store: options.service.store,
         permissions: options.service.permissions,
         getBrowserEngine: () => options.service.browserEngine,
@@ -129,11 +133,16 @@ export class LocalIpcServer {
     this.agentSession =
       options.agentSession ??
       new SafeBrowserAgentController({
+        activityLog: this.activityLog,
         permissions: options.service.permissions,
         getBrowserEngine: () => options.service.browserEngine,
         isFrozen: () => this.broker.isFrozen(),
         ownerUserId: options.ownerUserId,
       });
+  }
+
+  get listening(): boolean {
+    return this.server?.listening ?? false;
   }
 
   async start(): Promise<void> {
@@ -195,8 +204,11 @@ export class LocalIpcServer {
         ok: false,
         error: { code: 'PERMISSION_DENIED', message: 'Access denied for requested action.' },
       };
+      // No reader is attached to a rejected peer. Close both halves once the
+      // denial is flushed or server.stop() can wait forever on unread input.
+      socket.once('error', () => socket.destroy());
       socket.write(`${JSON.stringify(denied)}\n`);
-      socket.end();
+      socket.end(() => socket.destroy());
       return;
     }
 
@@ -322,7 +334,11 @@ export class LocalIpcServer {
 
       case 'pairing.getCapabilities': {
         const principal = this.resolveCallerPrincipal(req, true);
-        return { browserActions: this.broker.getClientScopes(principal.id).includes('browser_actions') };
+        const scopes = this.broker.getClientScopes(principal.id);
+        return {
+          browserActions: scopes.includes('browser_actions'),
+          pageContent: scopes.includes('page_content'),
+        };
       }
 
       // 2. Converged v0.1 Single-Use Read & Delivery Primitives (strictly require paired token!)
@@ -369,61 +385,40 @@ export class LocalIpcServer {
       }
 
       // 2.5 Safe Controlled Browser Actions (paired-token + explicit browser_actions scope, zero raw CDP, Isolated World)
-      case 'browser.observePage': {
-        const principal = this.resolveCallerPrincipal(req, true);
-        this.broker.assertClientScope(principal.id, 'browser_actions');
-        return this.agentSession.observePage(
-          principal,
-          typeof p.tabId === 'string' ? p.tabId : undefined,
-        );
-      }
-
-      case 'browser.navigate': {
-        const principal = this.resolveCallerPrincipal(req, true);
-        this.broker.assertClientScope(principal.id, 'browser_actions');
-        return this.agentSession.navigate(
-          principal,
-          String(p.url ?? ''),
-          typeof p.tabId === 'string' ? p.tabId : undefined,
-        );
-      }
-
-      case 'browser.clickRef': {
-        const principal = this.resolveCallerPrincipal(req, true);
-        this.broker.assertClientScope(principal.id, 'browser_actions');
-        return this.agentSession.click(
-          principal,
-          String(p.ref ?? ''),
-          String(p.stateFingerprint ?? ''),
-          typeof p.tabId === 'string' ? p.tabId : undefined,
-        );
-      }
-
-      case 'browser.fillRef': {
-        const principal = this.resolveCallerPrincipal(req, true);
-        this.broker.assertClientScope(principal.id, 'browser_actions');
-        return this.agentSession.fill(
-          principal,
-          String(p.ref ?? ''),
-          String(p.value ?? ''),
-          String(p.stateFingerprint ?? ''),
-          typeof p.tabId === 'string' ? p.tabId : undefined,
-        );
-      }
-
+      case 'browser.observePage':
+      case 'browser.navigate':
+      case 'browser.clickRef':
+      case 'browser.fillRef':
       case 'browser.scrollPage': {
         const principal = this.resolveCallerPrincipal(req, true);
-        this.broker.assertClientScope(principal.id, 'browser_actions');
-        const dir =
-          p.direction === 'up' || p.direction === 'top' || p.direction === 'bottom'
-            ? p.direction
-            : 'down';
-        return this.agentSession.scroll(
-          principal,
-          dir,
-          typeof p.amount === 'number' ? p.amount : 520,
-          typeof p.tabId === 'string' ? p.tabId : undefined,
-        );
+        const grant = this.broker.authorizeTabAction(principal.id, p.tabId);
+        const { tabId } = grant;
+        const ref = String(p.ref ?? '');
+        const fingerprint = String(p.stateFingerprint ?? '');
+        switch (req.method) {
+          case 'browser.observePage': {
+            const snap = await this.agentSession.observePage(principal, tabId, grant, p.handoffTask, {
+              region: p.region,
+              sinceFingerprint: p.sinceFingerprint,
+            });
+            grant.assertCurrent(Boolean(snap.delta));
+            return this.agentSession.projectObservationForCaller(snap, {
+              includeContent: grant.includeContent(),
+            });
+          }
+          case 'browser.navigate':
+            return this.agentSession.navigate(principal, String(p.url ?? ''), tabId, grant);
+          case 'browser.clickRef':
+            return this.agentSession.click(principal, ref, fingerprint, tabId, grant);
+          case 'browser.fillRef':
+            return this.agentSession.fill(principal, ref, String(p.value ?? ''), fingerprint, tabId, grant);
+          default: {
+            const dir = p.direction === 'up' || p.direction === 'top' || p.direction === 'bottom'
+              ? p.direction : 'down';
+            return this.agentSession.scroll(principal, dir,
+              typeof p.amount === 'number' ? p.amount : 520, tabId, grant);
+          }
+        }
       }
 
       // 3. Offline `compare_plans.v1` SDK baseline methods (T01–T12 compatibility)

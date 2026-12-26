@@ -1,3 +1,4 @@
+import { chatProviderOptions, modelHttpError, modelKeyIssue } from './provider-config.ts';
 import type {
   ExtractedDimensionItem,
   ExtractedPageResearch,
@@ -12,7 +13,7 @@ import type {
 export interface OpenAICompatibleConfig {
   baseUrl: string; // e.g. "https://api.openai.com/v1" or "https://generativelanguage.googleapis.com/v1beta/openai" or "http://127.0.0.1:11434/v1"
   apiKey: string;
-  modelId: string; // e.g. "gpt-4o-mini", "gemini-2.5-flash", "deepseek-chat"
+  modelId: string; // e.g. "gpt-4o-mini", "gemini-2.5-flash", "deepseek-flash"
   timeoutMs?: number;
   inputCostPer1MTokensUsd?: number;
   outputCostPer1MTokensUsd?: number;
@@ -137,6 +138,8 @@ Return ONLY a valid JSON object matching this exact schema:
     rawContent: string;
     usage: { inputTokens: number; outputTokens: number; estimatedCostUsd: number };
   }> {
+    const issue = modelKeyIssue(this.config.baseUrl, this.config.apiKey);
+    if (issue) throw new Error(issue);
     const timeoutController = new AbortController();
     const timer = setTimeout(() => timeoutController.abort(), this.config.timeoutMs);
     const onOuterAbort = () => timeoutController.abort();
@@ -156,6 +159,7 @@ Return ONLY a valid JSON object matching this exact schema:
         signal: timeoutController.signal,
         body: JSON.stringify({
           model: this.config.modelId,
+          ...chatProviderOptions(this.config.baseUrl, this.config.modelId),
           temperature: 0,
           response_format: { type: 'json_object' },
           messages: [
@@ -166,8 +170,8 @@ Return ONLY a valid JSON object matching this exact schema:
       });
 
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`Model HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+        await res.body?.cancel().catch(() => undefined);
+        throw new Error(modelHttpError(res.status));
       }
 
       const data = (await res.json()) as {

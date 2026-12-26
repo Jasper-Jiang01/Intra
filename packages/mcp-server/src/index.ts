@@ -164,6 +164,9 @@ export function sendRawUnixSocketRpc(
   });
 }
 
+// Newest first. Negotiate only revisions supported by the stdio tools transport.
+export const MCP_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'] as const;
+
 export class IntraMcpServer {
   private readonly options: IntraMcpTransportOptions;
   private reqSeq = 0;
@@ -230,10 +233,12 @@ export class IntraMcpServer {
     try {
       switch (req.method) {
         case 'initialize': {
-          const clientVersion =
-            typeof req.params?.['protocolVersion'] === 'string'
-              ? req.params['protocolVersion']
-              : '2024-11-05';
+          const requested = req.params?.['protocolVersion'];
+          if (requested !== undefined && (typeof requested !== 'string' || !requested.trim())) {
+            return { jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'Invalid protocolVersion' } };
+          }
+          const clientVersion = requested === undefined ? '2024-11-05'
+            : MCP_PROTOCOL_VERSIONS.find(v => v === requested) ?? MCP_PROTOCOL_VERSIONS[0];
           return {
             jsonrpc: '2.0',
             id: req.id,
@@ -336,6 +341,9 @@ export class IntraMcpServer {
           break;
         case 'intra_observe_page':
           data = await this.callIpc('browser.observePage', {
+            handoffTask: args['handoffTask'],
+            region: args['region'],
+            sinceFingerprint: args['sinceFingerprint'],
             tabId: args['tabId'],
           });
           break;

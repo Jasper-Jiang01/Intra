@@ -1,9 +1,12 @@
-import { createHash } from 'node:crypto';
+import { transitionTask, type TaskState } from './browser-task-machine.ts';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   DEFAULT_ERROR_EXTRACTOR_PROFILE,
+  PageRefRegistry,
   sanitizePayloadValue,
   scanForSecretLeak,
   SiteProfileRegistry,
+  type ObservedPageSnapshot,
   type ErrorExtractorProfile,
   type ErrorRecordExtractionSuccess,
   type RecordIdentityAnchor,
@@ -23,6 +26,8 @@ import {
 import type {
   AgentActivityStep,
   ApprovedDeliveryPayload,
+  BrowserTaskState,
+  TaskHandoff,
   CandidatePreviewView,
   ClientScope,
   DeliveryRequestStatus,
@@ -33,8 +38,35 @@ import type {
   ReadRequestSummary,
 } from './broker-types.ts';
 import type { DeliveryAuditRecord, OnboardingFunnelMetrics } from './store.ts';
+import type { ActivityEventKind } from './activity-events.ts';
+import { TaskResults, beginOutcome, taskProgress, type TaskProgress } from './task-results.ts';
 
 export * from './broker-types.ts';
+
+interface TaskCheckpoint {
+  handoff: TaskHandoff;
+  identity: string;
+  digest: string;
+}
+
+// Re-observing an unchanged document must not resurrect pre-takeover control refs.
+function freshTaskRefs() {
+  return { refs: new PageRefRegistry(), refEpoch: randomBytes(12).toString('base64url') };
+}
+
+interface TaskGrant {
+  clientLabel: string;
+  progress: TaskProgress;
+  checkpoint?: TaskCheckpoint;
+  received?: TaskHandoff;
+  taskId: string;
+  tabId: string;
+  refs: PageRefRegistry;
+  refEpoch: string;
+  state: TaskState;
+  pausedDocument?: string;
+  pausedIdentity?: Promise<string | null>;
+}
 
 interface InMemoryCandidate {
   tabId: string;
@@ -88,10 +120,15 @@ export class EphemeralDeliveryBroker {
 
   private readonly requests = new Map<string, ReadRequestSummary>();
   private readonly pendingPreviews = new Map<string, symbol>();
+  private readonly previewJobs = new Map<string, Promise<CandidatePreviewView>>();
   private readonly candidates = new Map<string, InMemoryCandidate>();
   private readonly lockedPayloads = new Map<string, LockedDeliveryEntry>();
   private readonly evidenceAnchors = new Map<string, LocalEvidenceAnchor>();
   private readonly requestWaiters = new Map<string, Set<(req: ReadRequestSummary) => void>>();
+  // A user grant is separate from the short-lived engine lease used to serialize actions.
+  // Object identity invalidates queued calls even if the same tab is later reassigned.
+  private readonly results = new TaskResults();
+  private readonly tabGrants = new Map<string, TaskGrant>();
   private readonly activityFeed: AgentActivityStep[] = [];
 
   private seq = 0;
@@ -108,6 +145,54 @@ export class EphemeralDeliveryBroker {
     if (this.activityFeed.length > 50) {
       this.activityFeed.splice(0, this.activityFeed.length - 50);
     }
+    this.emitActivityEvent(step);
+  }
+
+  /** Mirrors a delivery/access step into the unified zero-body event stream (no titles/details). */
+  private emitActivityEvent(step: Omit<AgentActivityStep, 'id' | 'timestamp'>): void {
+    const log = this.options.activityLog;
+    if (!log) return;
+    const kindByPhase: Record<AgentActivityStep['phase'], ActivityEventKind> = {
+      access_read_only: 'access.granted',
+      access_actions: 'access.granted',
+      access_content: 'access.granted',
+      handoff_offered: 'access.handoff_offered',
+      handoff_sent: 'access.handoff_sent',
+      handoff_pending: 'access.handoff_pending',
+      handoff_accepted: 'access.handoff_accepted',
+      handoff_stale: 'access.handoff_stale',
+      tab_assigned: 'access.granted',
+      tab_unassigned: 'access.revoked',
+      access_revoked: 'access.revoked',
+      request_received: 'read.requested',
+      policy_check: 'read.checked',
+      isolated_scan: 'read.scanned',
+      redaction_applied: 'read.redacted',
+      awaiting_approval: 'read.previewed',
+      approved_locked: 'read.approved',
+      delivered_burned: 'read.released',
+      evidence_located: 'read.located',
+      blocked_or_cancelled: 'read.blocked',
+    };
+    let kind = kindByPhase[step.phase];
+    if (step.reason === 'frozen') kind = 'access.frozen';
+    if (step.reason === 'resumed') kind = 'access.resumed';
+    log.append({
+      kind,
+      principalId: step.principalId ?? 'unknown',
+      operationId: step.requestId || `access_${this.activitySeq}`,
+      ...(step.requestId ? { requestId: step.requestId } : {}),
+      ...(step.tabId ? { tabRef: step.tabId } : {}),
+      ...(step.evidenceId ? { evidenceId: step.evidenceId } : {}),
+      ...(step.fieldCount !== undefined ? { fieldCount: step.fieldCount } : {}),
+      ...(step.excludedCount !== undefined ? { excludedCount: step.excludedCount } : {}),
+      ...(step.reason ? { reasonCode: step.reason } : {}),
+      ...(kind === 'read.released'
+        ? { effect: 'released' as const }
+        : kind === 'read.blocked'
+          ? { effect: 'withheld' as const }
+          : {}),
+    });
   }
 
   constructor(options: EphemeralDeliveryBrokerOptions) {
@@ -121,6 +206,7 @@ export class EphemeralDeliveryBroker {
       mutateFunnelMetrics: (mutator) => this.mutateFunnelMetrics(mutator),
       pruneTerminalState: () => this.pruneTerminalState(),
       onClientRevoked: (clientId) => {
+        this.finishTask(clientId, 'revoked');
         for (const req of this.requests.values()) {
           if (
             req.principalId === clientId &&
@@ -155,6 +241,11 @@ export class EphemeralDeliveryBroker {
     let wipedRequests = 0;
 
     if (next) {
+      // An operation queued before a freeze must never revive after a quick thaw.
+      for (const [id, grant] of this.tabGrants) {
+        this.tabGrants.set(id, { ...grant, state: transitionTask(grant.state, { type: 'freeze' }), ...freshTaskRefs(),
+          checkpoint: grant.checkpoint?.handoff.stage === 'pending' ? grant.checkpoint : undefined });
+      }
       for (const req of this.requests.values()) {
         if (req.status === 'waiting_user' || req.status === 'approved_ready') {
           this.wipeRequestMemory(req.requestId);
@@ -179,6 +270,7 @@ export class EphemeralDeliveryBroker {
     this.recordActivity({
       requestId: 'kill_switch',
       clientLabel: 'Host User',
+      reason: next ? 'frozen' : 'resumed',
       phase: 'blocked_or_cancelled',
       title: next ? '已暂停所有 AI 访问' : '已恢复 AI 访问',
       detail: next
@@ -202,27 +294,29 @@ export class EphemeralDeliveryBroker {
       ownerUserId: this.options.ownerUserId ?? 'user_local',
       label: req.clientLabel,
     };
-    const tabDecision = this.options.permissions.evaluatePolicy({
-      principal,
-      taskId: req.requestId,
-      action: 'resource:read',
-      resourceRef: tabId,
-      resourceUri: `browser://${tabId}`,
-    });
-    if (tabDecision === 'deny') return true;
+    return this.pagePolicy(principal, req.requestId, tabId, this.getTabSanitizedUrl(tabId)).decision === 'deny';
+  }
 
-    const sanitizedUrl = this.getTabSanitizedUrl(tabId);
-    if (sanitizedUrl) {
-      const urlDecision = this.options.permissions.evaluatePolicy({
-        principal,
-        taskId: req.requestId,
-        action: 'resource:read',
-        resourceRef: tabId,
-        resourceUri: sanitizedUrl,
-      });
-      if (urlDecision === 'deny') return true;
-    }
-    return false;
+  private pagePolicy(principal: Principal, taskId: string, tabId: string, url?: string) {
+    const checks = [`browser://${tabId}`, ...(url ? [url] : [])].map(resourceUri =>
+      this.options.permissions.explainPolicy({
+        principal, taskId, resourceUri, resourceRef: tabId, action: 'resource:read',
+      }));
+    const decision = checks.some(c => c.decision === 'deny') ? 'deny' as const
+      : checks.some(c => c.decision === 'allow') ? 'allow' as const : 'abstain' as const;
+    return {
+      decision,
+      allowedBy: [...new Set(checks.flatMap(c => c.allowedBy))],
+      deniedBy: [...new Set(checks.flatMap(c => c.deniedBy))],
+    };
+  }
+
+  /** Trusted desktop preview only. No extraction, audit, capability or approval. */
+  simulatePolicy(clientId: string, tabId: string, documentVersion: string) {
+    const principal = this.pairing.pairedPrincipal(clientId);
+    const tab = this.webTab(tabId);
+    if (!principal || !tab || !documentVersion || tab.documentVersion !== documentVersion) return null;
+    return this.pagePolicy(principal, 'simulation', tabId, tab.sanitizedUrl);
   }
 
   private async extractForTab(
@@ -287,7 +381,9 @@ export class EphemeralDeliveryBroker {
 
   private nextEvidenceId(): string {
     this.evidenceSeq += 1;
-    return `E${this.evidenceSeq}`;
+    // E1, E2, ... are session-local display labels. A random suffix keeps
+    // persisted receipts distinct when a restart reuses the same counter.
+    return `E${this.evidenceSeq}-${randomBytes(12).toString('base64url')}`;
   }
 
   private getTabPartition(tabId: string): string | undefined {
@@ -305,45 +401,95 @@ export class EphemeralDeliveryBroker {
     };
     this.options.store.saveDeliveryAudit(rec);
 
+    // Mirror permission changes into the live feed without copying audit fields or tokens.
+    if (rec.decision === 'pairing_approved' || rec.decision === 'pairing_scopes_updated' ||
+        rec.decision === 'pairing_revoked') {
+      const revoked = rec.decision === 'pairing_revoked';
+      const actions = rec.fieldCategories.includes('browser_actions');
+      const content = rec.fieldCategories.includes('page_content');
+      this.recordActivity({
+        requestId: rec.requestId,
+        principalId: rec.principalId,
+        clientLabel: rec.clientLabel,
+        phase: revoked ? 'access_revoked' : content ? 'access_content' : actions ? 'access_actions' : 'access_read_only',
+        title: revoked
+          ? '已撤销配对'
+          : content
+            ? '已授权网页操作与正文读取'
+            : actions
+              ? '已授权网页操作（仅控件结构）'
+              : '仅允许申请读取',
+        detail: '',
+        status: 'done',
+      });
+    }
+
     // Avoid recursive alerting on kill-switch transitions themselves
     if (rec.decision !== 'kill_switch_frozen' && rec.decision !== 'kill_switch_resumed') {
-      const triggered = this.alertEngine.recordDecision({
-        principalId: rec.principalId,
-        decision: rec.decision,
-      });
-      for (const alert of triggered) {
-        const principalNodeId = `principal:${rec.principalId}`;
-        const alertNodeId = `alert:${alert.id}`;
-        this.lineage.upsertNode({
-          id: principalNodeId,
-          kind: 'principal',
-          label: rec.clientLabel,
-        });
-        this.lineage.upsertNode({
-          id: alertNodeId,
-          kind: 'alert',
-          label: alert.ruleId,
-          metadata: {
-            severity: alert.severity,
-            eventCount: alert.eventCount,
-            autoFreeze: alert.autoFreeze,
-            riskTier: 'L2_blocked',
-          },
-        });
-        this.lineage.addEdge({
-          from: principalNodeId,
-          to: alertNodeId,
-          kind: 'triggered_alert',
-          metadata: { decision: alert.decision },
-        });
-        this.options.onSecurityAlert?.(alert);
-        if (this.options.autoFreezeOnAlert && alert.autoFreeze && !this.frozen) {
-          this.setFrozen(true);
-        }
-      }
+      this.processSecurityDecision(rec.principalId, rec.clientLabel, rec.decision);
     }
 
     return rec;
+  }
+
+  /**
+   * Feeds a zero-body agent action-graph anomaly (repeat / oscillation / cross-origin / failure burst)
+   * into the sliding-window SecurityAlertEngine so repeated anomalies can auto-freeze all AI access.
+   */
+  reportAgentActionAnomaly(input: {
+    principalId: string;
+    clientLabel?: string;
+    ruleId: string;
+  }): SecurityAlertEvent[] {
+    const label = (input.clientLabel ?? input.principalId).slice(0, 64);
+    const alertCount = this.processSecurityDecision(
+      input.principalId.slice(0, 96),
+      label,
+      'agent_action_anomaly',
+      input.ruleId.slice(0, 48),
+    );
+    return alertCount;
+  }
+
+  private processSecurityDecision(
+    principalId: string,
+    clientLabel: string,
+    decision: string,
+    sourceRuleId?: string,
+  ): SecurityAlertEvent[] {
+    const triggered = this.alertEngine.recordDecision({ principalId, decision });
+    for (const alert of triggered) {
+      const principalNodeId = `principal:${principalId}`;
+      const alertNodeId = `alert:${alert.id}`;
+      this.lineage.upsertNode({
+        id: principalNodeId,
+        kind: 'principal',
+        label: clientLabel,
+      });
+      this.lineage.upsertNode({
+        id: alertNodeId,
+        kind: 'alert',
+        label: alert.ruleId,
+        metadata: {
+          severity: alert.severity,
+          eventCount: alert.eventCount,
+          autoFreeze: alert.autoFreeze,
+          riskTier: 'L2_blocked',
+          ...(sourceRuleId ? { sourceRuleId } : {}),
+        },
+      });
+      this.lineage.addEdge({
+        from: principalNodeId,
+        to: alertNodeId,
+        kind: 'triggered_alert',
+        metadata: { decision: alert.decision },
+      });
+      this.options.onSecurityAlert?.(alert);
+      if (this.options.autoFreezeOnAlert && alert.autoFreeze && !this.frozen) {
+        this.setFrozen(true);
+      }
+    }
+    return triggered;
   }
 
   private mutateFunnelMetrics(mutator: (m: OnboardingFunnelMetrics, nowIso: string) => void): void {
@@ -388,6 +534,7 @@ export class EphemeralDeliveryBroker {
     scopes?: readonly ClientScope[];
     pairedAt?: string;
   }): Principal {
+    this.finishTask(input.clientId, 'revoked');
     return this.pairing.restorePairedClient(input);
   }
 
@@ -408,7 +555,287 @@ export class EphemeralDeliveryBroker {
   }
 
   listPairedClients(): PairedClientRecord[] {
-    return this.pairing.listPairedClients();
+    return this.pairing.listPairedClients().map((client) => ({
+      ...client,
+      ...this.taskView(client.clientId),
+    }));
+  }
+
+  private taskView(clientId: string): Pick<PairedClientRecord, 'assignedTabId' | 'task'> {
+    const grant = this.tabGrants.get(clientId);
+    if (!grant) return {};
+    const { tabId, taskId, state } = grant;
+    return {
+      assignedTabId: tabId,
+      task: { tabId, taskId, ...state, handoff: grant.checkpoint?.handoff ?? grant.received },
+    };
+  }
+
+  private webTab(tabId: string) {
+    return this.options.getBrowserEngine().listControlledTabs?.().find(
+      (tab) => tab.tabId === tabId && /^https?:\/\//i.test(tab.sanitizedUrl),
+    );
+  }
+
+  listTaskResults() {
+    return this.results.list();
+  }
+
+  private finishTask(clientId: string, status: 'ended' | 'transferred' | 'revoked'): boolean {
+    const grant = this.tabGrants.get(clientId);
+    if (!grant) return false;
+    transitionTask(grant.state, { type: status });
+    this.tabGrants.delete(clientId);
+    this.results.end(clientId, grant, status);
+    return true;
+  }
+
+  /** Trusted host only. Neither the socket nor MCP can create a grant. */
+  assignClientTab(clientId: string, tabId: string | null): boolean {
+    const client = this.pairing.listPairedClients().find((c) => c.clientId === clientId);
+    if (!client?.scopes.includes('browser_actions')) return false;
+    if (tabId !== null) {
+      if (!this.webTab(tabId)) return false;
+      for (const [other, grant] of this.tabGrants) {
+        if (other !== clientId && grant.tabId === tabId) return false;
+      }
+      if (this.tabGrants.get(clientId)?.tabId === tabId) return true;
+      this.finishTask(clientId, 'ended');
+      this.tabGrants.set(clientId, {
+        clientLabel: client.label, progress: taskProgress(),
+        tabId, taskId: this.nextId('task'), state: { status: 'ready' }, ...freshTaskRefs(),
+      });
+    } else if (!this.finishTask(clientId, 'ended')) {
+      return true;
+    }
+    this.recordActivity({
+      requestId: '', principalId: clientId, clientLabel: client.label,
+      phase: tabId ? 'tab_assigned' : 'tab_unassigned',
+      tabId: tabId ?? undefined, title: '', detail: '', status: 'done',
+    });
+    this.options.onStateChanged?.();
+    return true;
+  }
+
+  /** Only the trusted desktop can hand back or end a task. Ignore stale UI commands. */
+  endTask(clientId: string, taskId: string): boolean {
+    const grant = this.tabGrants.get(clientId);
+    return !!grant && grant.taskId === taskId && this.assignClientTab(clientId, null);
+  }
+
+  async setTaskPaused(clientId: string, taskId: string, paused: boolean): Promise<boolean> {
+    if (typeof paused !== 'boolean') return false;
+    return this.changeTaskControl(clientId, taskId, paused ? 'manual' : undefined);
+  }
+
+  private async taskIdentity(tabId: string, requireAnchor = false): Promise<string | null> {
+    try {
+      const engine = this.options.getBrowserEngine();
+      return engine.getTaskIdentity ? await engine.getTaskIdentity(tabId, requireAnchor) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async changeTaskControl(clientId: string, taskId: string, reason: BrowserTaskState['pauseReason']) {
+    const grant = this.tabGrants.get(clientId);
+    if (!grant || grant.taskId !== taskId) return false;
+    if ((grant.state.status === 'paused_human') === !!reason) return true;
+    const doc = this.webTab(grant.tabId)?.documentVersion;
+    if (!reason) {
+      if (this.frozen || !doc || doc !== grant.pausedDocument) return false;
+      const before = await grant.pausedIdentity;
+      if (!before || await this.taskIdentity(grant.tabId) !== before ||
+          this.frozen || this.tabGrants.get(clientId) !== grant ||
+          this.webTab(grant.tabId)?.documentVersion !== doc ||
+          !this.getClientScopes(clientId).includes('browser_actions')) return false;
+    }
+    const pausedIdentity = reason ? this.taskIdentity(grant.tabId) : undefined;
+    // Rotate the capability in both directions. Old queued actions and @N refs stay dead.
+    this.tabGrants.set(clientId, {
+      ...grant, ...freshTaskRefs(),
+      state: transitionTask(grant.state, reason ? { type: 'pause', reason } : { type: 'resume' }),
+      checkpoint: grant.checkpoint?.handoff.stage === 'pending' ? grant.checkpoint : undefined,
+      pausedDocument: reason ? doc : undefined, pausedIdentity,
+    });
+    this.options.activityLog?.append({
+      kind: reason ? 'access.frozen' : 'access.resumed',
+      principalId: clientId, operationId: taskId, tabRef: grant.tabId,
+      reasonCode: reason ? 'task_' + reason : 'task_resumed',
+    });
+    this.options.onStateChanged?.();
+    await pausedIdentity;
+    return true;
+  }
+
+  releaseClosedTab(tabId: string, crashed = false): void {
+    if (crashed) {
+      for (const [id, anchor] of this.evidenceAnchors) {
+        if (anchor.tabId === tabId) this.evidenceAnchors.delete(id);
+      }
+      for (const req of this.requests.values()) {
+        if (req.selectedTabId === tabId || this.candidates.get(req.requestId)?.tabId === tabId) {
+          if (req.status === 'waiting_user' || req.status === 'approved_ready') {
+            this.rejectOrStopByUser(req.requestId, 'cancelled');
+          }
+        }
+      }
+    }
+    if (this.results.closeTab(tabId)) this.options.onStateChanged?.();
+    for (const [clientId, grant] of this.tabGrants) {
+      if (grant.tabId !== tabId) continue;
+      if (crashed) {
+        this.finishTask(clientId, 'revoked');
+        this.options.activityLog?.append({
+          kind: 'access.revoked', principalId: clientId, operationId: grant.taskId,
+          tabRef: tabId, reasonCode: 'RENDERER_GONE',
+        });
+        this.options.onStateChanged?.();
+      } else this.assignClientTab(clientId, null);
+    }
+  }
+
+  private handoffEvent(clientId: string, grant: TaskGrant, phase: Extract<AgentActivityStep['phase'], `handoff_${string}`>) {
+    const client = this.pairing.listPairedClients().find((c) => c.clientId === clientId);
+    if (!client) return;
+    this.recordActivity({
+      requestId: '', principalId: clientId, clientLabel: client.label, phase,
+      tabId: grant.tabId, title: '', detail: '', status: 'done',
+    });
+  }
+
+  /** Desktop-only compare-and-swap. Never inherit scopes, outstanding reads or control refs. */
+  async transferTask(from: string, taskId: string, handoffId: string, to: string): Promise<boolean> {
+    const source = this.tabGrants.get(from);
+    const offer = source?.checkpoint;
+    if (!source || !offer || offer.handoff.stage !== 'offered' || offer.handoff.handoffId !== handoffId ||
+        source.taskId !== taskId || from === to) return false;
+    const eligible = () => !this.frozen && source.state.status === 'ready' &&
+      this.tabGrants.get(from) === source && source.checkpoint === offer &&
+      !this.tabGrants.has(to) && this.webTab(source.tabId) &&
+      [from, to].every((id) => this.getClientScopes(id).includes('browser_actions'));
+    if (!eligible()) return false;
+    const current = await this.taskIdentity(source.tabId, true);
+    if (!eligible()) return false;
+    if (current !== offer.identity) {
+      source.checkpoint = undefined;
+      this.handoffEvent(from, source, 'handoff_stale');
+      this.options.onStateChanged?.();
+      return false;
+    }
+    const recipient = this.pairing.listPairedClients().find((client) => client.clientId === to);
+    if (!recipient) return false;
+    const target: TaskGrant = {
+      clientLabel: recipient.label, progress: taskProgress(),
+      taskId: this.nextId('task'), tabId: source.tabId, state: { status: 'ready' }, ...freshTaskRefs(),
+      checkpoint: { ...offer, handoff: { ...offer.handoff, stage: 'pending' } },
+    };
+    this.finishTask(from, 'transferred');
+    this.tabGrants.set(to, target);
+    this.handoffEvent(from, source, 'handoff_sent');
+    this.handoffEvent(to, target, 'handoff_pending');
+    this.options.onStateChanged?.();
+    return true;
+  }
+
+  authorizeTabAction(clientId: string, requestedTabId: unknown) {
+    this.assertClientScope(clientId, 'browser_actions');
+    const grant = this.tabGrants.get(clientId);
+    const denied = () => Object.assign(
+      new Error('Ask the user to assign a web tab in Manage agent access.'), { code: 'TAB_NOT_ASSIGNED' },
+    );
+    if (!grant) throw denied();
+    const refEpoch = grant.refEpoch;
+    const assertCurrent = (requireSameScope = false) => {
+      const current = this.tabGrants.get(clientId);
+      if (current?.taskId === grant.taskId && current.state.status === 'paused_human') {
+        throw Object.assign(new Error('Wait for the user to hand back this task.'),
+          { code: 'HUMAN_TAKEOVER_ACTIVE' });
+      }
+      if (current !== grant ||
+          (requestedTabId !== undefined && requestedTabId !== grant.tabId) ||
+          !this.webTab(grant.tabId)) {
+        throw denied();
+      }
+      if (requireSameScope && grant.refEpoch !== refEpoch) {
+        throw Object.assign(new Error('Observation scope changed. Observe again.'), { code: 'STALE_OBSERVATION' });
+      }
+    };
+    assertCurrent();
+    const hasContent = () => this.getClientScopes(clientId).includes('page_content');
+    const requestedBody = hasContent();
+    const requireReceipt = () => {
+      if (grant.checkpoint?.handoff.stage === 'pending') {
+        throw Object.assign(new Error('Call intra_observe_page without arguments to receive the task.'),
+          { code: 'HANDOFF_OBSERVE_REQUIRED' });
+      }
+    };
+    const stale = (): never => {
+      assertCurrent();
+      if (grant.checkpoint?.handoff.stage === 'pending') this.finishTask(clientId, 'revoked');
+      this.handoffEvent(clientId, grant, 'handoff_stale');
+      this.options.onStateChanged?.();
+      throw Object.assign(new Error('Missing or changed page identity. Ask the user to review the tab.'),
+        { code: 'SOURCE_STATE_CHANGED' });
+    };
+    return Object.freeze({
+      clientId,
+      tabId: grant.tabId,
+      taskId: grant.taskId,
+      refs: grant.refs,
+      requireReceipt,
+      // Capture identity on both sides of the isolated observation, inside the per-tab queue.
+      beginObservation: async (nextTask: unknown) => {
+        const incoming = grant.checkpoint;
+        if (nextTask === undefined && !incoming) return;
+        if (nextTask !== undefined) {
+          requireReceipt();
+          if (nextTask !== 'investigate' && nextTask !== 'verify' && nextTask !== 'draft') {
+            throw Object.assign(new Error('Unsupported handoff task.'), { code: 'INVALID_ARGUMENT' });
+          }
+        }
+        const identity = await this.taskIdentity(grant.tabId, true);
+        assertCurrent();
+        if (!identity || (incoming && identity !== incoming.identity)) return stale();
+        return async (snap: ObservedPageSnapshot, previousSteps: TaskHandoff['previousSteps']): Promise<TaskHandoff> => {
+          const after = await this.taskIdentity(grant.tabId, true);
+          assertCurrent();
+          if (snap.authWallDetected || snap.tabId !== grant.tabId || identity !== after) return stale();
+          const digest = createHash('sha256').update(JSON.stringify([
+            snap.stateFingerprint, snap.sanitizedUrl, snap.refs,
+          ])).digest('hex');
+          if (incoming) {
+            if (digest !== incoming.digest || grant.checkpoint !== incoming) return stale();
+            grant.checkpoint = undefined;
+            grant.received = { ...incoming.handoff, stage: 'accepted' };
+            this.handoffEvent(clientId, grant, 'handoff_accepted');
+            return grant.received;
+          }
+          if (!nextTask) return stale();
+          const handoff: TaskHandoff = {
+            handoffId: this.nextId('handoff'), workflowId: grant.received?.workflowId ?? grant.taskId,
+            nextTask, previousSteps, stage: 'offered',
+          };
+          grant.checkpoint = { handoff, identity, digest };
+          this.handoffEvent(clientId, grant, 'handoff_offered');
+          return handoff;
+        };
+      },
+      fingerprint: (value: string) =>
+        createHash('sha256').update(JSON.stringify([grant.refEpoch, value])).digest('hex'),
+      beginOutcome: () => beginOutcome(grant.progress),
+      setRunning: (running: boolean) => {
+        if (this.tabGrants.get(clientId) !== grant) return;
+        if (running && grant.checkpoint?.handoff.stage === 'offered') grant.checkpoint = undefined;
+        grant.state = transitionTask(grant.state, { type: running ? 'start' : 'settle' });
+        this.options.onStateChanged?.();
+      },
+      pause: (reason: NonNullable<BrowserTaskState['pauseReason']>) => {
+        if (this.tabGrants.get(clientId) === grant) void this.changeTaskControl(clientId, grant.taskId, reason);
+      },
+      assertCurrent,
+      includeContent: () => requestedBody && refEpoch === grant.refEpoch && hasContent(),
+    });
   }
 
   exportPairedClientsForKeychain(): Array<{
@@ -423,6 +850,22 @@ export class EphemeralDeliveryBroker {
 
   revokePairedClient(clientId: string): boolean {
     return this.pairing.revokePairedClient(clientId);
+  }
+
+  updatePairedClientScopes(
+    clientId: string,
+    scopes: readonly ClientScope[],
+  ): PairedClientRecord | null {
+    if (!scopes.includes('browser_actions')) this.finishTask(clientId, 'revoked');
+    const grant = this.tabGrants.get(clientId);
+    const hadContent = grant && this.getClientScopes(clientId).includes('page_content');
+    const updated = this.pairing.updatePairedClientScopes(clientId, scopes);
+    if (updated && grant && hadContent !== this.getClientScopes(clientId).includes('page_content')) {
+      // The tab remains assigned, but no fingerprint or partial observation crosses a scope change.
+      grant.refs.clear();
+      grant.refEpoch = randomBytes(12).toString('base64url');
+    }
+    return updated && { ...updated, ...this.taskView(clientId) };
   }
 
   // ===== 2. Two-Phase Snapshot Read Request & Preview Lock =====
@@ -473,6 +916,7 @@ export class EphemeralDeliveryBroker {
     this.recordActivity({
       requestId,
       clientLabel: summary.clientLabel,
+      principalId: summary.principalId,
       phase: 'request_received',
       title: `收到 ${summary.clientLabel} 查看请求`,
       detail: '希望查看当前页面内容（无法自行切换或浏览其他页面）',
@@ -550,6 +994,27 @@ export class EphemeralDeliveryBroker {
     requestId: string,
     tabId: string,
     customSelectedKeys?: string[],
+    options?: { extractionMode?: 'auto' | 'landmark'; initial?: boolean },
+  ): Promise<CandidatePreviewView> {
+    // The host preloads the page while the drawer mounts. A late automatic
+    // request must never supersede the user's explicit source or field choices.
+    if (options?.initial && this.requests.get(requestId)?.status === 'waiting_user') {
+      const current = this.previewJobs.get(requestId) ?? this.getCandidatePreview(requestId);
+      if (current) return current;
+    }
+    const job = this.buildCandidatePreview(requestId, tabId, customSelectedKeys, options);
+    this.previewJobs.set(requestId, job);
+    try {
+      return await job;
+    } finally {
+      if (this.previewJobs.get(requestId) === job) this.previewJobs.delete(requestId);
+    }
+  }
+
+  private async buildCandidatePreview(
+    requestId: string,
+    tabId: string,
+    customSelectedKeys?: string[],
     options?: { extractionMode?: 'auto' | 'landmark' },
   ): Promise<CandidatePreviewView> {
     const req = this.requests.get(requestId);
@@ -599,6 +1064,7 @@ export class EphemeralDeliveryBroker {
       this.recordActivity({
         requestId,
         clientLabel: req.clientLabel,
+        principalId: req.principalId,
         phase: 'policy_check',
         title: '安全规则已拦截',
         detail: '当前网页不允许发送给 AI',
@@ -679,6 +1145,7 @@ export class EphemeralDeliveryBroker {
       this.recordActivity({
         requestId,
         clientLabel: req.clientLabel,
+        principalId: req.principalId,
         phase: 'isolated_scan',
         title: '已暂停读取',
         detail: '需要先完成登录或手动选择发送范围',
@@ -885,6 +1352,9 @@ export class EphemeralDeliveryBroker {
     this.recordActivity({
       requestId,
       clientLabel: req.clientLabel,
+      principalId: req.principalId,
+      fieldCount: extracted.fields.length,
+      evidenceId,
       phase: 'isolated_scan',
       title: '已读取页面主要内容',
       detail: `整理出 ${extracted.fields.length} 项待确认内容`,
@@ -894,6 +1364,11 @@ export class EphemeralDeliveryBroker {
     this.recordActivity({
       requestId,
       clientLabel: req.clientLabel,
+      principalId: req.principalId,
+      excludedCount: excludedCategories.length,
+      suspiciousCount,
+      injectionDetected,
+      evidenceId,
       phase: 'redaction_applied',
       title: '已自动隐藏敏感信息',
       detail: `已隐藏 ${excludedCategories.length} 类隐私与侧边栏${suspiciousCount > 0 ? ` · 发现 ${suspiciousCount} 处疑似密钥` : ''}${injectionDetected ? ' · 已忽略页面中的可疑指令' : ''}`,
@@ -903,6 +1378,8 @@ export class EphemeralDeliveryBroker {
     this.recordActivity({
       requestId,
       clientLabel: req.clientLabel,
+      principalId: req.principalId,
+      fieldCount: chosenItems.length,
       phase: 'awaiting_approval',
       title: '等待你确认是否发送',
       detail: '确认后仅发这一次（按 ⌘↩ 同意）',
@@ -1019,6 +1496,8 @@ export class EphemeralDeliveryBroker {
       this.recordActivity({
         requestId,
         clientLabel: req.clientLabel,
+        principalId: req.principalId,
+        reason: 'policy',
         phase: 'blocked_or_cancelled',
         title: '本次确认已失效',
         detail: '页面内容已变化或被安全规则拦截，请重新确认',
@@ -1072,6 +1551,8 @@ export class EphemeralDeliveryBroker {
       this.recordActivity({
         requestId,
         clientLabel: req.clientLabel,
+        principalId: req.principalId,
+        reason: 'stale',
         phase: 'blocked_or_cancelled',
         title: '本次确认已失效',
         detail: '页面内容已变化或被安全规则拦截，请重新确认',
@@ -1127,6 +1608,7 @@ export class EphemeralDeliveryBroker {
     // Candidate buffer no longer needed once locked
     this.candidates.delete(requestId);
 
+    req.selectedTabId = cand.tabId;
     req.status = 'approved_ready';
     req.handoffReason = undefined;
     req.evidenceId = cand.evidenceId;
@@ -1149,6 +1631,8 @@ export class EphemeralDeliveryBroker {
     this.recordActivity({
       requestId,
       clientLabel: req.clientLabel,
+      principalId: req.principalId,
+      fieldCount: approvedPayload.fieldItems.length,
       phase: 'approved_locked',
       title: '已同意本次发送',
       detail: `等待 ${req.clientLabel} 读取（读取后自动清除）`,
@@ -1216,6 +1700,8 @@ export class EphemeralDeliveryBroker {
     this.recordActivity({
       requestId,
       clientLabel: req.clientLabel,
+      principalId: req.principalId,
+      reason: mode,
       phase: 'blocked_or_cancelled',
       title: '已取消本次发送',
       detail: '未向 AI 发送任何内容',
@@ -1257,6 +1743,8 @@ export class EphemeralDeliveryBroker {
       this.recordActivity({
         requestId,
         clientLabel: req.clientLabel,
+        principalId: req.principalId,
+        reason: 'cancelled',
         phase: 'blocked_or_cancelled',
         title: '已取消本次发送',
         detail: '未向 AI 发送任何内容',
@@ -1294,6 +1782,8 @@ export class EphemeralDeliveryBroker {
       this.recordActivity({
         requestId: requestId || 'unknown',
         clientLabel: principal.label ?? principal.id,
+        principalId: principal.id,
+        reason: 'frozen',
         phase: 'blocked_or_cancelled',
         title: '已暂停所有 AI 访问',
         detail: '未向 AI 发送任何内容',
@@ -1368,6 +1858,8 @@ export class EphemeralDeliveryBroker {
       this.recordActivity({
         requestId,
         clientLabel: latestReq.clientLabel,
+        principalId: latestReq.principalId,
+        reason: 'secret',
         phase: 'blocked_or_cancelled',
         title: '已拦截异常发送',
         detail: '检测到敏感凭证，已自动中止',
@@ -1386,6 +1878,7 @@ export class EphemeralDeliveryBroker {
     latestReq.status = 'consumed';
     latestReq.handoffReason = undefined;
     latestReq.updatedAt = new Date().toISOString();
+    this.results.delivery(latestReq, payload.fieldItems.map((item) => item.key));
 
     this.writeZeroBodyAudit({
       requestId,
@@ -1416,6 +1909,8 @@ export class EphemeralDeliveryBroker {
     this.recordActivity({
       requestId,
       clientLabel: req.clientLabel,
+      principalId: req.principalId,
+      fieldCount: payload.fieldItems.length,
       phase: 'delivered_burned',
       title: '已发送给 AI，本地已清除',
       detail: '阅后即焚，电脑硬盘不留原内容',
@@ -1460,7 +1955,19 @@ export class EphemeralDeliveryBroker {
     message: string;
   }> {
     const anchorEntry = this.evidenceAnchors.get(evidenceId);
+    const expired = (message: string) => {
+      if (this.results.markEvidence(evidenceId, true)) this.options.onStateChanged?.();
+      return {
+        located: false, stale: true, evidenceId, message,
+        ...(anchorEntry ? { source: anchorEntry.sourceLabel } : {}),
+      };
+    };
     if (!anchorEntry) {
+      // Persisted receipts can attest to a delivery but cannot restore its
+      // in-memory source. Never infer a target from a short label or tab ID.
+      if (this.options.store.hasDeliveredEvidence(evidenceId, principal === null ? null : principal.id)) {
+        return expired('原始证据位置已失效，请重新申请读取。');
+      }
       throw new PermissionError('PERMISSION_DENIED', 'Access denied for requested action.');
     }
     if (principal && anchorEntry.principalId !== principal.id) {
@@ -1471,13 +1978,7 @@ export class EphemeralDeliveryBroker {
     if (anchorEntry.anchor.recordId.startsWith('SEL-') && engine.findQuote) {
       const quoteFound = await engine.findQuote(anchorEntry.tabId, anchorEntry.quoteAnchorText);
       if (!quoteFound.found) {
-        return {
-          located: false,
-          stale: true,
-          evidenceId,
-          source: anchorEntry.sourceLabel,
-          message: '原页面已关闭、跳转或划选原文已不存在，原始证据位置已失效。',
-        };
+        return expired('原页面已关闭、跳转或划选原文已不存在，原始证据位置已失效。');
       }
     } else if (
       (anchorEntry.extractionMode === 'landmark' && engine.extractSemanticLandmark) ||
@@ -1489,38 +1990,31 @@ export class EphemeralDeliveryBroker {
         anchorEntry.profile,
       );
       if (!live.ok || !this.anchorsMatch(anchorEntry.anchor, live.anchor)) {
-        return {
-          located: false,
-          stale: true,
-          evidenceId,
-          source: anchorEntry.sourceLabel,
-          message: '原页面已关闭、登录过期或已切换至其他记录，原始证据位置已失效。',
-        };
+        return expired('原页面已关闭、登录过期或已切换至其他记录，原始证据位置已失效。');
       }
     }
 
     const focused = await engine.focusSource(anchorEntry.tabId, anchorEntry.quoteAnchorText);
-    if (focused) {
-      this.recordActivity({
-        requestId: anchorEntry.requestId,
-        clientLabel: principal?.label ?? 'Host User',
-        phase: 'evidence_located',
-        title: '已在网页中标出对应位置',
-        detail: `来源标记 ${evidenceId}`,
-        status: 'done',
-        tabId: anchorEntry.tabId,
-        evidenceId,
-      });
-      this.options.onStateChanged?.();
-    }
+    if (!focused) return expired('原标签页已关闭，无法回跳定位。');
+    this.results.markEvidence(evidenceId, false);
+    this.recordActivity({
+      requestId: anchorEntry.requestId,
+      clientLabel: principal?.label ?? 'Host User',
+      principalId: principal?.id,
+      phase: 'evidence_located',
+      title: '已在网页中标出对应位置',
+      detail: `来源标记 ${evidenceId}`,
+      status: 'done',
+      tabId: anchorEntry.tabId,
+      evidenceId,
+    });
+    this.options.onStateChanged?.();
     return {
-      located: focused,
-      stale: !focused,
+      located: true,
+      stale: false,
       evidenceId,
       source: anchorEntry.sourceLabel,
-      message: focused
-        ? `已在 Intra 窗口定位并高亮原始记录证据 (${evidenceId})。`
-        : '原标签页已关闭，无法回跳定位。',
+      message: `已在 Intra 窗口定位并高亮原始记录证据 (${evidenceId})。`,
     };
   }
 
@@ -1581,6 +2075,7 @@ export class EphemeralDeliveryBroker {
   wipeUnapprovedCandidates(): number {
     const count = this.candidates.size;
     this.pendingPreviews.clear();
+    this.previewJobs.clear();
     if (count > 0) {
       this.candidates.clear();
       this.options.onStateChanged?.();
@@ -1599,6 +2094,8 @@ export class EphemeralDeliveryBroker {
     }
     this.evidenceAnchors.clear();
     this.activityFeed.length = 0;
+    this.results.clear();
+    for (const grant of this.tabGrants.values()) grant.progress = taskProgress();
     this.alertEngine.clearAlerts();
     this.lineage.clear();
     this.options.store.clearDeliveryAudits();
@@ -1623,6 +2120,7 @@ export class EphemeralDeliveryBroker {
 
   private wipeRequestMemory(requestId: string): void {
     this.pendingPreviews.delete(requestId);
+    this.previewJobs.delete(requestId);
     this.candidates.delete(requestId);
     this.lockedPayloads.delete(requestId);
   }
@@ -1754,6 +2252,7 @@ export class EphemeralDeliveryBroker {
   }
 
   private notifyRequestWaiters(req: ReadRequestSummary): void {
+    this.results.delivery(req, this.lockedPayloads.get(req.requestId)?.payload.fieldItems.map((item) => item.key));
     const set = this.requestWaiters.get(req.requestId);
     if (!set) return;
     for (const fn of [...set]) {

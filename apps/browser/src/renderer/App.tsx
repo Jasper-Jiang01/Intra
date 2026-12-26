@@ -22,7 +22,6 @@ import {
   Search,
   Send,
   Server,
-  Settings,
   ShieldAlert,
   ShieldOff,
   Sparkles,
@@ -31,6 +30,8 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActionStateGraphSnapshot,
+  ActivityEvent,
   AgentSessionState,
   Artifact,
   Evidence,
@@ -46,11 +47,16 @@ import type {
   TaskListEntry,
 } from '../shared/ipc-types.ts';
 import { AgentChatComposerPanel } from '@/components/AgentChatComposerPanel';
+import { actionFocusKey, isPageStep } from '@/lib/action-focus';
 import { AgentPlanPanel } from '@/components/AgentPlanPanel';
+import { ControlReviewCard } from '@/components/ControlReviewCard';
+import { BrowserTaskSpaces } from '@/components/BrowserTaskSpaces';
 import { ApprovalPreviewDrawer } from '@/components/ApprovalPreviewDrawer';
 import { CompareMatrixView } from '@/components/CompareMatrixView';
 import { LeftTabsRail } from '@/components/LeftTabsRail';
-import { SettingsModal } from '@/components/SettingsModal';
+import { SettingsModal, type SettingsTab } from '@/components/SettingsModal';
+import { StartWordmark } from '@/components/StartWordmark';
+import { StartActions } from '@/components/StartActions';
 import { resolveAgentBrand } from '@/components/ui/agent-brand-logos';
 import { useI18n } from '@/i18n/index.tsx';
 import {
@@ -79,11 +85,45 @@ export function App() {
   const [surface, setSurface] = useState<ActiveSurface | null>(null);
   const [addressInput, setAddressInput] = useState('');
   const [startInput, setStartInput] = useState('');
+  const [startRemoteSuggestions, setStartRemoteSuggestions] = useState<string[]>([]);
+  const [startSuggestOpen, setStartSuggestOpen] = useState(false);
+  const [startSuggestIndex, setStartSuggestIndex] = useState(-1);
+  const startInputRef = useRef<HTMLInputElement>(null);
+  const omniboxJustFocusedRef = useRef(false);
 
-  // Airlock-first: open Zero-Trust Airlock sidebar by default; Chat tab for direct browser operator
+  // Debounced Google Search autocomplete for the Start Page search bar
+  useEffect(() => {
+    const q = startInput.trim();
+    if (!q || /^https?:\/\//i.test(q) || /^file:\/\//i.test(q) || /^localhost(?::|\/|$)/i.test(q)) {
+      setStartRemoteSuggestions([]);
+      setStartSuggestIndex(-1);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void window.intra.tabs
+        .suggest(q)
+        .then((items) => {
+          if (!cancelled) {
+            setStartRemoteSuggestions(items);
+            setStartSuggestIndex(-1);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setStartRemoteSuggestions([]);
+        });
+    }, 160);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [startInput]);
+
+  // Chat owns the conversation. Action follows live work from Chat and paired agents.
   const [chatOpen, setChatOpen] = useState(true);
   const [leftSidebarCollapsed, setLeftSidebarCollapsed] = useState(false);
-  const [sidebarMode, setSidebarMode] = useState<'airlock' | 'lab'>('airlock');
+  const [chatToolbar, setChatToolbar] = useState<HTMLDivElement | null>(null);
+  const [sidebarMode, setSidebarMode] = useState<'plan' | 'lab'>('lab');
   const [refOverlay, setRefOverlay] = useState<{
     tabId: string;
     documentVersion: string;
@@ -109,16 +149,12 @@ export function App() {
     contextNote?: string;
   } | null>(null);
 
-  // Model & API Key Settings modal (defaults to MCP & enterprise policy tab)
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  // Settings and approvals
+  const [settingsPanel, setSettingsPanel] = useState<{ tab: SettingsTab; preset?: ModelPreset } | null>(null);
   const [approvalModalOpen, setApprovalModalOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'model' | 'dev'>('dev');
   const [settings, setSettings] = useState<ModelSettingsView | null>(null);
-  const [selectedPresetId, setSelectedPresetId] = useState<string>('fixture');
-  const [settingsMode, setSettingsMode] = useState<'fixture' | 'byok'>('fixture');
-  const [settingsBaseUrl, setSettingsBaseUrl] = useState('https://api.openai.com/v1');
-  const [settingsModelId, setSettingsModelId] = useState('gpt-4o-mini');
-  const [settingsApiKey, setSettingsApiKey] = useState('');
+  const settingsOpen = settingsPanel !== null;
+  const selectedPresetId = detectPresetId(settings);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
@@ -145,6 +181,67 @@ export function App() {
     steps: [],
     messages: [],
   });
+  const [actionGraph, setActionGraph] = useState<ActionStateGraphSnapshot | null>(null);
+  const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
+  const [activityGap, setActivityGap] = useState(false);
+  const activitySeqRef = useRef(0);
+
+  // Unified zero-body event stream: initial load, live push, and seq-based re-sync on any miss.
+  useEffect(() => {
+    let cancelled = false;
+    const MAX_EVENTS = 400;
+    const merge = (incoming: ActivityEvent[]) => {
+      if (incoming.length === 0) return;
+      setActivityEvents((prev) => {
+        const seen = new Set(prev.map((e) => e.eventId));
+        const next = [...prev, ...incoming.filter((e) => !seen.has(e.eventId))].sort(
+          (a, b) => a.seq - b.seq,
+        );
+        return next.length > MAX_EVENTS ? next.slice(next.length - MAX_EVENTS) : next;
+      });
+      activitySeqRef.current = Math.max(activitySeqRef.current, ...incoming.map((e) => e.seq));
+    };
+    const resync = async () => {
+      const page = await window.intra.agentSession.getActivityEvents(activitySeqRef.current);
+      if (cancelled) return;
+      if (page.gap) setActivityGap(true);
+      merge(page.events);
+    };
+    void resync().catch(() => undefined);
+    const unsubscribe = window.intra.agentSession.onActivityEvent((event) => {
+      if (event.seq > activitySeqRef.current + 1) {
+        void resync().catch(() => undefined);
+      } else {
+        merge([event]);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  // Refresh the zero-body action graph whenever the agent session changes (steps / status / head).
+  useEffect(() => {
+    let cancelled = false;
+    void window.intra.agentSession
+      .getActionGraph()
+      .then((graph) => {
+        if (!cancelled) setActionGraph(graph);
+      })
+      .catch(() => {
+        if (!cancelled) setActionGraph(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    agentSession.sessionId,
+    agentSession.steps.length,
+    agentSession.steps[agentSession.steps.length - 1]?.status,
+    agentSession.status,
+    agentSession.headStepId,
+  ]);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
@@ -263,33 +360,34 @@ export function App() {
   );
   const shortcutHandlerRef = useRef<(action: ShellShortcutAction) => void>(() => {});
 
-  const closeSettingsModal = useCallback(() => {
-    setSettingsOpen(false);
-    setSettingsApiKey('');
-    if (settings) {
-      setSettingsMode(settings.mode);
-      setSettingsBaseUrl(settings.baseUrl);
-      setSettingsModelId(settings.modelId);
-      setSelectedPresetId(detectPresetId(settings));
-    }
-  }, [settings]);
-
-  const closeSettingsModalRef = useRef(closeSettingsModal);
   useEffect(() => {
-    closeSettingsModalRef.current = closeSettingsModal;
-  }, [closeSettingsModal]);
-
-  useEffect(() => {
-    const handleControlPlaneUpdate = (nextState: AccessControlStateView) => {
+    const handleControlPlaneUpdate = (
+      nextState: AccessControlStateView,
+      opts?: { initial?: boolean },
+    ) => {
       setAccessControl(nextState);
       const currentIds = [
         ...nextState.pendingPairings.map((p) => p.pairingId),
         ...nextState.waitingRequests.map((r) => r.requestId),
       ];
       const hasNewPending = currentIds.some((id) => !seenPendingIdsRef.current.has(id));
+      const hasNewRead = nextState.waitingRequests.some((r) => !seenPendingIdsRef.current.has(r.requestId));
       seenPendingIdsRef.current = new Set(currentIds);
-      if (hasNewPending) {
+      if (!opts?.initial && hasNewPending) {
+        if (hasNewRead) setSidebarMode('plan');
+        setChatOpen(true);
         setApprovalModalOpen(true);
+      }
+    };
+
+    let lastFocusKey: string | undefined;
+    const handleSession = (next: AgentSessionState) => {
+      setAgentSession(next);
+      const key = actionFocusKey(next);
+      if (key && key !== lastFocusKey) {
+        lastFocusKey = key;
+        setSidebarMode('plan');
+        setChatOpen(true);
       }
     };
 
@@ -302,34 +400,29 @@ export function App() {
         if (active) setAddressInput(active.isNewTab ? '' : active.url);
       }
 
-      const s = await window.intra.settings.get();
-      setSettings(s);
-      setSettingsMode(s.mode);
-      setSettingsBaseUrl(s.baseUrl);
-      setSettingsModelId(s.modelId);
-      setSelectedPresetId(detectPresetId(s));
+      setSettings(await window.intra.settings.get());
 
       const existing = await window.intra.tasks.list();
       setTaskEntries(existing);
 
       const cp = await window.intra.accessControl.getState();
-      handleControlPlaneUpdate(cp);
+      handleControlPlaneUpdate(cp, { initial: true });
 
       const sess = await window.intra.agentSession.getState();
-      setAgentSession(sess);
+      handleSession(sess);
     })();
 
     const unsubTabs = window.intra.tabs.onUpdated(({ tabs: nextTabs, activeTabId }) => {
       setTabs(nextTabs);
-      setSurface((prev) => {
-        if (prev?.kind === 'task') return prev;
-        if (activeTabId) {
-          const found = nextTabs.find((t) => t.id === activeTabId);
-          if (found) setAddressInput(found.isNewTab ? '' : found.url);
-          return { kind: 'web', tabId: activeTabId };
-        }
-        return prev;
-      });
+      const found = nextTabs.find((tab) => tab.id === activeTabId);
+      if (!found) return;
+      // Lease and loading updates can arrive on every background operation.
+      if (document.activeElement !== addressInputRef.current) {
+        setAddressInput(found.isNewTab ? '' : found.url);
+      }
+      setSurface((prev) =>
+        prev?.kind === 'task' || prev?.tabId === found.id ? prev : { kind: 'web', tabId: found.id },
+      );
     });
 
     const unsubEvents = window.intra.runs.onEvent((ev) => {
@@ -351,7 +444,7 @@ export function App() {
 
     const unsubApproval = window.intra.externalIpc.onApprovalRequired((req) => {
       setExternalApproval({ request: req, decision: null });
-      setSidebarMode('airlock');
+      setSidebarMode('lab');
       setChatOpen(true);
     });
 
@@ -359,12 +452,7 @@ export function App() {
       handleControlPlaneUpdate(nextState);
     });
 
-    const unsubAgentSession = window.intra.agentSession.onStateUpdated((nextSession) => {
-      setAgentSession(nextSession);
-      if (nextSession.status === 'running' || nextSession.status === 'paused_human') {
-        setChatOpen(true);
-      }
-    });
+    const unsubAgentSession = window.intra.agentSession.onStateUpdated(handleSession);
 
     const unsubFindResult = window.intra.tabs.onFindResult((res) => {
       setFindMatch({ active: res.activeMatchOrdinal, total: res.matches });
@@ -375,6 +463,7 @@ export function App() {
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
       if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'j')) {
         e.preventDefault();
         shortcutHandlerRef.current('toggle-chat');
@@ -414,8 +503,6 @@ export function App() {
       } else if (e.altKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
         shortcutHandlerRef.current('switch-space');
-      } else if (e.key === 'Escape') {
-        closeSettingsModalRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -461,7 +548,6 @@ export function App() {
       surface?.kind === 'web' &&
       Boolean(activeWebTab && !activeWebTab.isNewTab) &&
       !settingsOpen &&
-      !approvalModalOpen &&
       Boolean(el);
 
     const next =
@@ -492,7 +578,7 @@ export function App() {
 
     lastSentBoundsRef.current = next;
     void window.intra.tabs.setViewportBounds(next);
-  }, [activeWebTab, settingsOpen, approvalModalOpen, surface]);
+  }, [activeWebTab, settingsOpen, surface]);
 
   useEffect(() => {
     if (
@@ -733,7 +819,7 @@ export function App() {
     if (activeIdx <= 0) return mapped;
     const chosen = mapped[activeIdx]!;
     return [chosen, ...mapped.slice(0, activeIdx), ...mapped.slice(activeIdx + 1)];
-  }, [selectedPresetId, settings]);
+  }, [selectedPresetId, settings, localizePreset]);
 
   const closeFindBar = useCallback(() => {
     setFindOpen(false);
@@ -766,6 +852,7 @@ export function App() {
   const handleNavigateUrl = async (rawText: string) => {
     const trimmed = rawText.trim();
     if (!trimmed) return;
+    addressInputRef.current?.blur();
     if (surface?.kind === 'web' && activeWebTab) {
       await window.intra.tabs.navigate(activeWebTab.id, trimmed);
     } else {
@@ -774,93 +861,39 @@ export function App() {
     }
   };
 
-  // Smart Unified Start Bar submit: URL/Search opens webpage; Task instruction wakes AI Chat & runs!
+  // Start Page bar matches ego-lite / Chromium Google Search: always navigate URL or search Google
   const handleStartUnifiedSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = startInput.trim();
     if (!trimmed) return;
 
-    const intent = classifyStartInput(trimmed, realWebTabs.length);
+    setStartSuggestOpen(false);
+    setStartSuggestIndex(-1);
     setStartInput('');
-
-    if (intent === 'agent') {
-      await handleSendAgentChat(trimmed);
-    } else {
-      await handleNavigateUrl(trimmed);
-    }
+    await handleNavigateUrl(trimmed);
   };
 
   const handleQuickModelSelect = async (presetId: string) => {
     const preset = MODEL_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
-
-    if (preset.mode === 'fixture') {
-      const updated = await window.intra.settings.update({
-        mode: 'fixture',
-        baseUrl: settingsBaseUrl,
-        modelId: settingsModelId,
-      });
-      setSettings(updated);
-      setSettingsMode('fixture');
-      setSelectedPresetId('fixture');
-      toast.success(t('toast.switchedFixture'));
+    if (!preset || !settings) return;
+    if (preset.requiresKey) {
+      if (preset.id !== 'custom' && selectedPresetId === presetId && settings.hasApiKey) return;
+      setSettingsPanel({ tab: 'model', preset: selectedPresetId === presetId ? undefined : preset });
       return;
     }
 
-    if (!preset.requiresKey) {
+    const source = preset.mode === 'fixture' ? settings : preset;
+    try {
       const updated = await window.intra.settings.update({
-        mode: 'byok',
-        baseUrl: preset.baseUrl,
-        modelId: preset.modelId,
+        mode: preset.mode, baseUrl: source.baseUrl, modelId: source.modelId,
       });
       setSettings(updated);
-      setSettingsMode('byok');
-      setSettingsBaseUrl(preset.baseUrl);
-      setSettingsModelId(preset.modelId);
-      setSelectedPresetId(preset.id);
-      toast.success(t('toast.switchedPreset', { name: localizePreset(preset).name }));
-      return;
+      toast.success(preset.mode === 'fixture'
+        ? t('toast.switchedFixture')
+        : t('toast.switchedPreset', { name: localizePreset(preset).name }));
+    } catch {
+      toast.error(t('settings.saveFailed'));
     }
-
-    if (settings?.hasApiKey && detectPresetId(settings) === preset.id) {
-      const updated = await window.intra.settings.update({
-        mode: 'byok',
-        baseUrl: preset.baseUrl,
-        modelId: preset.modelId,
-      });
-      setSettings(updated);
-      setSettingsMode('byok');
-      setSettingsBaseUrl(preset.baseUrl);
-      setSettingsModelId(preset.modelId);
-      setSelectedPresetId(preset.id);
-      toast.success(t('toast.switchedPreset', { name: localizePreset(preset).name }));
-      return;
-    }
-
-    setSettingsMode('byok');
-    setSettingsBaseUrl(preset.baseUrl);
-    if (preset.modelId) setSettingsModelId(preset.modelId);
-    setSettingsTab('model');
-    setSettingsOpen(true);
-  };
-
-  const handleSaveSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const updated = await window.intra.settings.update({
-      mode: settingsMode,
-      baseUrl: settingsBaseUrl,
-      modelId: settingsModelId,
-      apiKey: settingsApiKey || undefined,
-    });
-    setSettings(updated);
-    setSelectedPresetId(detectPresetId(updated));
-    setSettingsApiKey('');
-    setSettingsOpen(false);
-    toast.success(
-      updated.mode === 'byok'
-        ? t('toast.enabledModel', { model: updated.modelId })
-        : t('toast.switchedFixture'),
-    );
   };
 
   const handleInspectEvidence = async (evidenceIds: string[], contextNote?: string) => {
@@ -1042,6 +1075,28 @@ export function App() {
     }
   };
 
+  const handleLocateActivity = async (evidenceId: string) => {
+    try {
+      const { located, stale } = await window.intra.accessControl.locateEvidence(evidenceId);
+      if (located && !stale) {
+        toast.success(t('toast.quoteHighlighted'));
+        return;
+      }
+    } catch {
+      // The source may have expired or been cleared. Do not display IPC errors.
+    }
+    toast.error(t('activity.expired'));
+  };
+
+  const handleDemo = async () => {
+    setSidebarMode('plan');
+    const tab = activeWebTab?.isNewTab
+      ? activeWebTab
+      : await window.intra.tabs.create(undefined, activePartitionRef.current);
+    setSurface({ kind: 'web', tabId: tab.id });
+    await window.intra.agentSession.runMultiAgentDemo(tab.id);
+  };
+
   const handleResumeOrConfirm = () => {
     if (agentSession.demoResultPending) {
       void window.intra.agentSession.confirmDemoResult(agentSession.sessionId);
@@ -1062,7 +1117,12 @@ export function App() {
 
   const handleSendAgentChat = async (
     rawGoal: string,
-    options?: { readOnly?: boolean; targetTabId?: string },
+    options?: {
+      readOnly?: boolean;
+      targetTabId?: string;
+      systemPromptAddon?: string;
+      temperature?: number;
+    },
   ) => {
     const goal = rawGoal.trim();
     if (!goal || agentSession.status === 'running') return;
@@ -1078,22 +1138,138 @@ export function App() {
     await window.intra.agentSession.sendChat(
       goal,
       targetTabId,
-      { readOnly: options?.readOnly, actorLabel },
+      {
+        readOnly: options?.readOnly,
+        actorLabel,
+        systemPromptAddon: options?.systemPromptAddon,
+        temperature: options?.temperature,
+      },
     );
   };
 
   const hasPendingApproval = Boolean(externalApproval && externalApproval.decision === null);
+  const offeredTasks = accessControl.pairedClients.filter((c) => c.task?.handoff?.stage === 'offered').length;
+  const pausedTasks = accessControl.pairedClients.filter((c) => c.task?.status === 'paused_human').length;
   const startIntent = classifyStartInput(startInput, realWebTabs.length);
   const currentWaitingReq = accessControl.waitingRequests[0] ?? null;
   const currentLockedReq = accessControl.lockedRequests[0] ?? null;
-  const activeAgentActorName = currentWaitingReq?.clientLabel ?? agentSession.actor;
+  const latestStep = agentSession.steps.at(-1);
+  const runningStep = agentSession.steps.findLast((step) => step.status === 'running');
+  const activeAgentActorName = currentWaitingReq?.clientLabel ?? runningStep?.actor ?? agentSession.actor;
+  // Quick reads and scrolls can finish between two paints. Keep their real outcome
+  // legible briefly without delaying the engine or leaving takeover controls enabled.
+  const [recentPageStepId, setRecentPageStepId] = useState<string>();
+  useEffect(() => {
+    if (!latestStep || !isPageStep(latestStep) || latestStep.status !== 'done') return;
+    const id = latestStep.id;
+    setRecentPageStepId(id);
+    const timer = window.setTimeout(() => setRecentPageStepId(undefined), 1800);
+    return () => window.clearTimeout(timer);
+  }, [latestStep?.id, latestStep?.status]);
+  const showPageResult = agentSession.status === 'completed' && latestStep &&
+    latestStep.id === recentPageStepId && latestStep.tabId === activeWebTab?.id;
   const activeAgentBrand = resolveAgentBrand(activeAgentActorName);
+  const [focusedAgentName, setFocusedAgentName] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (agentSession.status === 'idle' || agentSession.status === 'stopped') {
+      setFocusedAgentName(null);
+    }
+  }, [agentSession.status, agentSession.sessionId]);
+
+  const liveBarAgents = useMemo(() => {
+    const map = new Map<string, 'working' | 'waiting' | 'done'>();
+    for (const step of agentSession.steps) {
+      const name = (step.actor ?? agentSession.actor).trim();
+      if (!name || name === 'You') continue;
+      if (step.status === 'running' || step.status === 'pending') {
+        map.set(name, 'working');
+      } else if (step.status === 'paused_human') {
+        map.set(name, 'waiting');
+      } else if (!map.has(name)) {
+        map.set(name, 'done');
+      }
+    }
+    const activeName = agentSession.actor?.trim();
+    if (activeName && !map.has(activeName)) {
+      map.set(
+        activeName,
+        agentSession.status === 'paused_human' || agentSession.takeoverActive
+          ? 'waiting'
+          : agentSession.status === 'running'
+            ? 'working'
+            : 'done',
+      );
+    } else if (activeName && agentSession.status === 'running' && map.get(activeName) === 'done') {
+      map.set(activeName, 'working');
+    }
+    return [...map.entries()].map(([name, status]) => ({
+      name,
+      status,
+      brand: resolveAgentBrand(name),
+    }));
+  }, [agentSession.steps, agentSession.actor, agentSession.status, agentSession.takeoverActive]);
+
+  const handleToggleAgentFocus = (agentName: string) => {
+    const next = focusedAgentName === agentName ? null : agentName;
+    setFocusedAgentName(next);
+    const targetTabId =
+      activeWebTab && !activeWebTab.isNewTab ? activeWebTab.id : agentSession.activeTabId;
+    if (targetTabId) {
+      void window.intra.tabs.focusAgentCursor(targetTabId, next);
+    }
+  };
+
+  const renderLiveAvatarCluster = () => {
+    if (liveBarAgents.length === 0) return null;
+    return (
+      <div className="agent-live-avatars" role="group" aria-label={t('taskCard.agentsAria')}>
+        {liveBarAgents.map(({ name, status, brand }) => {
+          const isFocused = focusedAgentName === name;
+          const isDimmed = Boolean(focusedAgentName && !isFocused);
+          return (
+            <button
+              key={name}
+              type="button"
+              className={[
+                'agent-live-avatar-btn',
+                isFocused ? 'is-focused' : '',
+                isDimmed ? 'is-dimmed' : '',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+              style={{ '--intra-av-color': brand.color } as React.CSSProperties}
+              aria-pressed={isFocused}
+              aria-label={name}
+              title={
+                isFocused
+                  ? t('liveBar.clearAgentFocusTitle')
+                  : t('liveBar.focusAgentTitle', { agent: name })
+              }
+              onClick={() => handleToggleAgentFocus(name)}
+            >
+              {brand.logo}
+              <span
+                className={`agent-live-avatar-badge is-${status}`}
+                aria-hidden="true"
+              />
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+  const pageInUse = activeWebTab && !activeWebTab.isNewTab && (
+    runningStep?.tabId === activeWebTab.id ||
+    (agentSession.status === 'running' && latestStep?.tabId === activeWebTab.id) ||
+    (currentWaitingReq && (!aiTargetTabId || aiTargetTabId === activeWebTab.id))
+  );
   const viewportFrameState: 'frozen' | 'paused' | 'live' | 'loading' | 'idle' =
     accessControl.frozen
       ? 'frozen'
       : agentSession.status === 'paused_human' || agentSession.takeoverActive
         ? 'paused'
-        : agentSession.status === 'running' || Boolean(currentWaitingReq)
+        : pageInUse
           ? 'live'
           : activeWebTab?.isLoading
             ? 'loading'
@@ -1115,6 +1291,9 @@ export function App() {
           activeAgentColor={activeAgentBrand.color}
           onNewTab={() => void handleNewTab()}
           onReopenClosedTab={() => void handleReopenClosedTab()}
+          onOpenSettings={() => {
+            setSettingsPanel({ tab: 'general' });
+          }}
           onSwitchToWebTab={(tabId) => void switchToWebTab(tabId)}
         />
 
@@ -1208,6 +1387,25 @@ export function App() {
                 }
                 readOnly={surface?.kind === 'task'}
                 onChange={(e) => setAddressInput(e.target.value)}
+                onFocus={(e) => {
+                  if (surface?.kind === 'task') return;
+                  omniboxJustFocusedRef.current = true;
+                  e.currentTarget.select();
+                }}
+                onMouseUp={(e) => {
+                  if (omniboxJustFocusedRef.current) {
+                    omniboxJustFocusedRef.current = false;
+                    e.preventDefault();
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setAddressInput(activeWebTab && !activeWebTab.isNewTab ? activeWebTab.url : '');
+                    omniboxJustFocusedRef.current = false;
+                    e.currentTarget.blur();
+                  }
+                }}
                 placeholder={t('toolbar.addressPlaceholder')}
               />
 
@@ -1249,12 +1447,16 @@ export function App() {
                 type="button"
                 className="icon-btn"
                 style={{ position: 'relative' }}
-                onClick={() => setChatOpen(true)}
+                onClick={() => {
+                  if (pausedTasks || offeredTasks) setSidebarMode('plan');
+                  setChatOpen(true);
+                }}
                 title={t('toolbar.aiActivityTitle')}
                 aria-label={t('toolbar.aiActivity')}
               >
                 <PanelRight size={15} />
                 {(accessControl.frozen ||
+                  offeredTasks > 0 || pausedTasks > 0 ||
                   accessControl.waitingRequests.length > 0 ||
                   hasPendingApproval) && (
                   <span
@@ -1413,6 +1615,7 @@ export function App() {
                           currentWaitingReq.requestId,
                           activeWebTab.id,
                         );
+                        setChatOpen(true);
                         setApprovalModalOpen(true);
                       }}
                     >
@@ -1422,7 +1625,10 @@ export function App() {
                 <Button
                   size="sm"
                   variant="primary"
-                  onClick={() => setApprovalModalOpen(true)}
+                  onClick={() => {
+                    setChatOpen(true);
+                    setApprovalModalOpen(true);
+                  }}
                 >
                   {locale === 'en' ? 'Review' : '审查预览'}
                 </Button>
@@ -1488,6 +1694,7 @@ export function App() {
                 </span>
               </div>
               <div className="agent-live-actions">
+                {renderLiveAvatarCluster()}
                 <Button
                   size="sm"
                   variant="primary"
@@ -1506,7 +1713,7 @@ export function App() {
                 </Button>
               </div>
             </div>
-          ) : agentSession.status === 'running' ? (
+          ) : agentSession.status === 'running' && !runningStep?.principalId ? (
             <div className="agent-live-bar live-scanning">
               <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
                 <span
@@ -1525,14 +1732,16 @@ export function App() {
                   {activeAgentBrand.logo}
                 </span>
                 <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
-                  {agentSession.actor}
+                  {activeAgentActorName}
                 </span>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {agentSession.steps.find((s) => s.status === 'running')?.title ??
-                    t('liveBar.defaultRunningAction')}
+                  {runningStep?.title ?? (pageInUse && latestStep?.status === 'done'
+                    ? t(`activity.action.${latestStep.action}`) + ' · ' + t('activity.status.done')
+                    : t('liveBar.defaultRunningAction'))}
                 </span>
               </div>
               <div className="agent-live-actions">
+                {renderLiveAvatarCluster()}
                 <Button
                   size="sm"
                   variant="secondary"
@@ -1551,6 +1760,16 @@ export function App() {
                   {t('common.stop')}
                 </Button>
               </div>
+            </div>
+          ) : showPageResult ? (
+            <div className="agent-live-bar live-result" role="status">
+              <Check size={14} />
+              <strong>{latestStep.actor}</strong>
+              <span>{t(`activity.action.${latestStep.action}`)} · {t('activity.status.done')}</span>
+              <button type="button" onClick={() => {
+                setChatOpen(true);
+                setSidebarMode('plan');
+              }}>{t('sidebar.tabCollab')} ↗</button>
             </div>
           ) : null}
 
@@ -1598,45 +1817,172 @@ export function App() {
               </div>
             )}
 
-          {/* Minimalist Start Page: Wordmark + ONE Smart Unified Bar */}
-          {surface?.kind === 'web' && activeWebTab?.isNewTab && (
-            <div className="start-page">
-              <div className="start-minimal-wrap start-home-wrap">
-                <div className="start-wordmark">Intra</div>
+          {/* Minimalist Start Page: Wordmark + Google Search / URL Bar */}
+          {surface?.kind === 'web' && activeWebTab?.isNewTab && (() => {
+            const q = startInput.trim();
+            const ql = q.toLowerCase();
+            const tabMatches = q
+              ? realWebTabs
+                  .filter(
+                    (tab) =>
+                      tab.title.toLowerCase().includes(ql) ||
+                      tab.url.toLowerCase().includes(ql),
+                  )
+                  .slice(0, 3)
+                  .map((tab) => ({
+                    kind: 'tab' as const,
+                    key: `tab:${tab.id}`,
+                    tabId: tab.id,
+                    label: tab.title,
+                    meta: tab.url,
+                  }))
+              : [];
+            const remoteItems = q
+              ? startRemoteSuggestions.map((text) => ({
+                  kind: 'search' as const,
+                  key: `g:${text}`,
+                  label: text,
+                }))
+              : [];
+            const suggestItems = [...tabMatches, ...remoteItems];
+            const showSuggest = startSuggestOpen && suggestItems.length > 0;
+            const isUrlLike = startIntent === 'url';
 
-                <form className="start-unified-bar" onSubmit={(e) => void handleStartUnifiedSubmit(e)}>
-                  {startIntent === 'agent' ? (
-                    <Sparkles size={16} style={{ color: 'var(--text)', flexShrink: 0 }} />
-                  ) : startIntent === 'url' ? (
-                    <Globe size={16} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
-                  ) : (
-                    <Search size={16} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+            return (
+              <div className="start-page">
+                <div className="start-minimal-wrap start-home-wrap">
+                  <div className="start-brand">
+                    <StartWordmark
+                      hasInput={q.length > 0}
+                      onInteract={() => startInputRef.current?.focus()}
+                    />
+                  </div>
+
+                  <div className="start-suggest-wrap">
+                    <form
+                      className="start-unified-bar"
+                      onSubmit={(e) => {
+                        if (showSuggest && startSuggestIndex >= 0 && suggestItems[startSuggestIndex]) {
+                          e.preventDefault();
+                          const item = suggestItems[startSuggestIndex]!;
+                          setStartSuggestOpen(false);
+                          setStartSuggestIndex(-1);
+                          setStartInput('');
+                          if (item.kind === 'tab') {
+                            void switchToWebTab(item.tabId);
+                          } else {
+                            void handleNavigateUrl(item.label);
+                          }
+                          return;
+                        }
+                        void handleStartUnifiedSubmit(e);
+                      }}
+                    >
+                      {isUrlLike ? (
+                        <Globe size={16} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+                      ) : (
+                        <Search size={16} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                      )}
+
+                      <input
+                        ref={startInputRef}
+                        autoFocus
+                        className="start-unified-input"
+                        value={startInput}
+                        onFocus={() => setStartSuggestOpen(true)}
+                        onBlur={() => {
+                          window.setTimeout(() => setStartSuggestOpen(false), 120);
+                        }}
+                        onChange={(e) => {
+                          setStartInput(e.target.value);
+                          setStartSuggestOpen(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (!showSuggest) {
+                            if (e.key === 'Escape') {
+                              setStartInput('');
+                              setStartSuggestOpen(false);
+                            }
+                            return;
+                          }
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setStartSuggestIndex((prev) => (prev + 1) % suggestItems.length);
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setStartSuggestIndex(
+                              (prev) => (prev - 1 + suggestItems.length) % suggestItems.length,
+                            );
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setStartSuggestOpen(false);
+                            setStartSuggestIndex(-1);
+                          }
+                        }}
+                        placeholder={t('start.placeholder')}
+                      />
+
+                      {q.length > 0 && (
+                        <button type="submit" className="start-submit-btn">
+                          <span>{isUrlLike ? t('start.submitGo') : t('start.submitSearch')}</span>
+                          <CornerDownLeft size={12} />
+                        </button>
+                      )}
+                    </form>
+
+                    {showSuggest && (
+                      <ul
+                        className="start-suggest-list"
+                        role="listbox"
+                        aria-label={t('start.placeholder')}
+                      >
+                        {suggestItems.map((item, idx) => (
+                          <li key={item.key}>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={idx === startSuggestIndex}
+                              className={`start-suggest-item ${idx === startSuggestIndex ? 'is-active' : ''}`}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                setStartSuggestOpen(false);
+                                setStartSuggestIndex(-1);
+                                setStartInput('');
+                                if (item.kind === 'tab') {
+                                  void switchToWebTab(item.tabId);
+                                } else {
+                                  void handleNavigateUrl(item.label);
+                                }
+                              }}
+                            >
+                              {item.kind === 'tab' ? (
+                                <Globe size={13.5} className="start-suggest-icon" />
+                              ) : (
+                                <Search size={13.5} className="start-suggest-icon" />
+                              )}
+                              <span className="start-suggest-text">{item.label}</span>
+                              {item.kind === 'tab' && (
+                                <span className="start-suggest-meta">
+                                  {locale === 'en' ? 'Switch to tab' : '切换标签页'}
+                                </span>
+                              )}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  {!q && (
+                    <StartActions
+                      frozen={Boolean(accessControl.frozen)}
+                      pending={!!(accessControl.pendingPairings.length || accessControl.waitingRequests.length)}
+                      onConnect={() => setSettingsPanel({ tab: 'tools' })}
+                    />
                   )}
-
-                  <input
-                    autoFocus
-                    className="start-unified-input"
-                    value={startInput}
-                    onChange={(e) => setStartInput(e.target.value)}
-                    placeholder={t('start.placeholder')}
-                  />
-
-                  {startInput.trim().length > 0 && (
-                    <button type="submit" className="start-submit-btn">
-                      <span>
-                        {startIntent === 'agent'
-                          ? t('start.submitOpen')
-                          : startIntent === 'url'
-                            ? t('start.submitGo')
-                            : t('start.submitSearch')}
-                      </span>
-                      <CornerDownLeft size={12} />
-                    </button>
-                  )}
-                </form>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Native Electron WebContentsView */}
           <div
@@ -1652,7 +1998,16 @@ export function App() {
                 '--intra-frame-color': activeAgentBrand.color,
               } as React.CSSProperties
             }
-          />
+          >
+            {activeWebTab?.crashed && (
+              <div className="tab-crash-recovery" role="alert">
+                <strong>{t('toolbar.crashTitle')}</strong>
+                <p>{t('toolbar.crashHint')}</p>
+                <button type="button" disabled={activeWebTab.isLoading}
+                  onClick={() => void window.intra.tabs.reload(activeWebTab.id)}>{t('toolbar.reload')}</button>
+              </div>
+            )}
+          </div>
 
           {/* Full-Width Comparison Matrix View */}
           {surface?.kind === 'task' && currentTaskEntry && (
@@ -1686,71 +2041,98 @@ export function App() {
           inert={!chatOpen || undefined}
         >
           <div className="chat-sidebar-inner">
-            <div className="chat-header">
+            <div className="chat-header" data-chat={sidebarMode === 'lab'}>
               <SegmentedControl
                 aria-label={t('sidebar.viewAria')}
                 size="sm"
                 variant="tray"
                 value={sidebarMode}
-                onChange={(v) => setSidebarMode(v as 'airlock' | 'lab')}
+                onChange={(v) => setSidebarMode(v as 'plan' | 'lab')}
                 options={[
-                  { value: 'airlock', label: t('sidebar.tabCollab') },
+                  {
+                    value: 'plan',
+                    label:
+                      pausedTasks > 0
+                        ? `${t('sidebar.tabCollab')} · ${t('spaceTask.paused_human')} ${pausedTasks}`
+                        : offeredTasks > 0
+                        ? `${t('sidebar.tabCollab')} · ${t('spaceTask.offered')} ${offeredTasks}`
+                        : agentSession.steps.length > 0
+                        ? `${t('sidebar.tabCollab')} · ${agentSession.steps.length}`
+                        : t('sidebar.tabCollab'),
+                  },
                   { value: 'lab', label: 'Chat' },
                 ]}
               />
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <div ref={setChatToolbar} className="chat-toolbar-slot" hidden={sidebarMode !== 'lab'} />
                 {accessControl.pendingPairings.length + accessControl.waitingRequests.length > 0 && (
                   <button
                     type="button"
                     className="approval-pending-pill"
-                    onClick={() => setApprovalModalOpen(true)}
+                    aria-label={locale === 'en' ? 'Review pending request' : '查看待审查请求'}
+                    onClick={() => {
+                      setChatOpen(true);
+                      setApprovalModalOpen((open) => !open);
+                    }}
                     title={locale === 'en' ? 'Review pending request' : '查看待审查请求'}
                   >
-                    {locale === 'en'
-                      ? `${accessControl.pendingPairings.length + accessControl.waitingRequests.length} pending`
-                      : `待审 ${accessControl.pendingPairings.length + accessControl.waitingRequests.length}`}
+                    {accessControl.pendingPairings.length + accessControl.waitingRequests.length}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => void handleToggleKillSwitch()}
-                  title={
-                    accessControl.frozen ? t('toolbar.resumeTooltip') : t('toolbar.freezeTooltip')
-                  }
-                  aria-label={
-                    accessControl.frozen ? t('toolbar.resumeAria') : t('toolbar.freezeAria')
-                  }
-                  aria-pressed={Boolean(accessControl.frozen)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    padding: '3px 7px',
-                    borderRadius: 999,
-                    border: accessControl.frozen
-                      ? '1px solid rgba(239, 68, 68, 0.45)'
-                      : '1px solid var(--border)',
-                    background: accessControl.frozen
-                      ? 'rgba(239, 68, 68, 0.12)'
-                      : 'transparent',
-                    color: accessControl.frozen ? '#b91c1c' : 'var(--text-secondary)',
-                    fontSize: 10.5,
-                    fontWeight: 600,
-                    lineHeight: '16px',
-                    whiteSpace: 'nowrap',
-                    cursor: 'pointer',
-                  }}
-                >
-                  <ShieldOff size={11.5} />
-                  <span>
-                    {accessControl.frozen
-                      ? t('toolbar.pausedBadge')
-                      : locale === 'en'
-                        ? 'Pause AI'
-                        : '暂停全部 AI'}
-                  </span>
-                </button>
+                {accessControl.frozen || agentSession.status === 'running' ? (
+                  <button
+                    type="button"
+                    className="chat-pause-toggle"
+                    onClick={() => void handleToggleKillSwitch()}
+                    title={
+                      accessControl.frozen ? t('toolbar.resumeTooltip') : t('toolbar.freezeTooltip')
+                    }
+                    aria-label={
+                      accessControl.frozen ? t('toolbar.resumeAria') : t('toolbar.freezeAria')
+                    }
+                    aria-pressed={Boolean(accessControl.frozen)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      padding: '3px 7px',
+                      borderRadius: 999,
+                      border: accessControl.frozen
+                        ? '1px solid rgba(239, 68, 68, 0.45)'
+                        : '1px solid var(--border)',
+                      background: accessControl.frozen
+                        ? 'rgba(239, 68, 68, 0.12)'
+                        : 'transparent',
+                      color: accessControl.frozen ? '#b91c1c' : 'var(--text-secondary)',
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      lineHeight: '16px',
+                      whiteSpace: 'nowrap',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <ShieldOff size={11.5} />
+                    <span>
+                      {accessControl.frozen
+                        ? t('toolbar.pausedBadge')
+                        : locale === 'en'
+                          ? 'Pause AI'
+                          : '暂停全部 AI'}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => void handleToggleKillSwitch()}
+                    title={t('toolbar.freezeTooltip')}
+                    aria-label={t('toolbar.freezeAria')}
+                    aria-pressed={false}
+                  >
+                    <ShieldOff size={14} />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="icon-btn active"
@@ -1780,78 +2162,113 @@ export function App() {
               </div>
             </div>
 
-            <div
-              className="chat-thread"
-              style={
-                sidebarMode === 'airlock'
-                  ? {
-                      flex: 1,
-                      minHeight: 0,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 10,
-                      padding: '8px 12px 12px',
-                    }
-                  : {
-                      flex: 1,
-                      minHeight: 0,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      padding: 0,
-                    }
-              }
-            >
-              {sidebarMode === 'lab' && externalApproval && (
-                <div style={{ padding: '10px 10px 0' }}>
-                  <PermissionRequest
-                    agent={{
-                      name:
-                        externalApproval.request.agentLabel || externalApproval.request.agentId,
-                      model: '@intra/sdk',
-                    }}
-                    action={t('sidebar.extPermAction')}
-                    target={t('sidebar.extPermTarget', { count: externalPreviewItems.length })}
-                    toolIcon={<ShieldAlert size={14} />}
-                    risk="risky"
-                    reason={externalApproval.request.goal}
-                    previewTitle={t('sidebar.extPermPreviewTitle')}
-                    preview={externalPreviewItems}
-                    scopes={['once']}
-                    decision={externalApproval.decision}
-                    onDecisionChange={async (next) => {
-                      if (next !== null) {
-                        const req = externalApproval.request;
-                        setExternalApproval({ request: req, decision: next });
-                        await window.intra.externalIpc.respondApproval(req.approvalId, next.allow);
-                        setTimeout(() => setExternalApproval(null), 500);
-                        if (next.allow) {
-                          setTimeout(async () => {
-                            const latest = await window.intra.tasks.list();
-                            setTaskEntries(latest);
-                            if (latest[0]) await refreshTasks(latest[0].task.id);
-                          }, 300);
-                        }
-                      } else {
-                        setExternalApproval(null);
-                      }
-                    }}
-                  />
-                </div>
-              )}
+            <div className="sidebar-tab-stage">
               <div
-                style={{
-                  display: sidebarMode === 'lab' ? 'flex' : 'none',
-                  flex: 1,
-                  minHeight: 0,
-                  flexDirection: 'column',
-                }}
+                className="sidebar-tab-pane"
+                data-side="left"
+                data-active={sidebarMode === 'plan' ? 'true' : 'false'}
+                aria-hidden={sidebarMode !== 'plan'}
+                inert={sidebarMode !== 'plan' || undefined}
               >
+                {activeWebTab && /^https?:\/\//i.test(activeWebTab.sanitizedUrl) && (
+                  <ControlReviewCard
+                    key={activeWebTab.id + ':' + activeWebTab.documentVersion}
+                    tab={activeWebTab}
+                    session={agentSession}
+                    settings={settings}
+                    frozen={Boolean(accessControl.frozen)}
+                    onConfigure={() => setSettingsPanel({ tab: 'model' })}
+                  />
+                )}
+                <BrowserTaskSpaces
+                  clients={accessControl.pairedClients}
+                  frozen={Boolean(accessControl.frozen)}
+                  onFollow={(tabId) => {
+                    const target = tabs.find((tab) => tab.id === tabId);
+                    if (!target) return;
+                    setActivePartition(getTabSpaceKey(target));
+                    void switchToWebTab(tabId);
+                  }}
+                />
+                <AgentPlanPanel
+                  session={agentSession}
+                  actionGraph={actionGraph}
+                  taskResults={accessControl.taskResults}
+                  activityFeed={accessControl.activityFeed ?? []}
+                  activityEvents={activityEvents}
+                  activityGap={activityGap}
+                  pairedClients={accessControl.pairedClients}
+                  onTakeOver={() => void window.intra.agentSession.takeOver()}
+                  onResume={handleResumeOrConfirm}
+                  onStop={() => void window.intra.agentSession.stop()}
+                  onRewind={(stepId) => void window.intra.agentSession.rewind(stepId)}
+                  onClear={() => void window.intra.agentSession.clear()}
+                  onOpenApproval={() => {
+                    setChatOpen(true);
+                    setApprovalModalOpen(true);
+                  }}
+                  onLocateEvidence={(id) => void handleLocateActivity(id)}
+                  onOpenChatTab={() => setSidebarMode('lab')}
+                  onManageAccess={() => {
+                    setSettingsPanel({ tab: 'tools' });
+                  }}
+                  onRunMultiAgentDemo={
+                    accessControl.frozen || agentSession.takeoverActive ? undefined : () => void handleDemo()
+                  }
+                />
+              </div>
+              <div
+                className="sidebar-tab-pane"
+                data-side="right"
+                data-active={sidebarMode === 'lab' ? 'true' : 'false'}
+                aria-hidden={sidebarMode !== 'lab'}
+                inert={sidebarMode !== 'lab' || undefined}
+              >
+                {externalApproval && (
+                  <div className="chat-external-approval">
+                    <PermissionRequest
+                      agent={{
+                        name:
+                          externalApproval.request.agentLabel || externalApproval.request.agentId,
+                        model: '@intra/sdk',
+                      }}
+                      action={t('sidebar.extPermAction')}
+                      target={t('sidebar.extPermTarget', { count: externalPreviewItems.length })}
+                      toolIcon={<ShieldAlert size={14} />}
+                      risk="risky"
+                      reason={externalApproval.request.goal}
+                      previewTitle={t('sidebar.extPermPreviewTitle')}
+                      preview={externalPreviewItems}
+                      scopes={['once']}
+                      decision={externalApproval.decision}
+                      onDecisionChange={async (next) => {
+                        if (next !== null) {
+                          const req = externalApproval.request;
+                          setExternalApproval({ request: req, decision: next });
+                          await window.intra.externalIpc.respondApproval(req.approvalId, next.allow);
+                          setTimeout(() => setExternalApproval(null), 500);
+                          if (next.allow) {
+                            setTimeout(async () => {
+                              const latest = await window.intra.tasks.list();
+                              setTaskEntries(latest);
+                              if (latest[0]) await refreshTasks(latest[0].task.id);
+                            }, 300);
+                          }
+                        } else {
+                          setExternalApproval(null);
+                        }
+                      }}
+                    />
+                  </div>
+                )}
                 <AgentChatComposerPanel
+                  toolbar={chatToolbar}
                   session={agentSession}
                   models={orderedChatModels}
                   selectedModelId={selectedPresetId}
                   onSelectModel={(id) => void handleQuickModelSelect(id)}
                   activeTab={activeWebTab}
+                  tabs={visibleTabs}
                   frozen={Boolean(accessControl.frozen)}
                   isModelConfigured={settings?.mode === 'byok'}
                   onSend={(goal, opts) => void handleSendAgentChat(goal, opts)}
@@ -1862,12 +2279,32 @@ export function App() {
                   onStop={() => void window.intra.agentSession.stop()}
                   onResume={handleResumeOrConfirm}
                   onClear={() => void window.intra.agentSession.clear()}
+                  customSystemPrompt={settings?.customSystemPrompt ?? ''}
+                  temperature={settings?.temperature ?? 0.1}
+                  onInsertContextDivider={() => void window.intra.agentSession.insertContextDivider()}
+                  onDeleteMessage={(id) => void window.intra.agentSession.deleteMessage(id)}
+                  onSelectMessageVersion={(id, idx) =>
+                    void window.intra.agentSession.selectMessageVersion(id, idx)
+                  }
+                  onEditAndResend={(id, text, opts) => {
+                    const targetTabId = activeWebTab?.isNewTab ? undefined : activeWebTab?.id;
+                    void window.intra.agentSession.editAndResend(id, text, targetTabId, opts);
+                  }}
+                  onRegenerateMessage={(id, opts) => {
+                    const targetTabId = activeWebTab?.isNewTab ? undefined : activeWebTab?.id;
+                    void window.intra.agentSession.regenerateMessage(id, targetTabId, opts);
+                  }}
+                  onExportMarkdown={(markdown, title) => {
+                    void window.intra.agentSession.exportMarkdown(markdown, title).then((res) => {
+                      if (res.saved) toast.success(t('toast.exportedChat'));
+                    });
+                  }}
+                  onOpenUrl={(url) => void handleNavigateUrl(url)}
                   onFocusSource={(tabId, quote) => void window.intra.tabs.focusQuote(tabId, quote)}
                   onOpenModelSettings={() => {
-                    setSettingsTab('model');
-                    setSettingsOpen(true);
+                    setSettingsPanel({ tab: 'model' });
                   }}
-                  onOpenCollabTab={() => setSidebarMode('airlock')}
+                  onOpenCollabTab={() => setSidebarMode('plan')}
                   refOverlayActive={Boolean(activeWebTab && refOverlayTabId === activeWebTab.id)}
                   refOverlaySummary={
                     activeWebTab && refOverlayTabId === activeWebTab.id && refOverlay
@@ -1904,96 +2341,100 @@ export function App() {
                       reason: req.purpose || t('liveBar.currentPageFallback'),
                     };
                   })}
-                  onReviewReadRequest={() => setApprovalModalOpen(true)}
+                  onReviewReadRequest={() => {
+                    setChatOpen(true);
+                    setApprovalModalOpen(true);
+                  }}
                   onRejectReadRequest={(requestId) => {
                     void window.intra.accessControl.rejectOrStop(requestId, 'rejected');
                   }}
                 />
               </div>
-              {sidebarMode === 'airlock' ? (
-                <AgentPlanPanel
-                  session={agentSession}
-                  onTakeOver={() => void window.intra.agentSession.takeOver()}
-                  onResume={handleResumeOrConfirm}
-                  onStop={() => void window.intra.agentSession.stop()}
-                  onRewind={(stepId) => void window.intra.agentSession.rewind(stepId)}
-                  onClear={() => void window.intra.agentSession.clear()}
-                  onRunMultiAgentDemo={() =>
-                    void window.intra.agentSession.runMultiAgentDemo(
-                      activeWebTab?.isNewTab ? undefined : activeWebTab?.id,
-                    )
-                  }
-                />
-              ) : null}
+              {approvalModalOpen &&
+                (accessControl.pendingPairings.length > 0 ||
+                  accessControl.waitingRequests.length > 0) && (() => {
+                  const totalPending =
+                    accessControl.pendingPairings.length + accessControl.waitingRequests.length;
+                  return (
+                    <div
+                      className="approval-sidebar-sheet"
+                      role="region"
+                      aria-label={locale === 'en' ? 'Review pending request' : '审查待处理请求'}
+                    >
+                      <div className="approval-sidebar-head">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          <span>{locale === 'en' ? 'Pending approval' : '待审查请求'}</span>
+                          {totalPending > 1 && (
+                            <span className="approval-sidebar-count">1 / {totalPending}</span>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          {accessControl.waitingRequests.length > 1 && (
+                            <button
+                              type="button"
+                              className="approval-sidebar-clear"
+                              onClick={() => {
+                                void Promise.all(
+                                  accessControl.waitingRequests.map((r) =>
+                                    window.intra.accessControl.rejectOrStop(r.requestId, 'rejected'),
+                                  ),
+                                );
+                              }}
+                            >
+                              {locale === 'en' ? 'Clear all' : '清空队列'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={t('common.close')}
+                            onClick={() => setApprovalModalOpen(false)}
+                          >
+                            <X size={15} />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="approval-sidebar-body">
+                        <ApprovalPreviewDrawer
+                          state={accessControl}
+                          tabs={tabs}
+                          activeTabId={activeWebTab?.id ?? null}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
             </div>
           </div>
         </aside>
       </div>
 
-      {/* Lightweight API Key & SDK Settings Dialog */}
-      <SettingsModal
-        open={settingsOpen}
-        settingsTab={settingsTab}
-        setSettingsTab={setSettingsTab}
-        settings={settings}
-        selectedPresetId={selectedPresetId}
-        setSelectedPresetId={setSelectedPresetId}
-        settingsMode={settingsMode}
-        setSettingsMode={setSettingsMode}
-        settingsBaseUrl={settingsBaseUrl}
-        setSettingsBaseUrl={setSettingsBaseUrl}
-        settingsModelId={settingsModelId}
-        setSettingsModelId={setSettingsModelId}
-        settingsApiKey={settingsApiKey}
-        setSettingsApiKey={setSettingsApiKey}
-        accessControl={accessControl}
-        activeWebTab={activeWebTab}
-        updateInfo={updateInfo}
-        checkingUpdate={checkingUpdate}
-        onCheckUpdate={() => void handleCheckUpdate(true)}
-        onOpenUpdateDownload={(url) => void window.intra.updates.openDownload(url)}
-        onClose={() => closeSettingsModal()}
-        onSaveSettings={(e) => void handleSaveSettings(e)}
-        onOpenAirlockSidebar={() => {
-          setSidebarMode('airlock');
-          setChatOpen(true);
-        }}
-      />
+      {settingsPanel && (
+        <SettingsModal
+          tabs={tabs}
+          initialTab={settingsPanel.tab}
+          initialPreset={settingsPanel.preset}
+          settings={settings}
+          onSaved={setSettings}
+          accessControl={accessControl}
+          onRunDemo={accessControl.frozen || agentSession.takeoverActive ? undefined : handleDemo}
+          updateInfo={updateInfo}
+          checkingUpdate={checkingUpdate}
+          onCheckUpdate={() => void handleCheckUpdate(true)}
+          onOpenUpdateDownload={(url) => void window.intra.updates.openDownload(url)}
+          onClose={() => setSettingsPanel(null)}
+          onReviewPending={() => {
+            setChatOpen(true);
+            setApprovalModalOpen(true);
+          }}
+          onOpenAirlockSidebar={() => {
+            setSidebarMode('plan');
+            setChatOpen(true);
+          }}
+        />
+      )}
 
-      {approvalModalOpen &&
-        (accessControl.pendingPairings.length > 0 ||
-          accessControl.waitingRequests.length > 0) && (
-          <div
-            className="approval-modal-backdrop"
-            role="dialog"
-            aria-modal="true"
-            aria-label={locale === 'en' ? 'Review pending request' : '审查待处理请求'}
-            onClick={() => setApprovalModalOpen(false)}
-          >
-            <div className="approval-modal-dialog" onClick={(e) => e.stopPropagation()}>
-              <div className="approval-modal-head">
-                <span>{locale === 'en' ? 'Pending approval' : '待审查请求'}</span>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label={t('common.close')}
-                  onClick={() => setApprovalModalOpen(false)}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-              <div className="approval-modal-body">
-                <ApprovalPreviewDrawer
-                  state={accessControl}
-                  tabs={tabs}
-                  activeTabId={activeWebTab?.id ?? null}
-                />
-              </div>
-            </div>
-          </div>
-        )}
-
-      <Toaster position="bottom-right" />
+      {!settingsOpen && <Toaster position="bottom-right" />}
     </div>
   );
 }

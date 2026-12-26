@@ -3,12 +3,22 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Globe,
   Hand,
   Loader2,
+  Pause,
+  Play,
   RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  X,
+  Pencil,
 } from 'lucide-react';
 import type { AgentPlanStep } from '@intra/runtime';
 
@@ -23,6 +33,7 @@ export interface ThreadDockOption {
 export interface ThreadDockDecision {
   id: string;
   badge: string;
+  icon?: React.ReactNode;
   taskLabel: string;
   question: string;
   facts?: { label: string; value: string }[];
@@ -40,6 +51,7 @@ function stepElapsedMs(step: AgentPlanStep, now: number): number {
   if (typeof step.elapsedMs === 'number' && Number.isFinite(step.elapsedMs) && step.elapsedMs >= 0) {
     return step.elapsedMs;
   }
+  if (step.status !== 'running') return 0;
   const start = Date.parse(step.timestamp);
   if (Number.isNaN(start)) return 0;
   return Math.max(0, now - start);
@@ -56,11 +68,13 @@ export const ThreadToolGroup: React.FC<{
   now: number;
   isEn: boolean;
   defaultOpen?: boolean;
-}> = ({ steps, now, isEn, defaultOpen }) => {
+  onOpenActivity?: () => void;
+}> = ({ steps, now, isEn, defaultOpen, onOpenActivity }) => {
   const groupId = `intra-th-tools-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const runningCount = steps.filter((s) => s.status === 'running').length;
   const failedCount = steps.filter((s) => s.status === 'failed' || s.status === 'blocked').length;
   const pausedCount = steps.filter((s) => s.status === 'paused_human').length;
+  const interruptedCount = steps.filter((s) => s.status === 'interrupted').length;
   const allDone = runningCount === 0;
 
   const [manual, setManual] = useState<boolean | null>(defaultOpen ?? null);
@@ -101,9 +115,13 @@ export const ThreadToolGroup: React.FC<{
         ? isEn
           ? `Paused · ${steps.filter((s) => s.status === 'done').length} of ${n} done`
           : `已暂停 · 已完成 ${steps.filter((s) => s.status === 'done').length}/${n} 步`
-        : isEn
-          ? `Ran ${n} ${n === 1 ? 'step' : 'steps'} · ${seconds1(totalMs)}`
-          : `已执行 ${n} 步 · ${seconds1(totalMs)}`;
+        : interruptedCount > 0
+          ? isEn
+            ? `Stopped · ${steps.filter((s) => s.status === 'done').length} of ${n} done`
+            : `已停止 · 已完成 ${steps.filter((s) => s.status === 'done').length}/${n} 步`
+          : isEn
+            ? `Ran ${n} ${n === 1 ? 'step' : 'steps'} · ${seconds1(totalMs)}`
+            : `已执行 ${n} 步 · ${seconds1(totalMs)}`;
 
   const state = !allDone
     ? 'running'
@@ -111,40 +129,51 @@ export const ThreadToolGroup: React.FC<{
       ? 'failed'
       : pausedCount > 0
         ? 'paused'
-        : 'done';
+        : interruptedCount > 0
+          ? 'stopped'
+          : 'done';
 
   return (
     <div className="intra-th-tools" data-open={open ? 'true' : 'false'} data-state={state}>
-      <button
-        type="button"
-        className="intra-th-tools__head"
-        aria-expanded={open}
-        aria-controls={groupId}
-        onClick={() => setManual(!open)}
-      >
-        <span className="intra-th-tools__glyph" aria-hidden="true">
-          {!allDone ? (
-            <Loader2 size={13} className="intra-spin" />
-          ) : failedCount > 0 ? (
-            <AlertTriangle size={13} />
-          ) : pausedCount > 0 ? (
-            <Hand size={13} />
-          ) : (
-            <Check size={13} strokeWidth={2.4} />
-          )}
-        </span>
-        <span
-          key={allDone ? 'done' : 'run'}
-          className="intra-th-tools__title"
-          data-shimmer={!allDone ? '' : undefined}
-          data-text={title}
+      <div className="intra-th-tools__bar">
+        <button
+          type="button"
+          className="intra-th-tools__head"
+          aria-expanded={open}
+          aria-controls={groupId}
+          onClick={() => setManual(!open)}
         >
-          {title}
-        </span>
-        <span className="intra-th-tools__chev" aria-hidden="true">
-          <ChevronRight size={12} />
-        </span>
-      </button>
+          <span className="intra-th-tools__glyph" aria-hidden="true">
+            {!allDone ? (
+              <Loader2 size={13} className="intra-spin" />
+            ) : failedCount > 0 ? (
+              <AlertTriangle size={13} />
+            ) : pausedCount > 0 ? (
+              <Hand size={13} />
+            ) : interruptedCount > 0 ? (
+              <Square size={10} fill="currentColor" />
+            ) : (
+              <Check size={13} strokeWidth={2.4} />
+            )}
+          </span>
+          <span
+            key={allDone ? 'done' : 'run'}
+            className="intra-th-tools__title"
+            data-shimmer={!allDone ? '' : undefined}
+            data-text={title}
+          >
+            {title}
+          </span>
+          <span className="intra-th-tools__chev" aria-hidden="true">
+            <ChevronRight size={12} />
+          </span>
+        </button>
+        {onOpenActivity && (
+          <button type="button" className="uistack-msg-action-btn" onClick={onOpenActivity}>
+            {isEn ? 'View Action' : '查看 Action'} <ArrowUpRight size={13} />
+          </button>
+        )}
+      </div>
 
       <div className="intra-th-tools__wrap" id={groupId} inert={!open || undefined}>
         <ul className="intra-th-tools__list">
@@ -160,7 +189,11 @@ export const ThreadToolGroup: React.FC<{
                 ? isEn
                   ? 'Locked for human click'
                   : '需你亲自确认'
-                : step.detail;
+                : step.status === 'interrupted' && !step.detail
+                  ? isEn
+                    ? 'Stopped'
+                    : '已停止'
+                  : step.detail;
             const showDetail =
               formattedDetail &&
               (step.status === 'blocked' || step.status === 'failed' ||
@@ -173,8 +206,10 @@ export const ThreadToolGroup: React.FC<{
                     <Loader2 size={11.5} className="intra-spin" />
                   ) : step.status === 'failed' || step.status === 'blocked' ? (
                     <AlertTriangle size={11.5} />
-                  ) : step.status === 'paused_human' || step.status === 'interrupted' ? (
+                  ) : step.status === 'paused_human' ? (
                     <Hand size={11.5} />
+                  ) : step.status === 'interrupted' ? (
+                    <Square size={8.5} fill="currentColor" />
                   ) : (
                     <Check size={11.5} strokeWidth={2.5} />
                   )}
@@ -530,8 +565,8 @@ const ThreadDock: React.FC<{
       onKeyDown={handleKeyDown}
     >
       <div className="intra-th-dock__head">
-        <span className="intra-th-dock__badge">{d.badge}</span>
-        <span className="intra-th-dock__task" dir="auto">
+        <span className="intra-th-dock__badge">{d.icon}{d.badge}</span>
+        <span className="intra-th-dock__task" title={d.taskLabel} dir="auto">
           {d.taskLabel}
         </span>
         <span className="intra-th-dock__tools">
@@ -593,6 +628,7 @@ const ThreadDock: React.FC<{
             type="button"
             role="option"
             className="intra-th-opt"
+            data-action={opt.id}
             data-row={i}
             aria-selected={i === selectedIdx}
             aria-keyshortcuts={String(i + 1)}
@@ -665,5 +701,410 @@ const ThreadDock: React.FC<{
         </div>
       )}
     </div>
+  );
+};
+
+/* ---------- Thread Citation Row ---------- */
+
+export interface ThreadCitationSource {
+  id: string;
+  title: string;
+  domain: string;
+  tabId?: string;
+  url?: string;
+  quote?: string;
+}
+
+export const ThreadCitationRow: React.FC<{
+  sources: ThreadCitationSource[];
+  isEn: boolean;
+  onSelectSource: (source: ThreadCitationSource) => void;
+}> = ({ sources, isEn, onSelectSource }) => {
+  const listId = `intra-cite-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const chipRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [open]);
+
+  if (sources.length === 0) return null;
+
+  const badgeSources = sources.slice(0, 4);
+  const visibleSources = showAll ? sources : sources.slice(0, 4);
+  const countLabel = isEn
+    ? `${sources.length} ${sources.length === 1 ? 'source' : 'sources'}`
+    : `${sources.length} 个来源`;
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!open) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      chipRef.current?.focus();
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const items = Array.from(
+        wrapRef.current?.querySelectorAll<HTMLButtonElement>('.intra-cite-item') ?? [],
+      );
+      if (items.length === 0) return;
+      e.preventDefault();
+      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next =
+        e.key === 'ArrowDown'
+          ? (idx + 1 + items.length) % items.length
+          : (idx - 1 + items.length) % items.length;
+      items[next]?.focus();
+    }
+  };
+
+  return (
+    <div ref={wrapRef} className="intra-cite-row" onKeyDown={handleKeyDown}>
+      <button
+        ref={chipRef}
+        type="button"
+        className="intra-cite-chip"
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className="intra-cite-badges" aria-hidden="true">
+          {badgeSources.map((src) => {
+            const clean = src.domain.replace(/^www\./i, '').trim();
+            const ch = clean ? clean[0]!.toUpperCase() : '';
+            return (
+              <span key={src.id} className="intra-cite-badge">
+                {ch || <Globe size={9} />}
+              </span>
+            );
+          })}
+        </span>
+        <span className="intra-cite-label intra-th-num">{countLabel}</span>
+        <ChevronDown
+          size={12}
+          className={`intra-cite-chev ${open ? 'is-open' : ''}`}
+          aria-hidden="true"
+        />
+      </button>
+
+      {open && (
+        <div id={listId} className="intra-cite-card" role="region" aria-label={countLabel}>
+          <ul className="intra-cite-list">
+            {visibleSources.map((src, idx) => (
+              <li key={src.id}>
+                <button
+                  type="button"
+                  className="intra-cite-item"
+                  onClick={() => {
+                    onSelectSource(src);
+                    setOpen(false);
+                  }}
+                >
+                  <span className="intra-cite-item__idx intra-th-num">{idx + 1}</span>
+                  <span className="intra-cite-item__copy">
+                    <span className="intra-cite-item__title" dir="auto">
+                      {src.title}
+                    </span>
+                    <span className="intra-cite-item__domain" dir="auto">
+                      {src.domain}
+                    </span>
+                  </span>
+                  <ArrowUpRight size={12.5} className="intra-cite-item__arrow" aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+          {sources.length > 4 && !showAll && (
+            <button
+              type="button"
+              className="intra-cite-more"
+              onClick={() => setShowAll(true)}
+            >
+              {isEn ? `Show all (${sources.length})` : `展开全部（${sources.length}）`}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ---------- Inline Approval Card ---------- */
+
+export const ThreadApprovalCard: React.FC<{
+  overline: string;
+  title: string;
+  risk?: 'medium' | 'high';
+  details?: { label: string; value: string }[];
+  status: 'pending' | 'approved' | 'denied';
+  approveLabel: string;
+  denyLabel: string;
+  resolvedLabel?: string;
+  onApprove: () => void;
+  onDeny: () => void;
+}> = ({
+  overline,
+  title,
+  risk = 'medium',
+  details,
+  status,
+  approveLabel,
+  denyLabel,
+  resolvedLabel,
+  onApprove,
+  onDeny,
+}) => {
+  const headingId = `intra-ap-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const isPending = status === 'pending';
+
+  return (
+    <div
+      className="intra-approval-card"
+      data-status={status}
+      data-risk={risk}
+      role="region"
+      aria-labelledby={headingId}
+    >
+      <div className="intra-approval-card__head">
+        <span className="intra-approval-card__icon" aria-hidden="true">
+          {risk === 'high' ? <ShieldAlert size={13.5} /> : <ShieldCheck size={13.5} />}
+        </span>
+        <span className="intra-approval-card__overline" dir="auto">
+          {overline}
+        </span>
+        {isPending ? (
+          <span className="intra-approval-card__risk" data-risk={risk}>
+            {risk === 'high' ? 'High risk' : 'Review'}
+          </span>
+        ) : (
+          <span className="intra-approval-card__settled" data-status={status}>
+            {status === 'approved' ? <Check size={11} /> : <X size={11} />}
+            <span>{resolvedLabel || (status === 'approved' ? approveLabel : denyLabel)}</span>
+          </span>
+        )}
+      </div>
+
+      <p id={headingId} className="intra-approval-card__title" dir="auto">
+        {title}
+      </p>
+
+      {details && details.length > 0 && (
+        <dl className="intra-approval-card__details">
+          {details.map((row) => (
+            <div key={row.label} className="intra-approval-card__detail-row">
+              <dt>{row.label}</dt>
+              <dd dir="auto" title={row.value}>
+                {row.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+
+      {isPending && (
+        <div className="intra-approval-card__actions">
+          <button
+            type="button"
+            className="intra-approval-card__btn is-deny"
+            onClick={onDeny}
+          >
+            {denyLabel}
+          </button>
+          <button
+            type="button"
+            className="intra-approval-card__btn is-approve"
+            onClick={onApprove}
+          >
+            {approveLabel}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ---------- Queued Follow-Ups Strip ---------- */
+
+export interface ThreadQueuedItem {
+  id: string;
+  text: string;
+  targetTabTitle?: string;
+}
+
+export const ThreadQueuedFollowUps: React.FC<{
+  items: ThreadQueuedItem[];
+  pausedReason: string | null;
+  runningLabel: string;
+  isRunning: boolean;
+  editingId: string | null;
+  isEn: boolean;
+  onEditingChange: (id: string | null) => void;
+  onUpdateText: (id: string, text: string) => void;
+  onRemove: (id: string) => void;
+  onMove: (id: string, direction: -1 | 1) => void;
+  onResume: () => void;
+}> = ({
+  items,
+  pausedReason,
+  runningLabel,
+  isRunning,
+  editingId,
+  isEn,
+  onEditingChange,
+  onUpdateText,
+  onRemove,
+  onMove,
+  onResume,
+}) => {
+  const [draftText, setDraftText] = useState('');
+
+  if (items.length === 0) return null;
+
+  const isPaused = Boolean(pausedReason);
+  const statusText = isPaused ? pausedReason : runningLabel;
+
+  const startEdit = (item: ThreadQueuedItem) => {
+    setDraftText(item.text);
+    onEditingChange(item.id);
+  };
+
+  const commitEdit = (id: string) => {
+    const trimmed = draftText.trim();
+    if (trimmed) {
+      onUpdateText(id, trimmed);
+    }
+    onEditingChange(null);
+  };
+
+  return (
+    <section
+      className="intra-queue-card"
+      data-paused={isPaused ? 'true' : 'false'}
+      aria-label={isEn ? 'Queued follow-ups' : '追问队列'}
+    >
+      <div className="intra-queue-head">
+        <span className="intra-queue-head__left">
+          <span className="intra-queue-head__icon" aria-hidden="true">
+            {isPaused ? (
+              <Pause size={10.5} fill="currentColor" />
+            ) : (
+              <span className={`intra-queue-head__dot ${isRunning ? 'is-live' : ''}`} />
+            )}
+          </span>
+          <span className="intra-queue-head__count intra-th-num">
+            {isEn ? `Queued (${items.length})` : `排队中 (${items.length})`}
+          </span>
+          <span className="intra-queue-head__status" dir="auto">
+            {statusText}
+          </span>
+        </span>
+        {isPaused && !isRunning && (
+          <button
+            type="button"
+            className="intra-queue-resume"
+            onClick={onResume}
+          >
+            <Play size={10} fill="currentColor" />
+            <span>{isEn ? 'Resume' : '继续'}</span>
+          </button>
+        )}
+      </div>
+
+      <ul className="intra-queue-list">
+        {items.map((item, idx) => {
+          const isEditing = editingId === item.id;
+          return (
+            <li key={item.id} className="intra-queue-row">
+              {isEditing ? (
+                <div className="intra-queue-edit-wrap">
+                  <input
+                    autoFocus
+                    className="intra-queue-edit-input"
+                    value={draftText}
+                    onChange={(e) => setDraftText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitEdit(item.id);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        onEditingChange(null);
+                      }
+                    }}
+                    onBlur={() => commitEdit(item.id)}
+                  />
+                </div>
+              ) : (
+                <div className="intra-queue-body">
+                  <span className="intra-queue-text" dir="auto" title={item.text}>
+                    {item.text}
+                  </span>
+                  {item.targetTabTitle && (
+                    <span className="intra-queue-tab" title={item.targetTabTitle}>
+                      <Globe size={9.5} aria-hidden="true" />
+                      <span>{item.targetTabTitle}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="intra-queue-actions">
+                <button
+                  type="button"
+                  className="intra-queue-btn"
+                  aria-label={isEn ? 'Move up' : '上移'}
+                  title={isEn ? 'Move up' : '上移'}
+                  disabled={idx === 0 || isEditing}
+                  onClick={() => onMove(item.id, -1)}
+                >
+                  <ArrowUp size={11} />
+                </button>
+                <button
+                  type="button"
+                  className="intra-queue-btn"
+                  aria-label={isEn ? 'Move down' : '下移'}
+                  title={isEn ? 'Move down' : '下移'}
+                  disabled={idx === items.length - 1 || isEditing}
+                  onClick={() => onMove(item.id, 1)}
+                >
+                  <ArrowDown size={11} />
+                </button>
+                <button
+                  type="button"
+                  className="intra-queue-btn"
+                  aria-label={isEn ? 'Edit queued message' : '编辑排队消息'}
+                  title={isEn ? 'Edit' : '编辑'}
+                  disabled={isEditing}
+                  onClick={() => startEdit(item)}
+                >
+                  <Pencil size={10.5} />
+                </button>
+                <button
+                  type="button"
+                  className="intra-queue-btn is-remove"
+                  aria-label={isEn ? 'Remove queued message' : '移除排队消息'}
+                  title={isEn ? 'Remove' : '移除'}
+                  onClick={() => onRemove(item.id)}
+                >
+                  <X size={11.5} />
+                </button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 };

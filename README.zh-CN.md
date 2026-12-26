@@ -7,9 +7,13 @@
 [![Offline Eval](https://img.shields.io/badge/Offline%20Eval-10%2F10%20PASS-059669.svg)](#benchmark)
 [![CI](https://img.shields.io/github/actions/workflow/status/Jasper-Jiang01/Intra/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
 
-**面向 AI Agent 的本地零信任浏览器运行时与访问控制平面：让外部 AI Agent 安全读取与协助处理你已登录的私有网页，而不暴露 Chrome CDP、Cookie、登录凭据或未授权的整页 DOM。**
+**Intra 是一款面向多 Agent 协作的本地浏览器。看清每个 Agent 的操作，决定哪些数据可以分享。**
 
-通过本地脱敏气闸、人工全展开预览和单次消费即焚机制，将 **Claude Code**、**Cursor**、**Codex**、**Antigravity** 或自研 `@intra/sdk` 工作流接入需要 SSO 登录的内部后台、私有知识库与 B 端 SaaS。
+在已登录的内部系统里，让 **Claude Code**、**Cursor**、**Codex** 或其他 Agent 协助排障、查资料、填草稿。打开右侧「Action」，按 Agent 查看最近的浏览器操作和数据交付记录。动态只展示操作、结果和数量，不展示网页正文或填入的值。
+
+- **默认只读**。Agent 申请读取后，你先在本机预览脱敏内容、选择字段，再决定是否批准。「已批准」和「已交付」分开显示。客户端领取一次后，Intra 会清除本地待交付副本。你仍可通过来源标记回到原页面核对。
+- **单独授权网页操作**。开启 `browser_actions` 并绑定一个标签页后，客户端可以查看控件结构、导航、点击、滚动和填写草稿。密码、提交、删除和支付等受保护控件仍由人操作。
+- **正文另行授权**。只有额外开启 `page_content`，客户端才能通过观察直接获取绑定标签页的正文，每次最多 6,000 个字符，无需逐次审批。
 
 ---
 
@@ -120,20 +124,39 @@ INTRA_AGENT_LABEL = "Codex"
 
 Intra 窗口弹出 **「请求连接 Intra」** 卡片时：
 * **保持不勾选（默认，推荐）**：仅授予 **`read_airlock`**（5 个只读气闸工具）。
-* **勾选「同时允许受控网页操作 (`browser_actions`)」**：显式为该客户端开启 5 个受控网页动作工具。
+* **允许操作绑定的标签页**。开启 `browser_actions`，从下拉框选择一个 HTTP(S) 标签页。需要直接读取正文时再勾选 `page_content`。
+* **管理绑定**。在「设置 → 工具与权限」展开客户端，可更换或解除绑定。每个客户端仅绑定一个标签页，每个标签页只分配给一个外部客户端。切换前台不会转移授权，同一标签页内跳转后授权仍有效。关闭标签页、关闭操作权限、吊销凭据或重启 Intra 后需重新绑定。未绑定或指定其他标签页时，操作返回 `TAB_NOT_ASSIGNED`。单次审批读取仍由你选择来源。
 
 > 已在 macOS 真机上通过 **Antigravity** 完整跑通实机联调（`initialize` + `tools/list` → 2ms 拦截 `file://` → 人工确认 → 27ms 取回 `E1` 脱敏字段 → 2ms 拦截重放销毁 → 6ms 原网页高亮回跳）。详见 [3 分钟 MCP 接入指南](docs/v01-quickstart-3min.md)。
 
 ---
 
+## 两个 Agent 交接同一项任务
+
+1. 给两个客户端分别开启 `browser_actions`，只给发起方绑定工作标签页。接收方必须空闲。
+2. 发起方调用 `intra_observe_page({ "handoffTask": "verify" })` 后停止操作。还可以指定 `investigate`（继续排查）或 `draft`（准备草稿）。再次执行浏览器操作会撤销提议。
+3. 在 **Action → 任务卡** 选择接收方，核对正文权限，点击 **确认交接**。发起方随即失去该标签页的操作权。页面与已有草稿留在原标签页，接收方沿用自己的权限。
+4. 接收方先调用 `intra_observe_page({})`。核验通过后，根据 `handoff.nextTask` 和新控件引用继续工作。若收到 `SOURCE_STATE_CHANGED`，请检查页面和账号，再重新分配。
+
+交接只在本次会话有效。交接信息包含流程与交接编号、下一步任务和最多六个步骤的操作类型与状态。正文、表单值、旧控件引用和单次读取授权均不会随交接传递。详见[真实网站验收步骤](docs/live-handoff.md)。
+
+### 用当前模型进行双 Agent 核验
+
+打开已登录的工作页面，在 **Action → 双 Agent 核验** 点击「核验控件」。排查 Agent 根据控件统计选择核验重点，复核 Agent 独立观察页面，可要求再按保护原因统计一次。两个角色分别使用当前模型的独立上下文。整个过程最多调用模型三次，只读，不会代填、点击或完成登录。
+
+模型只收到控件分类、数量和经校验的结构化提议。运行时会再次检查页面身份和结论。若两个角色意见不一致，或登录、账号、记录、页面内容发生变化，请人工核对。详见[模型与 SSO 验收](docs/live-handoff.md#双-agent-核验与私有站点)。
+
 ## 权限与数据边界
 
 ### 分域可控的 10 工具 MCP 表面（`@intra/mcp`）
 
-| 作用域 | 默认状态 | 包含工具 | 安全护栏 |
+<!-- intra:mcp:start -->
+| 作用域 | 授权方式 | 新增工具 | 权限边界 |
 |---|---|---|---|
-| **`read_airlock`** | 默认开启 | `intra_request_read`、`intra_get_status`、`intra_get_result`、`intra_cancel_request`、`intra_locate_evidence` | 两阶段全展开预览、字节级一致锁定、单次消费即焚、原网页 `E1` 高亮回跳 |
-| **`browser_actions`** | 需显式勾选 | `intra_observe_page`、`intra_navigate`、`intra_click`、`intra_fill`、`intra_scroll` | Isolated World 执行、外部仅限 `http(s)://`（硬拦截 `file://`）、按真实 `clientId` 命中策略规则、密码/提交/删除/支付硬锁定（`REF_LOCKED_HUMAN_ONLY`） |
+| `read_airlock` | 默认开启 | `intra_request_read`、`intra_get_status`、`intra_get_result`、`intra_cancel_request`、`intra_locate_evidence` | 预览脱敏字段，单次批准、单次领取，可回查本次会话的有效证据。 |
+| `browser_actions` | 显式开启 | `intra_observe_page`、`intra_navigate`、`intra_click`、`intra_fill`、`intra_scroll` | 仅限分配的 HTTP(S) 标签页。在隔离世界执行，密码、密钥、提交、删除与支付始终由人操作。 |
+| `page_content` | 额外开启 | 无 | 允许 `intra_observe_page` 返回绑定标签页的正文。未授权时 `visibleText` 为空。 |
+<!-- intra:mcp:end -->
 
 **永久禁止暴露给 `@intra/mcp`**：`list_tabs`、`open_tab`、`eval` 与裸 Chrome CDP。
 
@@ -265,6 +288,9 @@ pnpm demo:client   # @intra/sdk 多页确定性提取与零 LLM 重算演练
 
 ```bash
 pnpm typecheck && pnpm test && pnpm verify:security && pnpm eval:harness && pnpm build
+pnpm test:e2e:sso        # 本机 OIDC 身份服务、私有站点与模型协议测试服务
+pnpm test:e2e:models     # 使用 Intra 保存的 HTTPS 模型配置，调用可能计费
+pnpm test:e2e:live       # 可选，联网运行三个公开站点的 Electron + MCP 验收
 pnpm test:e2e:electron   # 涉及 Electron 主进程或 tab-manager.ts 改动时在 macOS 执行
 ```
 

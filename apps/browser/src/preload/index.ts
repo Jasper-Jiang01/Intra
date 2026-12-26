@@ -11,6 +11,7 @@ import type {
   ViewportBounds,
 } from '../shared/ipc-types.ts';
 import type {
+  ActivityEvent,
   AgentSessionState,
   ClientScope,
   ComparePlansConstraints,
@@ -29,6 +30,7 @@ const api: IntraBridgeApi = {
     activate: (tabId: string | null) => ipcRenderer.invoke('tabs:activate', tabId),
     navigate: (tabId: string, urlOrQuery: string) =>
       ipcRenderer.invoke('tabs:navigate', tabId, urlOrQuery),
+    suggest: (query: string) => ipcRenderer.invoke('tabs:suggest', query),
     goBack: (tabId: string) => ipcRenderer.invoke('tabs:goBack', tabId),
     goForward: (tabId: string) => ipcRenderer.invoke('tabs:goForward', tabId),
     reload: (tabId: string) => ipcRenderer.invoke('tabs:reload', tabId),
@@ -49,6 +51,8 @@ const api: IntraBridgeApi = {
       ipcRenderer.invoke('tabs:setRefOverlay', tabId, enabled),
     focusQuote: (sourceId: string, exactText?: string) =>
       ipcRenderer.invoke('tabs:focusQuote', sourceId, exactText),
+    focusAgentCursor: (sourceId: string, actorLabel: string | null) =>
+      ipcRenderer.invoke('tabs:focusAgentCursor', sourceId, actorLabel),
     onFindResult: (cb: (result: FindInPageResult) => void) => {
       const listener = (_e: Electron.IpcRendererEvent, result: FindInPageResult) => cb(result);
       ipcRenderer.on('tabs:findResult', listener);
@@ -105,6 +109,8 @@ const api: IntraBridgeApi = {
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
     update: (input: UpdateModelSettingsInput) => ipcRenderer.invoke('settings:update', input),
+    testConnection: (input: { baseUrl: string; modelId: string; apiKey?: string }) =>
+      ipcRenderer.invoke('settings:testConnection', input),
     setLocale: (locale: AppLocale) => ipcRenderer.invoke('settings:setLocale', locale),
   },
   updates: {
@@ -123,10 +129,20 @@ const api: IntraBridgeApi = {
   },
   accessControl: {
     getState: () => ipcRenderer.invoke('ac:getState'),
-    confirmPairing: (pairingId: string, approved: boolean, scopes?: ClientScope[]) =>
-      ipcRenderer.invoke('ac:confirmPairing', pairingId, approved, scopes),
+    confirmPairing: (pairingId: string, approved: boolean, scopes?: ClientScope[], tabId?: string) =>
+      ipcRenderer.invoke('ac:confirmPairing', pairingId, approved, scopes, tabId),
+    assignClientTab: (clientId: string, tabId: string | null) =>
+      ipcRenderer.invoke('ac:assignClientTab', clientId, tabId),
+    setTaskPaused: (clientId: string, taskId: string, paused: boolean) =>
+      ipcRenderer.invoke('ac:setTaskPaused', clientId, taskId, paused),
+    transferTask: (from: string, taskId: string, handoffId: string, to: string) =>
+      ipcRenderer.invoke('ac:transferTask', from, taskId, handoffId, to),
+    endTask: (clientId: string, taskId: string) =>
+      ipcRenderer.invoke('ac:endTask', clientId, taskId),
     revokeClient: (clientId: string) => ipcRenderer.invoke('ac:revokeClient', clientId),
-    preparePreview: (requestId: string, tabId: string, mode?: 'auto' | 'landmark') =>
+    updateClientScopes: (clientId: string, scopes: ClientScope[]) =>
+      ipcRenderer.invoke('ac:updateClientScopes', clientId, scopes),
+    preparePreview: (requestId: string, tabId: string, mode?: 'initial' | 'auto' | 'landmark') =>
       ipcRenderer.invoke('ac:preparePreview', requestId, tabId, mode),
     updateFields: (requestId: string, selectedFieldKeys: string[]) =>
       ipcRenderer.invoke('ac:updateFields', requestId, selectedFieldKeys),
@@ -144,7 +160,9 @@ const api: IntraBridgeApi = {
     clearLocalRecords: () => ipcRenderer.invoke('ac:clearLocalRecords'),
     getLineageGraph: () => ipcRenderer.invoke('ac:getLineageGraph'),
     setFrozen: (frozen: boolean) => ipcRenderer.invoke('ac:setFrozen', frozen),
-    triggerSimulatedRead: () => ipcRenderer.invoke('ac:triggerSimulatedRead'),
+    simulatePolicy: (clientId, tabId, version) => ipcRenderer.invoke('ac:simulatePolicy', clientId, tabId, version),
+    checkConnection: () => ipcRenderer.invoke('ac:checkConnection'),
+    triggerSimulatedRead: (source?: 'sample') => ipcRenderer.invoke('ac:triggerSimulatedRead', source),
     onStateUpdated: (cb: (state: AccessControlStateView) => void) => {
       const listener = (_e: Electron.IpcRendererEvent, state: AccessControlStateView) =>
         cb(state);
@@ -153,12 +171,53 @@ const api: IntraBridgeApi = {
     },
   },
   agentSession: {
+    reviewControls: (tabId: string, documentVersion: string) =>
+      ipcRenderer.invoke('agent:reviewControls', tabId, documentVersion),
     getState: () => ipcRenderer.invoke('agent:getState'),
+    getActionGraph: () => ipcRenderer.invoke('agent:getActionGraph'),
+    getActivityEvents: (sinceSeq?: number) => ipcRenderer.invoke('agent:getActivityEvents', sinceSeq),
+    onActivityEvent: (cb: (event: ActivityEvent) => void) => {
+      const listener = (_e: Electron.IpcRendererEvent, event: ActivityEvent) => cb(event);
+      ipcRenderer.on('agent:activityEvent', listener);
+      return () => ipcRenderer.removeListener('agent:activityEvent', listener);
+    },
     sendChat: (
       goal: string,
       tabId?: string,
-      options?: { readOnly?: boolean; actorLabel?: string },
+      options?: {
+        readOnly?: boolean;
+        actorLabel?: string;
+        systemPromptAddon?: string;
+        temperature?: number;
+      },
     ) => ipcRenderer.invoke('agent:sendChat', goal, tabId, options),
+    insertContextDivider: () => ipcRenderer.invoke('agent:insertContextDivider'),
+    deleteMessage: (messageId: string) => ipcRenderer.invoke('agent:deleteMessage', messageId),
+    selectMessageVersion: (messageId: string, versionIndex: number) =>
+      ipcRenderer.invoke('agent:selectMessageVersion', messageId, versionIndex),
+    editAndResend: (
+      messageId: string,
+      newText: string,
+      tabId?: string,
+      options?: {
+        readOnly?: boolean;
+        actorLabel?: string;
+        systemPromptAddon?: string;
+        temperature?: number;
+      },
+    ) => ipcRenderer.invoke('agent:editAndResend', messageId, newText, tabId, options),
+    regenerateMessage: (
+      messageId: string,
+      tabId?: string,
+      options?: {
+        readOnly?: boolean;
+        actorLabel?: string;
+        systemPromptAddon?: string;
+        temperature?: number;
+      },
+    ) => ipcRenderer.invoke('agent:regenerateMessage', messageId, tabId, options),
+    exportMarkdown: (markdown: string, suggestedTitle?: string) =>
+      ipcRenderer.invoke('agent:exportMarkdown', markdown, suggestedTitle),
     takeOver: () => ipcRenderer.invoke('agent:takeOver'),
     resume: () => ipcRenderer.invoke('agent:resume'),
     confirmDemoResult: (sessionId) => ipcRenderer.invoke('agent:confirmDemoResult', sessionId),

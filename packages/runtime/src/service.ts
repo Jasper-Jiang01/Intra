@@ -17,6 +17,7 @@ import {
 import { evaluateComparePlans } from './rules/compare-plans.ts';
 import { evaluateWebResearch, inferTemplateAndDimensions } from './rules/web-research.ts';
 import { RuntimeStore } from './store.ts';
+import { EgressGateway } from './egress-gateway.ts';
 import {
   RuntimeError,
   type Artifact,
@@ -39,6 +40,8 @@ export interface TaskServiceOptions {
   permissions: PermissionGateway;
   browserEngine: BrowserEngine;
   modelAdapter: ModelAdapter;
+  /** Final outbound check before page text is sent to the task model (defaults to a private gateway). */
+  egressGateway?: EgressGateway;
 }
 
 const SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -58,10 +61,17 @@ export class TaskService {
     this.permissions = options.permissions;
     this.browserEngine = options.browserEngine;
     this.modelAdapter = options.modelAdapter;
+    this.egress = options.egressGateway ?? new EgressGateway();
+    this.egress.bindRecipient('task_model', this.modelAdapter.modelId);
   }
+
+  private readonly egress: EgressGateway;
+  private egressSeq = 0;
 
   setModelAdapter(adapter: ModelAdapter): void {
     this.modelAdapter = adapter;
+    // A new model configuration replaces (and thereby revokes) the previous task model recipient.
+    this.egress.bindRecipient('task_model', adapter.modelId);
   }
 
   getModelId(): string {
@@ -939,6 +949,37 @@ export class TaskService {
     }
 
     this.saveUsage(run, budgetTracker);
+
+    // Final egress check: page text + goal leave the browser only to the bound task model, and only
+    // when they carry no live session credentials, paired tokens or credential patterns.
+    const egressTaints = this.browserEngine.getSessionTaints
+      ? [...(await this.browserEngine.getSessionTaints(source.sourceId))]
+      : [];
+    this.egressSeq += 1;
+    const egress = this.egress.check({
+      channel: 'model',
+      slot: 'task_model',
+      principalId: task.owner.id,
+      operationId: `${run.id}_x${this.egressSeq}`,
+      recipientKey: this.modelAdapter.modelId,
+      payload: [snapshot.visibleText, task.goal],
+      sessionTaints: egressTaints,
+      tabRef: source.sourceId,
+    });
+    if (!egress.allowed) {
+      extractStep.status = 'failed';
+      extractStep.errorCode = 'EGRESS_BLOCKED';
+      this.store.saveStep(extractStep);
+      this.store.appendEvent(run.id, 'step.failed', {
+        stepId: extractStep.id,
+        kind: 'extract',
+        sourceId: source.sourceId,
+        sourceTitle: captured.title || source.title,
+        errorCode: 'EGRESS_BLOCKED',
+      });
+      return false;
+    }
+
     try {
       let factIds: string[];
       if (task.template === 'web_research.v1') {

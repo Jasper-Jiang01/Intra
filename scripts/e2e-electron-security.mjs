@@ -6,9 +6,19 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, session, WebContentsView } from 'electron';
 import ts from 'typescript';
+import { runPairedTaskE2E } from './e2e-electron-tasks.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INTRA_ISOLATED_WORLD_ID = 9471;
+// The real host, its socket, Chromium partitions and encrypted pairings must be disposable.
+const profile = process.env.INTRA_E2E_PROFILE;
+assert.ok(profile, 'Use pnpm test:e2e:electron to launch the suite in a temporary profile.');
+if (process.platform === 'win32') process.env.USERNAME = path.basename(profile);
+app.setPath('userData', profile);
+app.setPath('sessionData', profile);
+delete process.env.INTRA_USER_DATA_DIR;
+delete process.env.INTRA_AUTO_DEMO;
+delete process.env.ELECTRON_RENDERER_URL;
 
 async function loadBrowserEngineForElectron() {
   const srcDir = path.resolve(__dirname, '../packages/browser-engine/src');
@@ -130,6 +140,7 @@ function createIsolatedView(partition) {
 }
 
 async function runE2E() {
+  if (process.env.INTRA_E2E_PHASE === 'restart') return runPairedTaskE2E(profile, true);
   const { buildDomErrorExtractScript, finalizeErrorRecordExtraction, cleanup } =
     await loadBrowserEngineForElectron();
   const { server, baseUrl } = await startAdversarialServer();
@@ -229,17 +240,15 @@ async function runE2E() {
     process.stdout.write(
       '✓ Electron adversarial E2E passed (Isolated World proto-pollution immunity, HttpOnly Set-Cookie taint capture, multi-partition cookie isolation).\n',
     );
+    await runPairedTaskE2E(profile);
+  } finally {
     server.close();
     win.destroy();
     cleanup();
-    app.exit(0);
-  } catch (err) {
-    process.stderr.write(`[ELECTRON E2E FAILED] ${err instanceof Error ? err.stack || err.message : String(err)}\n`);
-    server.close();
-    win.destroy();
-    cleanup();
-    app.exit(1);
   }
 }
 
-app.whenReady().then(runE2E);
+app.whenReady().then(runE2E).then(() => app.exit(0), (err) => {
+  process.stderr.write(`[ELECTRON E2E FAILED] ${err instanceof Error ? err.stack || err.message : String(err)}\n`);
+  app.exit(1);
+});

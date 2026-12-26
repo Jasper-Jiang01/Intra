@@ -1,106 +1,114 @@
-import React, { useEffect, useState } from 'react';
-import { Play } from 'lucide-react';
-import type { AgentSessionState } from '@intra/runtime';
+import React, { useEffect, useMemo, useState } from 'react';
+import { TaskResultCard } from './TaskResultCard';
+import { ListFilter, Play } from 'lucide-react';
+import type {
+  ActionStateGraphSnapshot,
+  ActivityEvent,
+  AgentActivityStep,
+  TaskResult,
+  AgentSessionState,
+  PairedClientRecord,
+} from '@intra/runtime';
 import { resolveAgentBrand } from '@/components/ui/agent-brand-logos';
 import {
   AgentTaskCard,
   type TaskMenuItem,
   type TaskSecurityState,
   type TaskStatus,
-  type TaskSubtask,
 } from '@/components/ui/agent-task-card';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/i18n/index.tsx';
+import { buildUnifiedTrailSteps, filterTrail } from '@/lib/agent-trail-model';
 
 export interface AgentPlanPanelProps {
   session: AgentSessionState;
+  actionGraph?: ActionStateGraphSnapshot | null;
+  taskResults?: TaskResult[];
+  activityFeed?: AgentActivityStep[];
+  activityEvents?: ActivityEvent[];
+  activityGap?: boolean;
+  pairedClients?: PairedClientRecord[];
   onTakeOver: () => void;
   onResume: () => void;
   onStop: () => void;
   onRewind: (stepId: string) => void;
   onClear: () => void;
+  onOpenApproval?: () => void;
+  onLocateEvidence?: (evidenceId: string) => void;
+  onOpenChatTab?: () => void;
+  onManageAccess?: () => void;
   onRunMultiAgentDemo?: () => void;
 }
 
 /**
- * Module 1 of the Right Pane: Intra Fusion AgentTaskCard
- *   - 2-line folded progress summary <-> FLIP expanded subtask rail
- *   - Safety status (安全隔离中 / 等你接管 / 已拦截高危) replacing Priority
- *   - Hover「回退重跑」on past steps wired to real agent:rewind branching
- *   - Instant human takeover controls right below
+ * Module 1 of the Right Pane: Unified Intra Agent Trail
+ *   - Combines browser steps, zero-body ActionStateGraph transitions/alerts, and airlock activity
+ *     into one quiet hierarchical orbital rail
+ *   - Dashed orange gate rings for upcoming/pending approvals, neutral strikethrough for user declines
+ *   - Per-step durations, live shimmering micro-status, flowing light pulse, +N earlier / +N more folding
+ *   - Inline evidence locate pills (E1) & click-to-review opening the full 5-question Approval Modal
  */
 export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
   session,
+  actionGraph = null,
+  taskResults = [],
+  activityFeed = [],
+  activityEvents = [],
+  pairedClients = [],
   onTakeOver,
   onResume,
   onStop,
   onRewind,
   onClear,
+  onOpenApproval,
+  onLocateEvidence,
+  onOpenChatTab,
+  onManageAccess,
   onRunMultiAgentDemo,
 }) => {
   const { t } = useI18n();
   const isRunning = session.status === 'running';
   const isPaused = session.takeoverActive || session.status === 'paused_human';
   const resumeLabel = t(session.demoResultPending ? 'plan.confirmDemo' : 'plan.handBack');
-  const hasBlocked = session.steps.some((s) => s.status === 'blocked' || s.status === 'failed');
 
-  const [tick, setTick] = useState(0);
+  const [, setTick] = useState(0);
   useEffect(() => {
     if (!isRunning) return;
-    const t = setInterval(() => setTick((n) => n + 1), 1000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(timer);
   }, [isRunning]);
 
-  const normalizeActorId = (name: string) => name.toLowerCase().replace(/\s+/g, '_') || 'intra_ai';
-  const primaryBrand = resolveAgentBrand(session.actor);
+  const [filter, setFilter] = useState('');
+  const trail = useMemo(() => {
+    // A historical protected step stays blocked after handback. It must not keep
+    // the whole card waiting or imply that the protected operation succeeded.
+    const paused = new Set(pairedClients
+      .filter((client) => client.task?.status === 'paused_human')
+      .map((client) => client.task?.taskId));
+    const steps = session.steps.map((step) =>
+      step.browserTaskId && step.status === 'paused_human' && !paused.has(step.browserTaskId)
+        ? { ...step, status: 'blocked' as const } : step);
+    return buildUnifiedTrailSteps({ session: { ...session, steps }, actionGraph, activityFeed, activityEvents, t });
+  }, [session, pairedClients, actionGraph, activityFeed, activityEvents, t]);
 
-  // Collect every unique actor that participated across steps (preserving first-seen order)
-  const actorNames: string[] = [];
-  for (const step of session.steps) {
-    const actorName = (step.actor ?? session.actor).trim() || 'Intra AI';
-    if (!actorNames.includes(actorName)) {
-      actorNames.push(actorName);
-    }
-  }
-  if (actorNames.length === 0) {
-    actorNames.push(session.actor || 'Intra AI');
-  }
-
-  const agents = actorNames.map((name) => {
+  const { steps: subtasks, actors, selected } = useMemo(() => filterTrail(trail, filter), [trail, filter]);
+  useEffect(() => {
+    if (filter && !selected) setFilter('');
+  }, [filter, selected]);
+  const latest = session.steps.at(-1);
+  const externalTask = selected ? selected.id.startsWith('client:') : Boolean(latest?.browserTaskId);
+  const read = activityFeed.find((event) => event.requestId);
+  const currentRead = read && (!latest || read.timestamp > latest.timestamp) ? read : undefined;
+  const actor = selected?.name ?? currentRead?.clientLabel ?? latest?.actor ?? session.actor;
+  const primaryBrand = resolveAgentBrand(actor);
+  const agents = actors.map(({ id, name }) => {
     const b = resolveAgentBrand(name);
-    return { id: normalizeActorId(name), name, logo: b.logo, color: b.color };
+    return { id, name, logo: b.logo, color: b.color };
   });
 
-  // Build subtasks with per-step actor attribution and branch fork hints
-  let attempt = 1;
-  const subtasks: TaskSubtask[] = session.steps.map((step, i) => {
-    const isBranchStart = i > 0 && Boolean(step.parentId) && step.parentId !== session.steps[i - 1]?.id;
-    if (isBranchStart) {
-      attempt += 1;
-    }
-    const stepActor = (step.actor ?? session.actor).trim() || 'Intra AI';
-    return {
-      id: step.id,
-      label: step.status === 'interrupted' ? t('plan.interrupted') : step.title,
-      interrupted: step.status === 'interrupted',
-      done: step.status === 'done',
-      working: step.status === 'running' || step.status === 'pending',
-      paused: step.status === 'paused_human',
-      blocked: step.status === 'blocked' || step.status === 'failed',
-      attempt: isBranchStart ? attempt : undefined,
-      agent: normalizeActorId(stepActor),
-    };
-  });
-
-  // Mark the row immediately preceding each branch start with `retry` so the SVG rail forks
-  session.steps.forEach((step, i) => {
-    if (i > 0 && step.parentId && step.parentId !== session.steps[i - 1]?.id) {
-      const prev = subtasks[i - 1];
-      if (prev) {
-        prev.retry = t('plan.rewoundAttempt');
-      }
-    }
-  });
+  const hasBlocked = subtasks.some((s) => s.blocked);
+  const hasWaiting = (!selected && isPaused) || subtasks.some((s) => s.paused);
+  const hasWork = selected ? subtasks.some((s) => s.working) : isRunning;
 
   const latestElapsedMs = session.steps.reduce((max, s) => Math.max(max, s.elapsedMs ?? 0), 0);
   const startedMs = session.startedAt ? Date.parse(session.startedAt) : NaN;
@@ -108,36 +116,44 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
     session.steps.length === 0
       ? undefined
       : isRunning && Number.isFinite(startedMs)
-        ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000)) + tick * 0
+        ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000))
         : Math.max(0, Math.round(latestElapsedMs / 1000));
 
-  const status: TaskStatus = isRunning
+  const status: TaskStatus = hasWork
     ? 'in-progress'
-    : isPaused
+    : hasWaiting
       ? 'in-review'
+      : selected ? (hasBlocked ? 'stopped' : 'done')
       : session.status === 'completed'
         ? 'done'
-        : session.status === 'stopped' ? 'stopped' : 'todo';
+        : session.status === 'stopped'
+          ? 'stopped'
+          : 'todo';
 
-  const securityState: TaskSecurityState = isPaused ? 'paused' : hasBlocked ? 'blocked' : 'safe';
+  const securityState: TaskSecurityState = hasWaiting ? 'paused' : hasBlocked ? 'blocked' : 'safe';
 
-  const title =
-    session.goal.trim() ||
-    (agents.length > 1
-      ? t('plan.multiCollabTask', { count: agents.length })
-      : session.steps.length > 0
-        ? t('plan.collabTask', { actor: session.actor })
-        : t('plan.waitingTask'));
+  const title = agents.length > 1
+    ? t('plan.multiCollabTask', { count: agents.length })
+    : selected || currentRead || latest?.principalId
+      ? t('plan.collabTask', { actor })
+      : latest?.taskGoal || session.goal.trim() ||
+        (subtasks.length ? t('plan.collabTask', { actor }) : t('plan.waitingTask'));
 
   const menu: TaskMenuItem[] = [
+    ...(onOpenChatTab
+      ? [{ id: 'back-to-chat', label: t('plan.backToChat'), onSelect: onOpenChatTab }]
+      : []),
     ...(onRunMultiAgentDemo && !isRunning
       ? [{ id: 'multi-demo', label: t('plan.runMultiAgentDemo'), onSelect: onRunMultiAgentDemo }]
       : []),
-    isPaused
+    ...(!externalTask ? [isPaused
       ? { id: 'resume', label: resumeLabel, onSelect: onResume }
-      : { id: 'takeover', label: t('perm.humanTakeover'), onSelect: onTakeOver },
-    ...(isRunning || isPaused
+      : { id: 'takeover', label: t('perm.humanTakeover'), onSelect: onTakeOver }] : []),
+    ...(!externalTask && (isRunning || isPaused)
       ? [{ id: 'stop', label: t('plan.stopCurrent'), onSelect: onStop }]
+      : []),
+    ...(onManageAccess
+      ? [{ id: 'manage-access', label: t('activity.access'), onSelect: onManageAccess }]
       : []),
     ...(session.steps.length > 0 || session.messages.length > 0
       ? [{ id: 'clear', label: t('plan.clearRecords'), danger: true, onSelect: onClear }]
@@ -146,7 +162,29 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
 
   return (
     <section className="plan-panel" aria-label={t('plan.aria')}>
+      {(trail.actors.length > 1 || (pairedClients.length > 0 && onManageAccess)) && (
+        <div className="trail-filter-bar">
+          {trail.actors.length > 1 ? (
+            <label className="activity-filter">
+              <ListFilter size={14} />
+              <select
+                aria-label={t('activity.filter')}
+                value={selected?.id ?? ''}
+                onChange={(event) => setFilter(event.target.value)}
+              >
+                <option value="">{t('activity.all')}</option>
+                {trail.actors.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+          ) : <span className="muted">{t('activity.title')}</span>}
+          {onManageAccess && (
+            <Button size="sm" variant="ghost" onClick={onManageAccess}>{t('activity.access')}</Button>
+          )}
+        </div>
+      )}
+      <TaskResultCard results={taskResults} actorId={selected?.id} onLocateEvidence={onLocateEvidence} />
       <AgentTaskCard
+        key={selected?.id ?? 'all'}
         title={title}
         icon={primaryBrand.logo}
         color={primaryBrand.color}
@@ -154,12 +192,15 @@ export const AgentPlanPanel: React.FC<AgentPlanPanelProps> = ({
         fitContainer
         status={status}
         securityState={securityState}
-        runtime={runtimeSeconds}
+        runtime={selected ? undefined : runtimeSeconds}
         headId={session.headStepId}
         subtasks={subtasks}
         agents={agents}
         menu={menu}
         onRewind={(sub) => onRewind(sub.id)}
+        onOpenApproval={onOpenApproval}
+        onLocateEvidence={onLocateEvidence}
+        onOpenChatTab={onOpenChatTab}
       />
 
       {isPaused && session.pauseReason && (

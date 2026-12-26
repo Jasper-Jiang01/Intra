@@ -58,6 +58,25 @@ describe('desktop simulated read', () => {
     }
   });
 
+  it('burns locked results and pending previews when a renderer exits', async () => {
+    const { broker, preview } = setup();
+    const principal = broker.restorePairedClient({ clientId: 'test', label: 'test', token: 'crash-test' });
+    const read = () => broker.requestRead(principal, { purpose: 'test', waitTimeoutMs: 0 });
+    const { requestId } = await read();
+    await broker.approveOnce(requestId, await preview(requestId));
+    const pending = await read();
+    const hash = await preview(pending.requestId);
+    const unrelated = await read();
+    broker.releaseClosedTab('tab_1', true);
+    expect((await broker.getStatus(principal, requestId)).status).toBe('cancelled');
+    expect((await broker.getStatus(principal, pending.requestId)).status).toBe('cancelled');
+    expect((await broker.getStatus(principal, unrelated.requestId)).status).toBe('waiting_user');
+    expect(broker.hasInMemoryPayload(requestId)).toBe(false);
+    expect((await broker.approveOnce(pending.requestId, hash)).ok).toBe(false);
+    await expect(broker.consumeApprovedResult(principal, requestId))
+      .rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+  });
+
   it('clears locked results and notifies pending readers without resurrecting requests', async () => {
     const { broker, preview } = setup();
     const principal = broker.restorePairedClient({ clientId: 'test', label: 'test', token: 'clear-test' });

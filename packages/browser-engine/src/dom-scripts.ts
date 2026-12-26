@@ -1,3 +1,5 @@
+import { buildDomInteractiveRefsScript, SHARED_SHADOW_DOM_REF_HELPERS_JS, type ObservationRegion } from './page-ref-registry.ts';
+
 /**
  * Read-only in-page DOM visible text extractor, credential redactor & evidence quote highlighter.
  * Executed inside sandboxed WebContentsView via `webContents.executeJavaScript`.
@@ -57,7 +59,54 @@ export function redactSensitiveText(rawText: string): string {
   );
 }
 
+/**
+ * Return only explicit identity metadata, never body text or form values. The host
+ * combines it with the tab, document and URL before returning a digest to the broker.
+ */
+export function buildDomTaskIdentityScript(requireAnchor = false): string {
+  return `(() => {
+    if (!document.body || document.readyState === 'loading' ||
+        document.querySelector('input[autocomplete="current-password"], input[autocomplete="one-time-code"], [aria-busy="true"], [data-loading="true"], .skeleton-loading')) {
+      return null;
+    }
+    // Use the observation guard for documents containing mixed draft and password controls.
+    if (document.querySelector('input[type="password"]') && ${buildDomCaptureScript()}.authWallDetected) return null;
+    const attributes = [
+      'data-intra-tenant', 'data-intra-project', 'data-intra-record-id',
+      'data-tenant-id', 'data-project-id', 'data-record-id', 'data-workspace-id',
+      'data-account-id', 'data-doc-id', 'data-page-id', 'data-order-id', 'data-deployment-id'
+    ];
+    const labels = [
+      '#ctx-tenant', '#ctx-project', '#field-record-id', '[data-intra-field="recordId"]',
+      '[data-testid="issue-id"]', '[data-testid="record-id"]'
+    ];
+    const anchors = [];
+    const selectors = attributes.map(name => ['[' + name + ']', name]);
+    for (const [selector, attribute] of [...selectors, ...labels.map(name => [name])]) {
+      for (const node of document.querySelectorAll(selector)) {
+        if (anchors.length >= 64) return null;
+        let value = attribute ? node.getAttribute(attribute) : null;
+        if (!value) {
+          if (node.children.length || node.closest('input, textarea, select, [contenteditable], [data-secret], [data-sensitive], [data-masked]')) return null;
+          value = node.textContent;
+        }
+        if (!value || !value.trim() || value.length > 256) return null;
+        anchors.push([selector, value.trim()]);
+      }
+    }
+    if (${requireAnchor} && !anchors.length) {
+      const main = document.querySelectorAll('main, [role="main"]');
+      if (main.length !== 1 || !main[0].getClientRects().length || !main[0].innerText.trim()) return null;
+    }
+    return { documentStart: performance.timeOrigin, anchors };
+  })()`;
+}
+
 export function buildDomCaptureScript(): string {
+  return captureScript(false);
+}
+
+function captureScript(scoped: boolean): string {
   return `(() => {
     const SKIP_TAGS = new Set([
       'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS',
@@ -158,6 +207,7 @@ export function buildDomCaptureScript(): string {
     function extractNode(node) {
       if (!node) return '';
       if (node.nodeType === 3) {
+        ${scoped ? "if (!includeInRegion(node)) return '';" : ''}
         return (node.nodeValue || '').replace(/[\\t\\r\\n ]+/g, ' ');
       }
       if (node.nodeType !== 1) return '';
@@ -175,6 +225,7 @@ export function buildDomCaptureScript(): string {
 
       // Traverse same-origin iframe content
       if (tag === 'IFRAME') {
+        ${scoped ? "return '';" : ''}
         try {
           const subDoc = node.contentDocument;
           if (subDoc && subDoc.body && (subDoc.body.innerHTML || '').trim()) {
@@ -220,7 +271,7 @@ export function buildDomCaptureScript(): string {
       }
 
       if (tag === 'PRE') {
-        const rawCode = (node.textContent || '').replace(/\\r\\n/g, '\\n').trim();
+        const rawCode = (${scoped ? 'acc' : "node.textContent || ''"}).replace(/\\r\\n/g, '\\n').trim();
         return rawCode ? '\\n' + rawCode + '\\n' : '';
       }
 
@@ -245,13 +296,28 @@ export function buildDomCaptureScript(): string {
     );
     const locHref = (window.location && window.location.href) || '';
     const isAuthUrl = /\\/(sso|login|signin|oauth|auth|2fa|mfa)(\\/|\\?|$)/i.test(locHref);
-    const authWallDetected = Boolean(isAuthUrl || (hasVisiblePassword && visibleText.length < 600));
+    const authWallDetected = Boolean(isAuthUrl || (hasVisiblePassword &&
+      ${scoped ? buildDomCaptureScript() + '.authWallDetected' : 'visibleText.length < 600'}));
 
     return {
       title: (document.title || 'Untitled').trim(),
       visibleText,
       authWallDetected
     };
+  })()`;
+}
+
+/** Select one visible landmark or the viewport. The caller never supplies selectors. */
+export function buildDomObservationScript(region: ObservationRegion): string {
+  return `(() => {
+    ${SHARED_SHADOW_DOM_REF_HELPERS_JS}
+    const region = ${JSON.stringify(region)};
+    const includeInRegion = getRegionFilter(region);
+    if (!includeInRegion) return null;
+    const nodeTokens = {};
+    const capture = ${captureScript(region !== 'full')};
+    const refs = ${buildDomInteractiveRefsScript(true)};
+    return { ...capture, refs, nodeTokens };
   })()`;
 }
 

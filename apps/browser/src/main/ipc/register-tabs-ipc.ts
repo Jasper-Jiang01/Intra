@@ -75,6 +75,45 @@ export function registerTabsIpc(ctx: MainIpcContext): void {
     tabManager.navigate(tabId, urlOrQuery);
   });
 
+  handleTrusted('tabs:suggest', async (e, rawQuery: string): Promise<string[]> => {
+    assertTrustedSender(e);
+    const q = typeof rawQuery === 'string' ? rawQuery.trim() : '';
+    if (
+      !q ||
+      q.length > 120 ||
+      /^https?:\/\//i.test(q) ||
+      /^file:\/\//i.test(q)
+    ) {
+      return [];
+    }
+    try {
+      const resp = await fetch(
+        `https://suggestqueries.google.com/complete/search?client=firefox&q=${encodeURIComponent(q)}`,
+        {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(1500),
+          credentials: 'omit',
+        },
+      );
+      if (!resp.ok) return [];
+      const data = (await resp.json()) as unknown;
+      if (!Array.isArray(data) || !Array.isArray(data[1])) return [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of data[1]) {
+        if (typeof item !== 'string') continue;
+        const clean = item.trim();
+        if (!clean || seen.has(clean.toLowerCase())) continue;
+        seen.add(clean.toLowerCase());
+        out.push(clean);
+        if (out.length >= 6) break;
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  });
+
   handleTrusted('tabs:goBack', (e, tabId: string) => {
     assertTrustedSender(e);
     tabManager.goBack(tabId);
@@ -117,4 +156,12 @@ export function registerTabsIpc(ctx: MainIpcContext): void {
     assertTrustedSender(e);
     return tabManager.focusSource(sourceId, exactText);
   });
+
+  handleTrusted(
+    'tabs:focusAgentCursor',
+    (e, sourceId: string, actorLabel: string | null) => {
+      assertTrustedSender(e);
+      return tabManager.focusAgentCursor(sourceId, actorLabel);
+    },
+  );
 }

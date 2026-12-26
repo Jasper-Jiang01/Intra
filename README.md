@@ -7,9 +7,13 @@
 [![Offline Eval](https://img.shields.io/badge/Offline%20Eval-10%2F10%20PASS-059669.svg)](#benchmark)
 [![CI](https://img.shields.io/github/actions/workflow/status/Jasper-Jiang01/Intra/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
 
-**The local zero-trust browser runtime and access control plane that lets AI agents read and assist on your logged-in internal web apps—without exposing Chrome CDP, cookies, credentials, or untrusted full-page DOMs.**
+**Intra is a local browser for working with multiple AI agents. See each agent’s actions and choose what to share.**
 
-Connect **Claude Code**, **Cursor**, **Codex**, **Antigravity**, or custom `@intra/sdk` workflows to SSO-protected dashboards, private wikis, and B2B admin portals through a local scrubbing airlock, human full-payload preview, and single-use memory burn.
+Use **Claude Code**, **Cursor**, **Codex**, or other agents on signed-in dashboards, private wikis, and admin tools. Open **Action** to filter recent browser actions and data deliveries by agent. The timeline shows actions, outcomes, and counts without page text or form values.
+
+- **Read-only by default.** Review the redacted preview locally, choose fields, and approve a single read. Approval and delivery appear separately. Once the client collects the data, Intra clears its local delivery copy. Follow the evidence link to check the source.
+- **Browser actions require a tab assignment.** With `browser_actions`, a client can inspect controls, navigate, click, scroll and fill drafts in its assigned tab. Passwords, submission, deletion and payment remain human-only.
+- **Page text requires a separate grant.** Enable `page_content` to let observations return up to 6,000 characters of body text from the assigned tab without further approval.
 
 ---
 
@@ -120,20 +124,37 @@ INTRA_AGENT_LABEL = "Codex"
 
 When the pairing card appears inside Intra:
 * **Leave the checkbox unchecked (default, recommended)**: Grants **`read_airlock`** only (5 read-only airlock tools).
-* **Check `Allow controlled browser actions (browser_actions)`**: Explicitly opts that client into the 5 controlled action tools.
+* **Allow actions in the assigned tab**. Enable `browser_actions` and select an HTTP(S) tab. Enable `page_content` separately for direct page text.
+* **Change or remove the assignment** in Settings under Tools & access. Each client can have one tab, and each tab one external client. The assignment follows navigation in that tab and stays put when focus changes. Closing the tab, disabling actions, revoking the credential or restarting Intra clears it. Calls without an assignment or targeting another tab return `TAB_NOT_ASSIGNED`. You still choose the source for each approved read.
 
 > Verified live on macOS with **Antigravity** (`initialize` + `tools/list` → `file://` blocked in 2ms → human approval → single-use `E1` delivery in 27ms → replay rejected in 2ms → live DOM highlight jump-back in 6ms). See the [3-Minute MCP Quickstart](docs/v01-quickstart-3min.md).
 
 ---
 
+## Hand off a task between agents
+
+1. Enable `browser_actions` for both clients. Assign the working tab to the sender and leave the recipient unassigned.
+2. The sender calls `intra_observe_page({ "handoffTask": "verify" })` and stops acting. The other choices are `investigate` and `draft`. A subsequent browser action cancels the offer.
+3. Under **Action**, select the recipient on the task card, review its content permissions and click **Confirm transfer**. The sender immediately loses control. The page and draft stay in the original tab.
+4. The recipient calls `intra_observe_page({})` and continues with `handoff.nextTask` and fresh control refs. On `SOURCE_STATE_CHANGED`, inspect the tab and account before reassigning.
+
+The session-only handoff carries workflow and transfer IDs, a next step and up to six action types and statuses. Each recipient retains its own scopes. Page text, form values, previous refs and one-time read approvals are excluded.
+
+### Two-agent control review
+
+On a signed-in page, choose **Action → Two-agent review → Review**. The inspector proposes a category from control counts. A reviewer uses an independent observation and can request a fresh breakdown of protected controls. Both roles use the configured provider in separate contexts, with at most three model calls. They receive only counts, categories and a validated proposal. The runtime checks the verdict against the current document and rejects changed pages or conflicting conclusions. This review performs no clicks, edits or sign-in actions.
+
 ## Permissions & Data Boundaries
 
 ### Scoped 10-Tool MCP Surface (`@intra/mcp`)
 
-| Scope | Default | Tools | Guardrails |
+<!-- intra:mcp:start -->
+| Scope | Access | Tools added | Guardrails |
 |---|---|---|---|
-| **`read_airlock`** | Enabled | `intra_request_read`, `intra_get_status`, `intra_get_result`, `intra_cancel_request`, `intra_locate_evidence` | Two-phase full-content preview, byte-for-byte parity, single-use memory burn, live `E1` DOM highlight jump-back |
-| **`browser_actions`** | Opt-in only | `intra_observe_page`, `intra_navigate`, `intra_click`, `intra_fill`, `intra_scroll` | Isolated World execution, `http(s)://` only (`file://` hard-blocked for external agents), exact `clientId` policy matching, password/submit/delete/pay locked (`REF_LOCKED_HUMAN_ONLY`) |
+| `read_airlock` | Default | `intra_request_read`, `intra_get_status`, `intra_get_result`, `intra_cancel_request`, `intra_locate_evidence` | Review the exact sanitized fields, approve once, consume once and locate live evidence. |
+| `browser_actions` | Opt-in | `intra_observe_page`, `intra_navigate`, `intra_click`, `intra_fill`, `intra_scroll` | Assigned HTTP(S) tab only. Actions run in an isolated world. Password, secret, submit, delete and payment controls stay locked for humans. |
+| `page_content` | Additional opt-in | None | Enables body text in `intra_observe_page` on the assigned tab. Without it, `visibleText` is empty. |
+<!-- intra:mcp:end -->
 
 **Permanently excluded from `@intra/mcp`**: `list_tabs`, `open_tab`, `eval`, and raw Chrome DevTools Protocol (CDP).
 
@@ -265,6 +286,9 @@ pnpm demo:client   # Multi-page @intra/sdk deterministic extraction & 0-LLM reca
 
 ```bash
 pnpm typecheck && pnpm test && pnpm verify:security && pnpm eval:harness && pnpm build
+pnpm test:e2e:sso        # Local OIDC, private site and model protocol fixture
+pnpm test:e2e:models     # Uses the configured HTTPS provider and may incur charges
+pnpm test:e2e:live       # Optional online Electron + MCP acceptance on three public sites
 pnpm test:e2e:electron   # Required on macOS for Electron main-process / tab-manager.ts changes
 ```
 
