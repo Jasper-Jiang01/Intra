@@ -1,43 +1,30 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
-  ArrowUp,
   Check,
-  FileText,
-  History,
-  ListFilter,
-  ScanLine,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
   Download,
   Globe,
-  Hand,
   Hash,
-  Mic,
   Pencil,
-  Plus,
-  RotateCcw,
   Scissors,
   Settings,
-  ShieldCheck,
   Slash,
   Sparkles,
   Square,
-  SquarePen,
   Bug,
   BookOpen,
-  MessageSquare,
   Table2,
   X,
 } from 'lucide-react';
 import type { AgentChatMessage, AgentPlanStep, AgentSessionState } from '@intra/runtime';
 import type { BrowserTabInfo } from '../../shared/ipc-types.ts';
 import { ChatPicker, ChatDeleteButton, type ChatChoice } from '@/components/ui/chat-picker';
-import { resolveAgentBrand } from '@/components/ui/agent-brand-logos';
+import { ChatIcon } from './ui/chat-icon';
 import { ChatMarkdown, ThinkingBlock } from '@/components/ui/chat-markdown';
 import {
+  chatStepTitle,
   ThreadCitationRow,
   ThreadDockSlot,
   ThreadJumpPill,
@@ -61,10 +48,11 @@ export interface PendingReadRequestItem {
   clientLabel: string;
   pageTitle: string;
   reason: string;
+  fields?: number;
 }
 
 export interface AgentChatComposerPanelProps {
-  toolbar: HTMLDivElement | null;
+  toolbar?: HTMLDivElement | null;
   session: AgentSessionState;
   models: AgentChatModelOption[];
   selectedModelId: string;
@@ -111,6 +99,10 @@ export interface AgentChatComposerPanelProps {
   onToggleRefOverlay?: () => void;
   pendingReadRequests?: PendingReadRequestItem[];
   onReviewReadRequest?: (requestId: string) => void;
+  onResumeAccess?: () => void;
+  denial?: { client: string; fields?: number };
+  onDismissDenial?: () => void;
+  review?: React.ReactNode;
   onRejectReadRequest?: (requestId: string) => void;
 }
 
@@ -227,7 +219,6 @@ const assistantIcons = { general: Sparkles, triage: Bug, docs: BookOpen, researc
 const LINE_PX = 22;
 
 export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
-  toolbar,
   session,
   models,
   selectedModelId,
@@ -259,19 +250,19 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   onToggleRefOverlay,
   pendingReadRequests = [],
   onReviewReadRequest,
-  onRejectReadRequest,
+  onRejectReadRequest, onResumeAccess, denial, onDismissDenial, review,
 }) => {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const tr = useCallback((zh: string, en: string) => (isEn ? en : zh), [isEn]);
 
-  const historyRef = useRef<HTMLButtonElement>(null);
   const rootRef = useRef<HTMLElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
   const menuOpenRef = useRef<ChatMenu | null>(null);
+  const [allModels, setAllModels] = useState(false);
   const [menu, setMenu] = useState<ChatMenu | null>(null);
   const slashRef = useRef<HTMLDivElement>(null);
   const slashId = React.useId();
@@ -279,7 +270,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgText, setEditingMsgText] = useState('');
   const [slashIndex, setSlashIndex] = useState(0);
-  const [dismissedStoppedId, setDismissedStoppedId] = useState<string | null>(null);
+  const [moreId, setMoreId] = useState<string | null>(null);
   const [draftByThread, setDraftByThread] = useState<Record<string, string>>({});
   const [attachedTabIdByThread, setAttachedTabIdByThread] = useState<Record<string, string | null>>({});
   const [sentAttachmentByPrompt, setSentAttachmentByPrompt] = useState<
@@ -455,6 +446,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
 
   useEffect(() => {
     menuOpenRef.current = menu;
+    if (menu !== 'model') setAllModels(false);
   }, [menu]);
 
   const activeModel = useMemo(
@@ -482,7 +474,15 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   const isRunning = session.status === 'running';
   const isPausedHuman = session.takeoverActive || session.status === 'paused_human';
   const isViewingLive = viewingThreadId === 'live';
-  const slashOpen = menu === null && isViewingLive && !isRunning && !frozen && slashMatches.length > 0;
+  const locked = frozen || isPausedHuman || pendingReadRequests.length > 0 || !!review;
+  const slashOpen = menu === null && isViewingLive && !isRunning && !locked && slashMatches.length > 0;
+  useEffect(() => {
+    if (!locked && !isRunning) return;
+    setViewingThreadId('live');
+    setMenu(null);
+    setEditingMsgId(null);
+    stopVoiceCapture();
+  }, [locked, isRunning, stopVoiceCapture]);
 
   useEffect(() => {
     if (slashOpen) slashRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -497,7 +497,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   const displayedSteps = currentArchived ? currentArchived.steps : session.steps;
 
   // Keep the elapsed timer moving between browser actions.
-  const hasRunningStep = displayedSteps.some((s) => s.status === 'running');
+  const hasRunningStep = displayedSteps.some(s => !s.principalId && s.status === 'running');
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!hasRunningStep && !isRunning) return;
@@ -507,9 +507,9 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   }, [hasRunningStep, isRunning]);
 
   const liveTitle = useMemo(() => {
-    if (session.goal.trim()) return session.goal.trim();
     const firstUser = session.messages.find((m) => m.role === 'user');
     if (firstUser) return firstUser.text.slice(0, 28);
+    if (session.goal.trim()) return session.goal.trim();
     if (session.steps.length > 0) {
       const uniqueActors = new Set(
         session.steps.map((s) => (s.actor ?? session.actor).trim() || 'Intra AI'),
@@ -610,10 +610,11 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   }, [draft, viewingThreadId]);
 
   const dispatchPrompt = useCallback(
-    (rawText: string, readOnly = false, targetTabId?: string) => {
+    (rawText: string, readOnly = false, targetTabId?: string | null) => {
       const cleaned = rawText.trim();
-      if (!cleaned || frozen) return;
-      const effectiveTabId = targetTabId ?? attachedTab?.id;
+      if (!cleaned || locked) return;
+      onDismissDenial?.();
+      const effectiveTabId = targetTabId === null ? undefined : targetTabId ?? attachedTab?.id;
       const effectiveTabObj = effectiveTabId
         ? realTabs.find((tab) => tab.id === effectiveTabId) ?? null
         : null;
@@ -637,7 +638,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
       setAnnouncement(tr(`${activeModel.name} 正在执行指令`, `${activeModel.name} is running`));
     },
     [
-      frozen,
+      locked, onDismissDenial,
       attachedTab,
       realTabs,
       session.sessionId,
@@ -695,13 +696,15 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
     const prev = prevStatusRef.current;
     prevStatusRef.current = session.status;
 
-    if (prev === 'running' && (session.status === 'stopped' || session.status === 'paused_human')) {
+    const lastLocal = session.steps.findLast(s => !s.principalId);
+    const failed = lastLocal?.status === 'failed' || lastLocal?.status === 'blocked';
+    if (prev === 'running' && queue.length && (locked || editingQueueId || failed)) {
+      setQueuePausedReason(tr('队列已暂停，请确认后继续', 'Queue paused. Confirm to resume.'));
+      return;
+    }
+    if (prev === 'running' && session.status === 'stopped') {
       if (queue.length > 0) {
-        setQueuePausedReason(
-          session.status === 'paused_human'
-            ? tr('等待你确认后继续队列', 'Waiting for confirmation to resume queue')
-            : tr('已停止，队列已暂停', 'Stopped — queue paused'),
-        );
+        setQueuePausedReason(tr('已停止，队列已暂停', 'Stopped — queue paused'));
       }
       return;
     }
@@ -712,7 +715,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
       !queuePausedReason &&
       !editingQueueId &&
       queue.length > 0 &&
-      !frozen
+      !locked
     ) {
       const next = queue[0];
       if (!next) return;
@@ -726,8 +729,8 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
         return;
       }
       const currentTabId = activeTab && !activeTab.isNewTab ? activeTab.id : undefined;
-      const currentPartition = activeTab?.partition;
-      const currentDocVer = activeTab?.documentVersion;
+      const currentPartition = currentTabId ? activeTab?.partition : undefined;
+      const currentDocVer = currentTabId ? activeTab?.documentVersion : undefined;
       if (
         next.targetTabId !== currentTabId ||
         next.targetPartition !== currentPartition ||
@@ -742,15 +745,17 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
         return;
       }
       setQueue((prevQueue) => prevQueue.slice(1));
-      dispatchPrompt(next.text, Boolean(next.readOnly), next.targetTabId);
+      dispatchPrompt(next.text, Boolean(next.readOnly), next.targetTabId ?? null);
     }
   }, [
     session.status,
+    session.steps,
     session.sessionId,
     selectedModelId,
     activeTab,
     queue,
     queuePausedReason,
+    locked,
     editingQueueId,
     frozen,
     dispatchPrompt,
@@ -759,15 +764,16 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
 
   const handleSteer = () => {
     const text = draft.trim();
-    if (!text || frozen || !onSteer) return;
+    if (!text || locked || !onSteer) return;
     setDraft('');
     void onSteer(text);
     setAnnouncement(tr('已发送实时纠偏', 'Sent live steering'));
   };
 
   const handleQueue = () => {
+    if (!isRunning || !isViewingLive) return;
     const text = draft.trim();
-    if (!text || frozen) return;
+    if (!text || locked) return;
     queueSeqRef.current += 1;
     const queuedTab = attachedTab ?? (activeTab && !activeTab.isNewTab ? activeTab : null);
     setQueue((prev) => [
@@ -803,14 +809,15 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
 
   const handleSubmit = () => {
     const text = draft.trim();
-    if (!text || frozen) return;
+    if (!text || locked) return;
     const command = slashOpen && slashMatches[slashIndex];
     if (command) {
       executeSlashCommand(command);
       return;
     }
 
-    if (isViewingLive && isRunning) {
+    if (isRunning) {
+      if (!isViewingLive) return;
       if (onSteer) {
         handleSteer();
       } else {
@@ -832,17 +839,19 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   }, [onStop, queue.length, tr]);
 
   const handleResumeQueue = () => {
+    if (locked || editingQueueId || isRunning || !queue.length) return;
     setQueuePausedReason(null);
-    if (!isRunning && !editingQueueId && queue.length > 0 && !frozen) {
-      const [next, ...rest] = queue;
-      setQueue(rest);
-      if (next) {
-        dispatchPrompt(next.text, Boolean(next.readOnly));
-      }
-    }
+    const [next, ...rest] = queue;
+    setQueue(rest);
+    if (next) dispatchPrompt(next.text, Boolean(next.readOnly), activeTab?.isNewTab ? null : activeTab?.id ?? null);
   };
 
   const handleNewChat = () => {
+    if (locked || isRunning) return;
+    setMenu(null);
+    setEditingMsgId(null);
+    setMoreId(null);
+    onDismissDenial?.();
     if (session.messages.length > 0 || session.steps.length > 0) {
       setArchived((prev) => {
         if (prev.some((item) => item.sessionId === session.sessionId)) return prev;
@@ -896,12 +905,8 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   };
 
   const closeMenu = useCallback(() => {
-    if (menuOpenRef.current === 'chats') {
-      historyRef.current?.focus();
-    } else {
-      const selector = menuOpenRef.current === 'model' ? '[data-uistack-model]' : '[data-uistack-plus]';
-      rootRef.current?.querySelector<HTMLButtonElement>(selector)?.focus();
-    }
+    const selector = menuOpenRef.current === 'model' ? '[data-uistack-model]' : '[data-uistack-plus]';
+    rootRef.current?.querySelector<HTMLButtonElement>(selector)?.focus();
     setMenu(null);
   }, []);
 
@@ -921,7 +926,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
 
   // Build docked decision items: human takeover first, then waiting read reviews (never blind-approve)
   const pausedStep = useMemo(
-    () => displayedSteps.find((s) => s.status === 'paused_human') ?? null,
+    () => displayedSteps.findLast(s => !s.principalId && s.status === 'paused_human') ?? null,
     [displayedSteps],
   );
 
@@ -952,9 +957,9 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
 
       items.push({
         id: `takeover:${session.sessionId}:${session.pauseReason ?? ''}`,
-        badge: session.demoResultPending ? tr('等待确认', 'Confirm') : tr('需要你接管', 'Take over'),
-        icon: <Hand size={14} />,
-        taskLabel: session.actor || activeModel.name,
+        badge: session.demoResultPending ? tr('等待确认', 'Confirm')
+          : pausedStep?.checkpointStale ? tr('页面已更新', 'Page changed') : tr('请在网页中完成确认', 'Confirm on the page'),
+        icon: <ChatIcon name={pausedStep?.checkpointStale ? 'Refresh' : 'Takeover'} />,
         question: pauseQuestion,
         facts: facts.length > 0 ? facts : undefined,
         options: [
@@ -976,25 +981,22 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
             onSelect: handleStop,
           },
         ],
-        onCustomReply: (text) => {
-          handleStop();
-          dispatchPrompt(text);
-        },
-        customPlaceholder: tr('或改用新指令…', 'Or give a new instruction…'),
       });
     }
 
     for (const req of pendingReadRequests) {
       items.push({
         id: `read:${req.requestId}`,
-        badge: tr('读取请求', 'Read request'),
-        icon: <ShieldCheck size={14} />,
-        taskLabel: req.clientLabel,
-        question: tr(
-          `${req.clientLabel} 请求查看「${req.pageTitle}」的脱敏内容`,
-          `${req.clientLabel} requested a redacted snapshot of "${req.pageTitle}"`,
-        ),
-        facts: [{ label: tr('目的', 'Purpose'), value: req.reason }],
+        badge: tr('允许读取这条记录吗？', 'Allow this read?'),
+        icon: <ChatIcon name="Pending" />,
+        question: tr('你可以先查看具体字段。拒绝后不会发送页面内容。', 'Check the exact fields first. Reject to share nothing.'),
+        facts: [
+          { label: tr('申请方', 'Client'), value: req.clientLabel },
+          { label: tr('页面', 'Page'), value: req.pageTitle },
+          { label: tr('目的', 'Purpose'), value: req.reason },
+          { label: tr('范围', 'Scope'), value: req.fields === undefined ? tr('脱敏预览 · 仅限本次', 'Redacted · once')
+            : tr(req.fields + ' 个脱敏字段 · 仅限本次', req.fields + ' redacted fields · once') },
+        ],
         options: [
           {
             id: 'review',
@@ -1070,7 +1072,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
       setDockFlash((n) => n + 1);
       window.requestAnimationFrame(() => {
         dockRef.current
-          ?.querySelector<HTMLElement>('[role="option"][tabindex="0"]')
+          ?.querySelector<HTMLElement>('.chat-buttons button')
           ?.focus({ preventScroll: true });
       });
     },
@@ -1148,32 +1150,22 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   }, [displayedMessages]);
 
   const threadMenuItems = useMemo(() => {
-    const liveDraft = draftByThread.live?.trim();
-    const liveNote = isRunning
-      ? tr('执行中…', 'Running…')
-      : queue.length > 0
-        ? tr(`${queue.length} 条排队`, `${queue.length} queued`)
-        : liveDraft
-          ? tr(`草稿：${liveDraft.slice(0, 20)}`, `Draft: ${liveDraft.slice(0, 20)}`)
-          : session.messages.length > 0
-            ? session.messages[session.messages.length - 1]!.text.slice(0, 32)
-            : tr('当前隔离网页会话', 'Current isolated page session');
-    return [
-      { id: 'live', icon: <MessageSquare size={15} />, name: liveTitle, note: liveNote, deletable: false },
-      ...archived.map((item) => {
-        const d = draftByThread[item.id]?.trim();
-        return {
-          id: item.id,
-          icon: <History size={15} />,
-          name: item.title,
-          note: d
-            ? tr(`草稿：${d.slice(0, 20)}`, `Draft: ${d.slice(0, 20)}`)
-            : tr(`历史 · ${formatShortTime(item.savedAt)}`, `Past · ${formatShortTime(item.savedAt)}`),
-          deletable: true,
-        };
-      }),
+    const entries = [
+      { id: 'live', name: liveTitle, savedAt: session.messages.at(-1)?.timestamp, deletable: false },
+      ...archived.map(({ id, title, savedAt }) => ({ id, name: title, savedAt, deletable: true })),
     ];
-  }, [isRunning, queue.length, draftByThread, session.messages, liveTitle, archived, tr]);
+    const today = new Date();
+    const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+    return entries.map(item => {
+      const date = item.savedAt ? new Date(item.savedAt) : today;
+      const age = (day(today) - day(date)) / 86400000;
+      return { ...item, icon: <ChatIcon name="Chat" />,
+        group: age <= 0 ? tr('今天', 'Today') : age === 1 ? tr('昨天', 'Yesterday')
+          : age < 7 ? tr('过去 7 天', 'Past 7 days') : tr('更早', 'Earlier'),
+        trailing: <time>{item.savedAt ? age < 2 ? formatShortTime(item.savedAt)
+          : date.toLocaleDateString(isEn ? 'en' : 'zh-CN', { month: 'short', day: 'numeric' }) : tr('当前', 'Live')}</time> };
+    });
+  }, [session.messages, liveTitle, archived, tr, isEn]);
 
   const findPrecedingUserIdx = (index: number): number | null => {
     for (let i = index - 1; i >= 0; i -= 1) {
@@ -1202,25 +1194,26 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
       const rawUrl = step.url?.trim();
       if (!rawUrl || seen.has(rawUrl)) continue;
       seen.add(rawUrl);
-      const matchedTab = realTabs.find((tab) => tab.url === rawUrl) ?? null;
+      const matchedTab = realTabs.find(tab => tab.url === rawUrl && (!step.tabId || tab.id === step.tabId));
+      if (!matchedTab && !/^https?:/i.test(rawUrl)) continue;
       sources.push({
         id: `src:${rawUrl}`,
-        title: matchedTab?.title || step.title || domainOfUrl(rawUrl),
-        domain: domainOfUrl(rawUrl),
+        title: matchedTab?.title || chatStepTitle(step, isEn) || domainOfUrl(rawUrl),
+        domain: rawUrl.startsWith('file:') ? tr('内置示例', 'Built-in example') : domainOfUrl(rawUrl),
         tabId: matchedTab?.id,
         url: rawUrl,
         quote: matchedTab ? quote : undefined,
       });
     }
 
-    if (shouldShowCitation(msg) && citationTabId) {
+    if (!sources.length && isViewingLive && assistantIdx === displayedMessages.length - 1 && shouldShowCitation(msg) && citationTabId) {
       const matchedTab = realTabs.find((tab) => tab.id === citationTabId) ?? null;
       const tabUrl = matchedTab?.url ?? '';
-      if (!tabUrl || !seen.has(tabUrl)) {
+      if (tabUrl && !seen.has(tabUrl)) {
         sources.push({
           id: `tab:${citationTabId}`,
           title: citationTitle,
-          domain: tabUrl ? domainOfUrl(tabUrl) : tr('当前标签页', 'Active tab'),
+          domain: tabUrl.startsWith('file:') ? tr('内置示例', 'Built-in example') : domainOfUrl(tabUrl),
           tabId: citationTabId,
           url: tabUrl || undefined,
           quote,
@@ -1239,9 +1232,9 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
     }
   };
 
-  const citationTabId = activeTab && !activeTab.isNewTab ? activeTab.id : session.activeTabId;
+  const citationTabId = session.activeTabId;
   const citationTitle =
-    activeTab && !activeTab.isNewTab ? activeTab.title : tr('当前网页', 'Current page');
+    realTabs.find(tab => tab.id === citationTabId)?.title ?? tr('当前网页', 'Current page');
 
   const showJumpPill = !editingMsgId && !following && scrollDist > 100;
   const newLinesLabel =
@@ -1259,31 +1252,41 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
         isEn={isEn}
         onOpenActivity={isViewingLive && steps.some(step => step.action !== 'reply') ? onOpenCollabTab : undefined}
       />
-      {retryPrompt && isViewingLive && !isRunning && !isPausedHuman &&
-        steps.some((step) => step.status === 'failed' || step.status === 'blocked') && (
-          <button
-            type="button"
-            className="uistack-msg-action-btn"
-            disabled={frozen}
-            onClick={() => dispatchPrompt(retryPrompt)}
-          >
-            <RotateCcw size={13} />{tr('重试', 'Retry')}
-          </button>
+      {retryPrompt && isViewingLive && !isRunning && !locked &&
+        steps === groupedSteps.byUserMsgIdx.get(displayedMessages.findLastIndex(m => m.role === 'user')) &&
+        steps.at(-1)?.status === 'failed' && !steps.at(-1)?.humanOnly && (
+          <section className="chat-box">
+            <h3><ChatIcon name="Error" />{tr('任务未完成', 'Task incomplete')}</h3>
+            <p>{steps.at(-1)?.detail || steps.at(-1)?.title}</p>
+            <div className="chat-buttons">
+              <button onClick={() => dispatchPrompt(retryPrompt)}>{tr('重试原指令', 'Retry prompt')}</button>
+              <button onClick={() => {
+                setAttachedTabForThread(null);
+                setDraft(tr('查看当前页面和可操作控件', 'Inspect this page and its controls'));
+                textareaRef.current?.focus();
+              }}>{tr('根据当前页继续', 'Use current page')}</button>
+            </div>
+          </section>
         )}
     </div>
   );
 
-  const toolsOpen = menu !== null && menu !== 'model' && menu !== 'chats';
+  const toolsOpen = menu !== null && menu !== 'model';
   const tools: ChatChoice[] = [];
   if (menu === 'plus') {
-    if (realTabs.length) {
-      tools.push({
-        id: 'tabs', name: tr('附加网页', 'Attach page'), icon: <Globe size={16} />,
-        note: attachedTab?.title, trailing: <ChevronRight size={14} />,
-      });
-    }
+    tools.push(
+      { id: 'current', name: tr('添加当前网页', 'Add current page'), icon: <ChatIcon name="Globe" />,
+        disabled: !activeTab || activeTab.isNewTab, trailing: <span className="chat-picker-hint">⌘ ⇧ A</span> },
+      { id: 'tabs', name: tr('选择打开的标签页', 'Choose an open tab'), icon: <ChatIcon name="Tabs" />,
+        disabled: !realTabs.length, trailing: <ChatIcon name="Right" /> },
+      { id: 'model', name: tr('选择模型', 'Select model'), icon: <ChatIcon name="Settings" />,
+        divider: true, trailing: <ChatIcon name="Right" /> },
+      { id: 'sample', name: tr('试试报错示例', 'Try sample error'), icon: <ChatIcon name="Sample" />, disabled: isRunning },
+      { id: 'new-chat', divider: true, name: tr('新建对话', 'New chat'), icon: <ChatIcon name="SquarePen" />, disabled: isRunning },
+      { id: 'chats', name: tr('历史对话', 'Chat history'), icon: <ChatIcon name="History" />, trailing: <ChatIcon name="Right" />, disabled: isRunning },
+    );
     tools.push({
-      id: 'assistant', name: tr('选择助手', 'Choose assistant'), icon: <Sparkles size={16} />,
+      id: 'assistant', divider: true, name: tr('选择助手', 'Choose assistant'), icon: <Sparkles size={16} />,
       trailing: <span className="chat-picker-hint">{isEn ? activeAssistant.nameEn : activeAssistant.nameZh}<ChevronRight size={14} /></span>,
     });
     if (isViewingLive && !isRunning) {
@@ -1313,75 +1316,34 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
   }
 
   const showWelcome =
-    isViewingLive && !isRunning && !isPausedHuman && !frozen &&
+    isViewingLive && !denial && !isRunning && !locked &&
     !displayedMessages.length && !groupedSteps.leadingSteps.length && !pendingReadRequests.length && !queue.length;
   const page = attachedTab ?? (activeTab?.isNewTab ? null : activeTab);
-  const starters = page
-    ? isModelConfigured
-      ? [
-          { icon: FileText, label: tr('总结此页', 'Summarize'), prompt: tr('请总结当前网页的关键内容。', 'Summarize the key points on this page.') },
-          { icon: ListFilter, label: tr('提取要点', 'Key facts'), prompt: tr('请从当前网页提取关键事实和数据，整理成表格。', 'Extract key facts and figures from this page into a table.') },
-        ]
-      : [
-          { icon: ScanLine, label: tr('查看页面', 'Inspect page'), prompt: tr('查看当前页面和可操作控件', 'Inspect this page and its controls') },
-          { icon: ChevronDown, label: tr('向下滚动', 'Scroll down'), prompt: tr('向下滚动', 'Scroll down') },
-        ]
-    : [
-        { icon: Globe, label: tr('打开网页', 'Open page'), prompt: tr('打开 ', 'Open ') },
-        { icon: ScanLine, label: tr('试试报错示例', 'Try sample'), prompt: tr('打开示例报错页并排查原因', 'Open the sample error page and inspect the issue') },
-      ];
+  const idle = showWelcome && !draft && !attachedTab && !menu && !voiceState;
+  const runningStep = displayedSteps.findLast(s => !s.principalId && s.status === 'running' && s.action !== 'reply');
+  const stopped = isViewingLive && !locked && session.status === 'stopped' && lastUserPrompt &&
+    displayedSteps.findLast(step => !step.principalId)?.status !== 'failed';
+  const fillDraft = (prompt: string) => {
+    setDraft(prompt);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  useEffect(() => {
+    if (locked || !activeTab || activeTab.isNewTab) return;
+    const attach = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || !e.shiftKey || e.code !== 'KeyA' || rootRef.current?.closest('[inert]')) return;
+      e.preventDefault();
+      setAttachedTabForThread(activeTab.id);
+      setMenu(null);
+      textareaRef.current?.focus();
+    };
+    window.addEventListener('keydown', attach);
+    return () => window.removeEventListener('keydown', attach);
+  }, [locked, activeTab, setAttachedTabForThread]);
 
   return (
     <section ref={rootRef} aria-label={currentTitle} className="uistack-chat-root">
-      {toolbar && createPortal(
-        <>
-          <button
-            type="button"
-            ref={historyRef}
-            data-uistack-chats
-            aria-haspopup="dialog"
-            aria-expanded={menu === 'chats'}
-            aria-label={tr('历史对话', 'Chat history')}
-            title={tr('历史对话', 'Chat history')}
-            className="icon-btn"
-            onClick={() => setMenu((m) => (m === 'chats' ? null : 'chats'))}
-          >
-            <History size={16} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={tr('新建对话', 'New chat')}
-            title={tr('新建对话', 'New chat')}
-            onClick={() => {
-              handleNewChat();
-              window.requestAnimationFrame(() => textareaRef.current?.focus());
-            }}
-          >
-            <SquarePen size={15} />
-          </button>
-        </>,
-        toolbar,
-      )}
-      <div className="uistack-chat-shell" data-welcome={showWelcome}>
-        {menu === 'chats' && (
-          <ChatPicker
-            label={tr('历史对话', 'Chat history')}
-            searchLabel={archived.length ? tr('搜索对话', 'Search chats') : undefined}
-            triggerSelector="[data-uistack-chats]"
-            items={threadMenuItems}
-            value={viewingThreadId}
-            onDelete={handleDeleteArchived}
-            deleteLabel={tr('删除此对话', 'Delete conversation')}
-            onClose={closeMenu}
-            onPick={(id) => {
-              setViewingThreadId(id);
-              setFollow(true);
-              closeMenu();
-            }}
-            className="is-below"
-          />
-        )}
+      <div className="uistack-chat-shell" data-welcome={showWelcome} data-idle={idle} data-locked={locked}>
 
         {currentArchived && (
           <div className="uistack-archive-banner">
@@ -1524,7 +1486,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                               >
                                 {isUserCopied ? <Check size={11.5} /> : <Copy size={11.5} />}
                               </button>
-                              {isViewingLive && onEditAndResend && !isRunning && (
+                              {isViewingLive && onEditAndResend && !locked && !isRunning && (
                                 <button
                                   type="button"
                                   className="uistack-msg-action-btn"
@@ -1539,7 +1501,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                                   <Pencil size={11.5} />
                                 </button>
                               )}
-                              {isViewingLive && onDeleteMessage && !isRunning && (
+                              {isViewingLive && onDeleteMessage && !locked && !isRunning && (
                                 <ChatDeleteButton
                                   className="uistack-msg-action-btn"
                                   label={tr('删除消息', 'Delete message')}
@@ -1620,7 +1582,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                         title={isCopied ? tr('已复制', 'Copied') : tr('复制', 'Copy')}
                         onClick={() => handleCopy(msg.id, msg.text)}
                       >
-                        {isCopied ? <Check size={12} /> : <Copy size={12} />}
+                        {isCopied ? <Check size={12} /> : <ChatIcon name="Copy" />}
                       </button>
                       {isViewingLive && onOpenModelSettings && /HTTP 401|HTTP 403|API Key/i.test(msg.text) && (
                         <button
@@ -1633,7 +1595,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                           <span>{tr('更新 API Key', 'Update API Key')}</span>
                         </button>
                       )}
-                      {isViewingLive && retryPrompt && !isRunning && (
+                      {isViewingLive && retryPrompt && !locked && !isRunning && (
                         <button
                           type="button"
                           className="uistack-msg-action-btn"
@@ -1651,17 +1613,39 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                             }
                           }}
                         >
-                          <RotateCcw size={11.5} />
+                          <ChatIcon name="Retry" />
                         </button>
                       )}
-                      {isViewingLive && onDeleteMessage && !isRunning && (
-                        <ChatDeleteButton
-                          className="uistack-msg-action-btn"
-                          label={tr('删除回复', 'Delete reply')}
-                          onDelete={() => onDeleteMessage(msg.id)}
-                        />
+                      {isViewingLive && onDeleteMessage && !locked && !isRunning && (
+                        <>
+                          <button className="uistack-msg-action-btn" aria-expanded={moreId === msg.id}
+                            aria-label={tr('更多操作', 'More actions')}
+                            onClick={() => setMoreId(moreId === msg.id ? null : msg.id)}>
+                            <ChatIcon name="More" />
+                          </button>
+                          {moreId === msg.id && <>
+                            {onExportMarkdown && <button className="uistack-msg-action-btn" onClick={handleExportMarkdown}>
+                              {tr('导出对话', 'Export chat')}
+                            </button>}
+                            <ChatDeleteButton className="uistack-msg-action-btn" label={tr('删除回复', 'Delete reply')}
+                              onDelete={() => onDeleteMessage(msg.id)} />
+                          </>}
+                        </>
                       )}
                     </div>
+                    {isViewingLive && !locked && !isRunning && idx === displayedMessages.length - 1 &&
+                      replySources.length > 0 && !draft && (
+                      <div className="chat-suggestions">
+                        <button onClick={() => fillDraft(isModelConfigured
+                          ? tr('再补一份回归测试清单。', 'Generate a regression checklist.')
+                          : tr('查看当前页面和可操作控件', 'Inspect this page and its controls'))}>
+                          <ChatIcon name="List" />{isModelConfigured ? tr('生成回归清单', 'Test checklist') : tr('查看页面控件', 'Inspect controls')}
+                        </button>
+                        <button onClick={() => handleSelectCitationSource(replySources[0]!)}>
+                          <ChatIcon name="Open" />{tr('查看来源', 'View source')}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1691,12 +1675,24 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                     )}
                   </div>
                 ) : (
-                  !hasRunningStep && (
-                    <div className="intra-thinking-state" role="status" aria-live="polite">
-                      <span className="intra-thinking-state__label">{tr('思考中…', 'Thinking…')}</span>
-                    </div>
-                  )
+                  <div className="chat-live" role="status">
+                    <ChatIcon name="Think" />{runningStep ? chatStepTitle(runningStep, isEn) : tr('正在思考…', 'Thinking…')}
+                    {onTakeOver && runningStep && <button onClick={onTakeOver}>
+                      <ChatIcon name="Hand" />{tr('接管', 'Take over')}
+                    </button>}
+                  </div>
                 ))}
+              {stopped && <section className="chat-box">
+                <h3><ChatIcon name="Stop" />{tr('已停止任务', 'Task stopped')}</h3>
+                <p>{tr('已完成的操作会保留。可以编辑原指令后再发送。', 'Completed steps are kept. Edit the prompt to try again.')}</p>
+                <button onClick={() => fillDraft(lastUserPrompt!)}><ChatIcon name="Pencil" />{tr('编辑原指令', 'Edit prompt')}</button>
+              </section>}
+              {isViewingLive && denial && !locked && <section className="chat-box" role="status">
+                <h3><ChatIcon name="Verified" />{tr('已拒绝读取', 'Read denied')}</h3>
+                <p>{denial.client}{tr(' 未收到此次请求的任何字段。', ' received no fields for this request.')}</p>
+                <dl><dt>{tr('已发送', 'Sent')}</dt><dd>0{denial.fields !== undefined && ' / ' + denial.fields}{tr(' 个字段', ' fields')}</dd></dl>
+                <button disabled={isRunning} onClick={handleNewChat}><ChatIcon name="New" />{tr('新建对话', 'New chat')}</button>
+              </section>}
             </div>
           </div>
 
@@ -1714,21 +1710,6 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
         {showWelcome && (
           <div className="uistack-chat-empty">
             <h2>{tr('有什么可以帮你？', 'How can I help?')}</h2>
-            <div className="chat-starters">
-              {starters.map(({ icon: Icon, label, prompt }) => (
-                <button
-                  type="button"
-                  key={label}
-                  disabled={!!draft || voiceState?.status === 'recording'}
-                  onClick={() => {
-                    setDraft(prompt);
-                    window.requestAnimationFrame(() => textareaRef.current?.focus());
-                  }}
-                >
-                  <Icon size={14} />{label}
-                </button>
-              ))}
-            </div>
           </div>
         )}
 
@@ -1736,7 +1717,11 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
         <div className="uistack-composer-dock">
           {/* Docked Decision Card (takeover / login wall / read review) */}
           <div className="chat-pending">
-            <ThreadDockSlot
+            {frozen ? <section className="chat-box" role="status">
+              <h3><ChatIcon name="Freeze" />{tr('已暂停全部 AI 访问', 'All AI access paused')}</h3>
+              <p>{tr('所有助手都无法继续读取或操作网页。恢复访问后，已停止的任务不会自动重发。', 'Agents cannot read or control pages. Stopped tasks will not restart automatically.')}</p>
+              <button className="chat-primary" onClick={onResumeAccess}><ChatIcon name="Resume" />{tr('恢复 AI 访问', 'Resume AI access')}</button>
+            </section> : review || <ThreadDockSlot
               decisions={dockDecisions}
               activeIndex={dockIndex}
               folded={dockFolded}
@@ -1752,9 +1737,9 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                 window.requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
               }}
               onShow={showDockDecision}
-            />
+            />}
 
-            <ThreadQueuedFollowUps
+            {!locked && isViewingLive && <ThreadQueuedFollowUps
               items={queue}
               pausedReason={queuePausedReason}
               runningLabel={tr(
@@ -1777,32 +1762,37 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
               }}
               onMove={handleMoveQueueItem}
               onResume={handleResumeQueue}
-            />
+            />}
+            {isViewingLive && !locked && isRunning && runningStep && !queue.length && (
+              <div className="chat-between chat-hint">{tr('可随时补充指令', 'Add instructions anytime')}
+                <button className="chat-link" onClick={() => draft.trim() ? handleQueue() : textareaRef.current?.focus()}>
+                  {tr('添加追问', 'Add follow-up')}
+                </button>
+              </div>
+            )}
           </div>
           <div className="chat-composer-anchor">
             {menu === 'model' && (
               <ChatPicker
                 label={tr('选择模型', 'Select model')}
                 triggerSelector="[data-uistack-model]"
-                items={models.map((m) => {
-                  const b = resolveAgentBrand(m.name);
-                  return {
-                    id: m.id,
-                    icon: (
-                      <span className="uistack-menu-brand" style={{ color: b.color }}>
-                        {b.logo}
-                      </span>
-                    ),
-                    name: m.name,
-                    note: m.description || m.badge || tr('本地运行时', 'Local runtime'),
-                  };
-                })}
+                items={allModels ? models.map(m => ({
+                  id: m.id, icon: <ChatIcon name={m.id === 'fixture' ? 'Offline' : 'Ai'} />,
+                  name: m.name, note: m.description || m.badge,
+                })) : [
+                  { id: 'fixture', name: tr('离线模式', 'Offline'), icon: <ChatIcon name="Offline" />,
+                    note: tr('本地查看网页，不调用外部模型', 'Inspect locally without external models') },
+                  { id: activeModel.id === 'fixture' ? 'providers' : activeModel.id, icon: <ChatIcon name="Ai" />,
+                    name: activeModel.id === 'fixture' ? 'Intra AI' : activeModel.name,
+                    note: tr('选择模型服务，或使用已配置的模型', 'Choose a provider or use a configured model') },
+                ]}
+                onBack={allModels ? () => setAllModels(false) : undefined}
                 value={selectedModelId}
                 footerAction={
                   onOpenModelSettings
                     ? {
-                        label: tr('模型与 API 设置', 'Model & API settings'),
-                        icon: <Settings size={15} />,
+                        label: tr('管理模型', 'Manage models'),
+                        icon: <ChatIcon name="Settings" />,
                         onClick: () => {
                           setMenu(null);
                           onOpenModelSettings();
@@ -1812,16 +1802,35 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                 }
                 onClose={closeMenu}
                 onPick={(id) => {
-                  onSelectModel(id);
-                  const chosen = models.find((m) => m.id === id);
-                  if (chosen) {
-                    setAnnouncement(
-                      tr(`已切换模型为 ${chosen.name}`, `Switched model to ${chosen.name}`),
-                    );
+                  if (id === 'providers' || (id !== 'fixture' && !allModels)) {
+                    setAllModels(true);
+                    return;
                   }
+                  onSelectModel(id);
                   closeMenu();
                 }}
-                className="is-above"
+                className="is-above chat-model"
+              />
+            )}
+
+            {menu === 'chats' && (
+              <ChatPicker
+                label={tr('历史对话', 'Chat history')}
+                searchLabel={tr('搜索对话', 'Search chats')}
+                footerAction={!isRunning ? { label: tr('新建对话', 'New chat'), icon: <ChatIcon name="New" />, onClick: handleNewChat } : undefined}
+                triggerSelector="[data-uistack-plus]"
+                onBack={() => setMenu('plus')}
+                items={threadMenuItems}
+                value={viewingThreadId}
+                onDelete={handleDeleteArchived}
+                deleteLabel={tr('删除此对话', 'Delete conversation')}
+                onClose={closeMenu}
+                onPick={(id) => {
+                  setViewingThreadId(id);
+                  setFollow(true);
+                  closeMenu();
+                }}
+                className="is-above chat-history"
               />
             )}
 
@@ -1829,15 +1838,28 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
               <ChatPicker
                 label={tr('工具', 'Tools')}
                 triggerSelector="[data-uistack-plus]"
-                className="is-above"
+                className="is-above chat-plus"
                 items={tools}
                 onClose={closeMenu}
                 onPick={id => {
-                  if (id === 'tabs' || id === 'assistant' || id === 'commands') {
+                  if (id === 'model' || id === 'tabs' || id === 'assistant' || id === 'commands' || id === 'chats') {
                     setMenu(id);
                     return;
                   }
                   closeMenu();
+                  if (id === 'new-chat') {
+                    handleNewChat();
+                    window.requestAnimationFrame(() => textareaRef.current?.focus());
+                    return;
+                  }
+                  if (id === 'current' && activeTab && !activeTab.isNewTab) {
+                    setAttachedTabForThread(activeTab.id);
+                    textareaRef.current?.focus();
+                  }
+                  if (id === 'sample') {
+                    setAttachedTabForThread(null);
+                    fillDraft(tr('打开示例报错页并排查原因，给出修复建议。', 'Open the sample error page and suggest a fix.'));
+                  }
                   if (id === 'refs') onToggleRefOverlay?.();
                   if (id === 'clear') onInsertContextDivider?.();
                   if (id === 'export') handleExportMarkdown();
@@ -1952,66 +1974,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
               </div>
             )}
 
-            <div className={`intra-composer-shell ${frozen ? 'is-disabled' : ''}`}>
-              {isViewingLive &&
-                (isRunning ||
-                  (session.status === 'stopped' &&
-                    dismissedStoppedId !== session.sessionId &&
-                    Boolean(lastUserPrompt) &&
-                    !isPausedHuman &&
-                    dockDecisions.length === 0)) && (
-                  <div className={`intra-run-strip ${isRunning ? 'is-running' : 'is-stopped'}`}>
-                    <div className="intra-run-strip__left">
-                      <span className="intra-run-strip__dot" aria-hidden="true" />
-                      <span className="intra-run-strip__label">
-                        {isRunning
-                          ? (() => {
-                              const startMs = session.startedAt ? Date.parse(session.startedAt) : NaN;
-                              const sec = Number.isFinite(startMs)
-                                ? Math.max(0, Math.floor((now - startMs) / 1000))
-                                : 0;
-                              const mm = Math.floor(sec / 60);
-                              const ss = String(sec % 60).padStart(2, '0');
-                              return tr(`运行中 · ${mm}:${ss}`, `Running · ${mm}:${ss}`);
-                            })()
-                          : tr('已停止', 'Stopped')}
-                      </span>
-                    </div>
-                    <div className="intra-run-strip__actions">
-                      {isRunning && onTakeOver && (
-                        <button
-                          type="button"
-                          className="intra-run-strip__btn"
-                          onClick={onTakeOver}
-                        >
-                          <Hand size={11} />
-                          <span>{tr('接管', 'Take over')}</span>
-                        </button>
-                      )}
-                      {!isRunning && session.status === 'stopped' && lastUserPrompt && (
-                        <>
-                          <button
-                            type="button"
-                            className="intra-run-strip__btn is-primary"
-                            onClick={() => dispatchPrompt(lastUserPrompt)}
-                          >
-                            <RotateCcw size={11} />
-                            <span>{tr('重试', 'Retry')}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="intra-run-strip__btn is-icon"
-                            aria-label={tr('关闭提示', 'Dismiss')}
-                            onClick={() => setDismissedStoppedId(session.sessionId)}
-                          >
-                            <X size={11.5} />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                )}
-
+            <div className={`intra-composer-shell ${locked ? 'is-disabled' : ''}`}>
               <div
                 className="uistack-composer-card"
                 onMouseDown={(e) => {
@@ -2025,7 +1988,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                   <div className="intra-attach-tray">
                     {attachedTab && (
                       <span className="intra-attach-chip">
-                        <Globe size={11} aria-hidden="true" />
+                        <ChatIcon name="Page" />
                         <span className="intra-attach-chip__label" title={attachedTab.title}>
                           {attachedTab.title}
                         </span>
@@ -2035,7 +1998,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                           aria-label={tr('移除附加网页', 'Remove attached tab')}
                           onClick={() => setAttachedTabForThread(null)}
                         >
-                          <X size={10.5} />
+                          <ChatIcon name="Remove" />
                         </button>
                       </span>
                     )}
@@ -2127,18 +2090,11 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                       aria-autocomplete="list"
                       aria-description={page?.title}
                       value={draft}
-                      disabled={frozen}
-                      placeholder={
-                        frozen
-                          ? tr('已暂停所有 AI 访问', 'AI access paused')
-                          : isRunning
-                            ? onSteer
-                              ? tr('调整下一步…', 'Guide the next step…')
-                              : tr('添加追问…', 'Queue a follow-up…')
-                            : page
-                              ? tr('询问这个网页…', 'Ask about this page…')
-                              : tr('输入问题或任务…', 'Ask anything…')
-                      }
+                      disabled={locked}
+                      placeholder={frozen ? tr('AI 访问已暂停', 'AI access paused')
+                        : locked ? tr('请先处理上方请求', 'Resolve the request above')
+                        : isRunning ? tr('调整下一步，或添加追问…', 'Guide the next step or queue a follow-up…')
+                        : tr('输入问题或任务…', 'Ask anything…')}
                       onChange={(e) => {
                         setDraft(e.target.value);
                         setSlashIndex(0);
@@ -2210,14 +2166,15 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                       aria-label={tr('附加网页或快捷工具', 'Attach tab or tools')}
                       title={tr('附加网页、助手、快捷指令与 @N 标注', 'Attach tab, assistant, / commands & @N')}
                       className={`intra-plus-btn ${toolsOpen ? 'is-open' : ''}`}
-                      disabled={frozen}
+                      disabled={locked}
                       onClick={() => setMenu(toolsOpen ? null : 'plus')}
                     >
-                      <Plus size={18} strokeWidth={1.8} />
+                      <ChatIcon name={idle ? 'IdlePlus' : 'Plus'} />
                     </button>
 
                     <button
                       type="button"
+                      disabled={locked || isRunning}
                       data-uistack-model
                       aria-haspopup="dialog"
                       aria-expanded={menu === 'model'}
@@ -2229,10 +2186,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                       <span className="uistack-model-btn-label">
                         {activeModel.id === 'fixture' ? tr('离线模式', 'Offline') : activeModel.name}
                       </span>
-                      <ChevronDown
-                        size={12}
-                        className={`uistack-chat-chevron ${menu === 'model' ? 'is-open' : ''}`}
-                      />
+                      <ChatIcon name={idle ? 'IdleChevron' : 'Down'} />
                     </button>
                   </div>
 
@@ -2294,78 +2248,37 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
                         );
                       })()}
 
-                    {speechSupported && !frozen && !isRunning && voiceState?.status !== 'recording' && (
+                    {!locked && !isRunning && voiceState?.status !== 'recording' && (
                       <button
                         type="button"
+                        disabled={!speechSupported}
                         className="intra-mic-btn"
                         aria-label={tr('语音输入', 'Voice input')}
-                        title={tr('语音输入到草稿', 'Dictate into draft')}
+                        title={speechSupported ? tr('语音输入到草稿', 'Dictate into draft') : tr('当前环境不支持语音输入', 'Dictation unavailable')}
                         onClick={startVoiceCapture}
                       >
-                        <Mic size={17} strokeWidth={1.8} />
+                        <ChatIcon name={idle ? 'IdleMic' : 'Mic'} />
                       </button>
                     )}
 
-                    {isRunning && (
-                      <button
-                        type="button"
-                        className="uistack-stop-btn"
-                        aria-label={tr('停止执行', 'Stop')}
-                        title={tr('停止执行 (Esc)', 'Stop (Esc)')}
-                        onClick={handleStop}
-                      >
+                    {isRunning ? <>
+                      {!locked && <>
+                      <button className="uistack-queue-btn" disabled={!draft.trim()} onClick={handleQueue}
+                        aria-label={tr('加入排队', 'Queue')} title={tr('完成后发送 (⌥Enter)', 'Queue (⌥Enter)')}>
+                        {tr('排队', 'Queue')}
+                      </button>
+                      {onSteer && draft.trim() && <button className="uistack-steer-btn" onClick={handleSteer}>
+                        {tr('纠偏', 'Steer')}
+                      </button>}
+                      </>}
+                      <button className="uistack-stop-btn" aria-label={tr('停止执行', 'Stop')}
+                        title={tr('停止执行 (Esc)', 'Stop (Esc)')} onClick={handleStop}>
                         <Square size={10} fill="currentColor" />
                       </button>
-                    )}
-
-                    {isRunning && draft.trim().length > 0 ? (
-                      onSteer ? (
-                        <>
-                          <button
-                            type="button"
-                            className="uistack-queue-btn"
-                            aria-label={tr('加入排队', 'Queue')}
-                            title={tr('完成后再发送 (⌥Enter)', 'Queue for after this run (⌥Enter)')}
-                            disabled={frozen}
-                            onClick={handleQueue}
-                          >
-                            {tr('排队', 'Queue')}
-                          </button>
-                          <button
-                            type="button"
-                            className="uistack-steer-btn"
-                            aria-label={tr('即时纠偏', 'Steer now')}
-                            title={tr('立即发给下一步 (Enter)', 'Redirect next turn (Enter)')}
-                            disabled={frozen}
-                            onClick={handleSteer}
-                          >
-                            {tr('纠偏', 'Steer')}
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="uistack-send-btn"
-                          aria-label={tr('加入排队', 'Queue')}
-                          title={tr('加入追问队列 (⌥Enter)', 'Add to queue (⌥Enter)')}
-                          disabled={frozen}
-                          onClick={handleQueue}
-                        >
-                          <ArrowUp size={18} strokeWidth={2.3} />
-                        </button>
-                      )
-                    ) : !isRunning ? (
-                      <button
-                        type="button"
-                        className="uistack-send-btn"
-                        aria-label={tr('发送指令', 'Send')}
-                        title={tr('发送 (Enter)', 'Send (Enter)')}
-                        disabled={!draft.trim() || frozen}
-                        onClick={handleSubmit}
-                      >
-                        <ArrowUp size={18} strokeWidth={2.3} />
-                      </button>
-                    ) : null}
+                    </> : <button className="uistack-send-btn" aria-label={tr('发送指令', 'Send')}
+                      title={tr('发送 (Enter)', 'Send (Enter)')} disabled={!draft.trim() || locked} onClick={handleSubmit}>
+                      <ChatIcon name={idle ? 'Send' : 'Arrow'} />
+                    </button>}
                   </div>
                 </div>
               </div>
@@ -2373,7 +2286,7 @@ export const AgentChatComposerPanel: React.FC<AgentChatComposerPanelProps> = ({
           </div>
         </div>
         <div className="chat-safety-note">
-          <ShieldCheck size={12} />
+          <ChatIcon name={idle ? 'IdleShield' : 'Shield'} />
           {frozen
             ? tr('点击顶部暂停按钮可恢复访问', 'Resume access from the top bar')
             : tr('敏感操作需你亲自完成', 'Sensitive actions require your input')}

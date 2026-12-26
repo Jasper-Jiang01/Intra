@@ -5,6 +5,7 @@ import type { CandidatePreviewView, ClientScope } from '@intra/runtime';
 import type { AccessControlStateView, BrowserTabInfo } from '../../shared/ipc-types.ts';
 import { DEMO_CLIENT_ID } from '../../shared/ipc-types.ts';
 import { TabAssignmentSelect } from './TabAssignmentSelect';
+import { ChatIcon } from './ui/chat-icon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/components/ui/toaster';
@@ -15,6 +16,8 @@ export interface ApprovalPreviewDrawerProps {
   state: AccessControlStateView;
   tabs: BrowserTabInfo[];
   activeTabId: string | null;
+  onBack?: () => void;
+  onRejected?: (id: string, client: string, fields?: number) => void;
 }
 
 const REDACTED_TOKEN_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/g;
@@ -88,7 +91,10 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
   state,
   tabs,
   activeTabId,
+  onBack,
+  onRejected,
 }) => {
+  const [advanced, setAdvanced] = useState(false);
   const [editingFields, setEditingFields] = useState(false);
   const [livePreview, setLivePreview] = useState<CandidatePreviewView | null>(state.activePreview);
   const [busy, setBusy] = useState(false);
@@ -98,6 +104,10 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
   const { locale, t } = useI18n();
 
   const currentReq = state.waitingRequests[0];
+  const canApprove = !!(currentReq && !state.frozen && !currentReq.loginPaused &&
+    livePreview && livePreview.requestId === currentReq.requestId && livePreview.previewHash &&
+    livePreview.payload?.fieldItems.length && !livePreview.stale && !livePreview.extractionError &&
+    !livePreview.policyBlocked && !livePreview.authWallDetected);
   const isDemo = currentReq?.principalId === DEMO_CLIENT_ID;
   const realTabs = tabs.filter((t) => !t.isNewTab);
   const selectedTab = realTabs.find(
@@ -201,7 +211,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
   };
 
   const handleApproveOnce = async () => {
-    if (!currentReq || !livePreview || !livePreview.previewHash) return;
+    if (!canApprove || busy || !currentReq || !livePreview?.previewHash) return;
     setBusy(true);
     try {
       const res = await window.intra.accessControl.approveOnce(
@@ -233,19 +243,18 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
     if (livePreview?.tabId) {
       void window.intra.tabs.setAirlockOverlay(livePreview.tabId, 'clear');
     }
-    await window.intra.accessControl.rejectOrStop(currentReq.requestId, 'rejected');
+    const rejected = await window.intra.accessControl.rejectOrStop(currentReq.requestId, 'rejected');
+    if (!rejected) return;
+    onRejected?.(currentReq.requestId, currentReq.clientLabel, livePreview?.payload?.fieldItems.length);
     setEditingFields(false);
     toast(t('approval.rejectedToast'));
   };
 
   // Fast 3-second keyboard approval shortcuts (`⌘↩` approve once, `Esc` reject)
   useEffect(() => {
-    if (!currentReq) return;
+    if (!currentReq || onBack) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (busy) return;
-      const canApprove = Boolean(
-        livePreview?.payload?.fieldItems.length && !livePreview.stale && !livePreview.extractionError,
-      );
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && canApprove) {
         e.preventDefault();
         void handleApproveOnce();
@@ -260,7 +269,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentReq, livePreview, busy]);
+  }, [currentReq, livePreview, busy, onBack, canApprove]);
 
   if (
     state.pendingPairings.length === 0 &&
@@ -270,8 +279,54 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
     return null;
   }
 
+  // Keep the full review controls for warnings, sign-in, source changes and field editing.
+  const en = locale === 'en';
+  if (onBack && currentReq && !advanced && livePreview?.requestId === currentReq.requestId) {
+    if (livePreview.stale) return (
+      <section className="chat-box" role="alert">
+        <h3><ChatIcon name="Refresh" />{en ? 'Page changed' : '页面已更新'}</h3>
+        <p>{livePreview.staleReason || t('approval.staleDefaultReason')}</p>
+        <div className="chat-buttons">
+          <button disabled={busy} onClick={handleReject}>{en ? 'Reject' : '拒绝读取'}</button>
+          <button disabled={busy} onClick={() => handleRefreshPreview(livePreview.tabId)}>
+            {en ? 'Review again' : '重新查看页面'}
+          </button>
+        </div>
+        <button className="chat-link" onClick={onBack}>{en ? 'Back to request' : '返回申请详情'}</button>
+      </section>
+    );
+    const payload = livePreview.payload;
+    if (canApprove && payload && !payload.promptInjectionFlagged && !livePreview.suspiciousSpans?.length &&
+      !needsLoginAction && selectedTab && !payload.missingFields.length) return (
+      <section className="chat-box chat-review">
+        <h3><ChatIcon name="Verified" />{en ? 'Review before sending' : '核对发送内容'}
+          <small>{payload.fieldItems.length}{en ? ' fields' : ' 个字段'}</small>
+        </h3>
+        <p>{isDemo ? t('approval.demoBody') : en ? 'Send once to ' + currentReq.clientLabel : '发送给 ' + currentReq.clientLabel + ' · 仅本次有效'}</p>
+        <p>{selectedTab.title} · {getSpaceDisplayLabel(selectedTab.partition, t)}</p>
+        <dl>{payload.fieldItems.map(f => <React.Fragment key={f.key}>
+          <dt>{f.label}</dt><dd>{renderSanitizedTextWithPills(f.value)}</dd>
+        </React.Fragment>)}</dl>
+        <p className="chat-mask"><ChatIcon name="Mask" />{payload.excludedCategories.length
+          ? (en ? 'Excluded: ' : '已排除 ') + payload.excludedCategories.join(en ? ', ' : '、')
+          : en ? 'Only the fields above are included' : '仅包含以上字段'}</p>
+        <div className="chat-buttons">
+          <button disabled={busy} onClick={handleReject}>{en ? 'Reject' : '拒绝'}</button>
+          <button data-action="approve-once" disabled={busy} onClick={handleApproveOnce}>
+            {isDemo ? (en ? 'Confirm demo' : '确认本次演示') : en ? 'Send once' : '同意本次发送'}
+          </button>
+        </div>
+        <div className="chat-between">
+          <button className="chat-link" onClick={onBack}>{en ? 'Back to request' : '返回申请详情'}</button>
+          <button className="chat-link" onClick={() => setAdvanced(true)}>{t('approval.editFields')}</button>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {onBack && <button className="chat-link" onClick={onBack}>{en ? 'Back to request' : '返回申请详情'}</button>}
       {/* 1. Explicit First-Connection Client Pairing Prompt (`T13`) */}
       {state.pendingPairings.map((pair) => (
         <div
@@ -1132,12 +1187,7 @@ export const ApprovalPreviewDrawer: React.FC<ApprovalPreviewDrawerProps> = ({
             <Button
               size="sm"
               variant="primary"
-              disabled={
-                busy ||
-                !livePreview?.payload?.fieldItems.length ||
-                livePreview.stale ||
-                Boolean(livePreview.extractionError)
-              }
+              disabled={busy || !canApprove}
               data-action="approve-once"
               onClick={() => void handleApproveOnce()}
             >

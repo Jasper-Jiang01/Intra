@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { OfflineFixtureBrowserEngine } from '@intra/browser-engine';
 import { FixtureModelAdapter } from '@intra/models';
 import { PermissionGateway, type SecurityAlertEvent } from '@intra/permissions';
@@ -14,6 +14,32 @@ import {
 const T0 = 1_800_000_000_000;
 
 describe('Skydive-inspired zero-body Action State Graph', () => {
+  it.each([true, false])('limits file rewind to the exact bundled sample (match=%s)', async (match) => {
+    const url = 'file:///intra/fixture-error-dashboard-sanitized.html';
+    const engine = new OfflineFixtureBrowserEngine();
+    const navigate = vi.spyOn(engine, 'navigateControlled').mockImplementation(async (tabId, sanitizedUrl) =>
+      ({ tabId, sanitizedUrl, title: 'Fixture', documentVersion: '1' }));
+    const controller = new SafeBrowserAgentController({
+      permissions: new PermissionGateway(), getBrowserEngine: () => engine,
+      isFrozen: () => false, resolveStarterErrorUrl: () => url,
+    });
+    await controller.navigate('Intra AI', match ? url : url + '.different', 'tab_1');
+    const sample = controller.getState().steps.at(-1)!;
+    await controller.navigate('Intra AI', 'https://example.test/', 'tab_1');
+    navigate.mockClear();
+    const initial = controller.getState().headStepId;
+    const result = await controller.rewindToStep(sample.id);
+    if (match) {
+      expect(navigate).toHaveBeenCalledExactlyOnceWith('tab_1', url, { allowFile: true });
+      expect(result.steps.at(-1)?.parentId).toBe(sample.id);
+    } else {
+      expect(result.headStepId).toBe(initial);
+      expect(navigate).not.toHaveBeenCalled();
+    }
+    const external = { id: 'client', type: 'external_agent', ownerUserId: 'local' } as const;
+    await expect(controller.navigate(external, url, 'tab_1')).rejects.toMatchObject({ code: 'INVALID_URL' });
+  });
+
   it('fires repeat-same-action once per burst, respects the sliding window, and exempts scroll', () => {
     const graph = new ActionStateGraph();
     const base = { tabId: 't1', actorId: 'agent_a', from: 'fp_A', targetRef: '@3' } as const;

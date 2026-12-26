@@ -46,6 +46,22 @@ function hold<A extends unknown[], R>(fn: (...args: A) => Promise<R>) {
 describe('agent session ownership across asynchronous boundaries', () => {
   afterEach(() => { vi.useRealTimers(); });
 
+  it('measures each Chat action independently of previous turns and idle time', async () => {
+    vi.useFakeTimers();
+    const { session, engine } = fixture();
+    await session.runChatGoal('查看当前网页', 'a');
+    await vi.advanceTimersByTimeAsync(15_000);
+    const scroll = hold(engine.scrollPage.bind(engine));
+    engine.scrollPage = scroll.run;
+    const run = session.runChatGoal('向下滚动', 'a');
+    await scroll.started;
+    expect(session.getState().steps.at(-1)?.elapsedMs).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(420);
+    scroll.release();
+    const result = await run;
+    expect(result.steps.find(s => s.action === 'scroll')?.elapsedMs).toBe(420);
+  });
+
   it('disables steering on scripted runs and stops on freeze between steps', async () => {
     vi.useFakeTimers();
     let frozen = false;

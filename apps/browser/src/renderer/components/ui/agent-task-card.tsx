@@ -1,54 +1,10 @@
-import React, {
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-  type ReactNode,
-} from 'react';
-import {
-  Clock,
-  GitBranch,
-  Hand,
-  MoreHorizontal,
-  RotateCcw,
-  ShieldAlert,
-  ShieldCheck,
-} from 'lucide-react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { MoreHorizontal, RotateCcw } from 'lucide-react';
 import { formatDuration, useI18n } from '@/i18n/index.tsx';
-import { type TaskTrailSubstep } from '@/lib/agent-trail-model';
-
-export type TaskStatus = 'todo' | 'in-progress' | 'in-review' | 'done' | 'stopped';
-export type TaskSecurityState = 'safe' | 'paused' | 'blocked';
-
-export interface TaskSubtask {
-  id: string;
-  label: string;
-  done?: boolean;
-  working?: boolean;
-  interrupted?: boolean;
-  paused?: boolean;
-  blocked?: boolean;
-  declined?: boolean;
-  gate?: boolean;
-  durationMs?: number;
-  statusText?: string;
-  startedAtMs?: number;
-  detail?: string;
-  substeps?: TaskTrailSubstep[];
-  needsApprovalReview?: boolean;
-  attempt?: number;
-  agent?: string;
-  retry?: string;
-}
-
-export interface TaskAgentItem {
-  id: string;
-  name: string;
-  logo?: ReactNode;
-  color?: string;
-}
+import type { UnifiedTrailStep } from '@/lib/agent-trail-model';
+import type { CollaborationTask, Participant } from '@/lib/collaboration-tasks';
+import { resolveAgentBrand } from './agent-brand-logos';
+import { ActionIcon } from './action-icon';
 
 export interface TaskMenuItem {
   id: string;
@@ -57,26 +13,6 @@ export interface TaskMenuItem {
   onSelect: () => void;
 }
 
-export interface AgentTaskCardProps {
-  title: string;
-  icon?: ReactNode;
-  color?: string;
-  defaultOpen?: boolean;
-  fitContainer?: boolean;
-  status: TaskStatus;
-  securityState: TaskSecurityState;
-  runtime?: number;
-  headId?: string;
-  subtasks: TaskSubtask[];
-  agents: TaskAgentItem[];
-  menu?: TaskMenuItem[];
-  onRewind?: (subtask: TaskSubtask) => void;
-  onOpenApproval?: () => void;
-  onLocateEvidence?: (evidenceId: string) => void;
-  onOpenChatTab?: () => void;
-}
-
-const STACK = 3;
 const ROW = 30;
 const MAIN = 6;
 const LANE = 12;
@@ -85,11 +21,7 @@ const DEFAULT_RAIL_COLOR = '#83c7fe';
 type DotState = 'done' | 'live' | 'paused' | 'blocked' | 'declined' | 'gate' | 'todo';
 type RailRow = { state: DotState; lane: number; color: string };
 
-function okColor(c?: string): boolean {
-  return Boolean(c) && (typeof CSS === 'undefined' || CSS.supports('color', c!));
-}
-
-function getDotState(s: TaskSubtask): DotState {
+function getDotState(s: UnifiedTrailStep): DotState {
   if (s.declined) return 'declined';
   if (s.blocked) return 'blocked';
   if (s.paused) return 'paused';
@@ -272,435 +204,184 @@ function Rail({ rows }: { rows: RailRow[] }) {
   );
 }
 
-/**
- * Native Apache-2.0 Intra Orbital-Rail AgentTaskCard:
- * - Folded: crisp 2-line summary with tinted brand icon, gradient bar + %, safety status, runtime, stacked logos
- * - Open: SVG orbital vertical/forking rail aligned to 30px step rows, right-aligned 14px colored brand logos,
- *         hover「回退重跑」pill, fixed footer facts (安全状态 / 运行耗时) & colored agent chips
- */
-export function AgentTaskCard({
-  title,
-  icon,
-  color = '#0070D6',
-  defaultOpen = true,
-  fitContainer = false,
-  status,
-  securityState,
-  runtime,
-  headId,
-  subtasks,
-  agents,
-  menu = [],
-  onRewind,
-  onOpenApproval,
-  onLocateEvidence: _onLocateEvidence,
-  onOpenChatTab,
-}: AgentTaskCardProps) {
-  const { locale, t } = useI18n();
-  const isEn = locale === 'en';
-  const [open, setOpen] = useState(defaultOpen);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [announcement, setAnnouncement] = useState('');
+function Brand({ actor, slot }: { actor: Participant; slot: 'Stack' | 'Tag' | 'Step' }) {
+  const brand = resolveAgentBrand(actor.name);
+  const prefix = brand.id === 'claude' ? 'Claude' : brand.id === 'cursor' ? 'Cursor' :
+    brand.id === 'openai' ? 'Codex' : null;
+  return <span className="act-brand" aria-label={actor.name} title={actor.name} style={{ color: brand.color }}>
+    {prefix ? <ActionIcon name={`${prefix}${slot}`} /> : brand.logo}
+  </span>;
+}
 
-  const menuWrapRef = useRef<HTMLDivElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const followLatest = useRef(true);
-  const tail = subtasks.at(-1);
-  useLayoutEffect(() => {
-    const el = scrollRef.current;
-    if (el && followLatest.current) el.scrollTop = el.scrollHeight;
-  }, [open, tail?.id, tail?.working, tail?.paused]);
-  const prevStatesRef = useRef<Map<string, DotState>>(new Map());
+interface Actions {
+  onOpenApproval?: () => void;
+  onLocateEvidence?: (id: string) => void;
+  onRewind?: (id: string) => void;
+  headId?: string;
+  menu?: TaskMenuItem[];
+}
 
-  // Announce meaningful transitions politely for screen readers
+function AgentTaskCard({ task, open, onToggle, menu = [], onRewind, onLocateEvidence, onOpenApproval, headId }:
+  Actions & { task: CollaborationTask; open: boolean; onToggle: () => void }) {
+  const { t, locale } = useI18n();
+  const en = locale === 'en';
+  const { actors, steps, retries, status, priority, illustration } = task;
+  const [popup, setPopup] = useState<'menu' | 'retry' | null>(null);
+  const [inspect, setInspect] = useState<string>();
+  const card = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
+  const more = useRef<HTMLButtonElement>(null);
+  const retry = retries.at(-1);
+  const actorFor = (id?: string) => actors.find(a => a.id === id);
+  const retryActor = actorFor(retry?.actor);
+  const detail = steps.find(s => s.id === inspect);
   useEffect(() => {
-    const prevMap = prevStatesRef.current;
-    const nextMap = new Map<string, DotState>();
-    let nextAnnouncement = '';
-    for (const sub of subtasks) {
-      const cur = getDotState(sub);
-      nextMap.set(sub.id, cur);
-      const prev = prevMap.get(sub.id);
-      if (prev && prev !== cur) {
-        if (cur === 'done') nextAnnouncement = t('trail.announceDone', { title: sub.label });
-        else if (cur === 'paused') nextAnnouncement = t('trail.announceWaiting', { title: sub.label });
-        else if (cur === 'blocked') nextAnnouncement = t('trail.announceBlocked', { title: sub.label });
-        else if (cur === 'declined') nextAnnouncement = t('trail.announceDeclined', { title: sub.label });
+    setPopup(null);
+    setInspect(undefined);
+  }, [open]);
+  useEffect(() => {
+    if (!popup) return;
+    function dismiss(event: PointerEvent) {
+      if (!(event.target instanceof Element) || !card.current?.contains(event.target) ||
+          !event.target.closest('.act-popup, .act-more, .act-retry')) setPopup(null);
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setPopup(null);
+        (popup === 'retry' ? trigger : more).current?.focus();
       }
     }
-    prevStatesRef.current = nextMap;
-    if (nextAnnouncement) {
-      setAnnouncement(nextAnnouncement);
-    }
-  }, [subtasks, t]);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuWrapRef.current && !menuWrapRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false);
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('keydown', escape);
+    card.current?.querySelector<HTMLButtonElement>('.act-popup button')?.focus({ preventScroll: true });
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('keydown', escape);
     };
-  }, [menuOpen]);
-
-  const agentMap = new Map(agents.map((a) => [a.id, a]));
-  const doneCount = subtasks.filter((s) => s.done).length;
-  // An observation interrupted by takeover stays in the timeline, not in the retry's denominator.
-  const totalCount = subtasks.filter((s) => !s.interrupted).length;
-  const hasWorking = subtasks.some((s) => s.working && !s.done);
-  const pct =
-    totalCount > 0
-      ? Math.round(((doneCount + (hasWorking ? 0.35 : 0)) / totalCount) * 100)
-      : status === 'done'
-        ? 100
-        : 0;
-  const clampedPct = Math.min(100, Math.max(0, pct));
-
-  const secLabel =
-    securityState === 'paused'
-      ? isEn
-        ? 'Needs human'
-        : '等你接管'
-      : securityState === 'blocked'
-        ? isEn
-          ? 'Blocked'
-          : '已拦截高危'
-        : isEn
-          ? 'Isolated'
-          : '安全隔离中';
-
-  const secIcon =
-    securityState === 'paused' ? (
-      <Hand size={13} />
-    ) : securityState === 'blocked' ? (
-      <ShieldAlert size={13} />
-    ) : (
-      <ShieldCheck size={13} />
-    );
-
-  // Build orbital rail rows with lane increments on rewind forks
+  }, [popup]);
+  const stateLabel = {
+    waiting: en ? 'Waiting' : '待开始', running: en ? 'Running' : '执行中',
+    done: en ? 'Complete' : '已完成', paused: en ? 'Needs review' : '待确认',
+    blocked: en ? 'Blocked' : '已拦截', stopped: en ? 'Stopped' : '已停止',
+  }[status];
+  const level = en ? priority : { High: '高', Medium: '中', Low: '低' }[priority];
+  const retryLabel = en ? 'View retry history' : '查看重试记录';
+  const collapse = open ? (en ? 'Collapse task' : '收起任务详情') : (en ? 'Expand task' : '展开任务详情');
+  const toggle = () => { setPopup(null); onToggle(); };
   let lane = 0;
-  const rows: RailRow[] = subtasks.map((s) => {
-    const actor = s.agent ? agentMap.get(s.agent) : undefined;
-    const rowColor = okColor(actor?.color) ? actor!.color! : DEFAULT_RAIL_COLOR;
-    const row: RailRow = { state: getDotState(s), lane, color: rowColor };
-    if (s.retry !== undefined) lane += 1;
+  const rows = steps.map(s => {
+    const row = { state: getDotState(s), color: DEFAULT_RAIL_COLOR, lane };
+    if (retries.some(r => r.stepId === s.id)) lane = Math.min(3, lane + 1);
     return row;
   });
-
-  const maxLanes = Math.max(1, lane + 1);
-  const primaryColor = okColor(color) ? color : '#0070D6';
-  const runtimeText =
-    runtime !== undefined && Number.isFinite(runtime) ? formatDuration(runtime, locale) : null;
-
-  const menuNode =
-    menu.length > 0 ? (
-      <div ref={menuWrapRef} className="intra-task-card__more-at">
-        <button
-          type="button"
-          className="intra-task-card__dots"
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          aria-label={isEn ? 'Task actions' : '任务操作'}
-          onClick={() => setMenuOpen((prev) => !prev)}
-        >
-          <MoreHorizontal size={15} />
-        </button>
-        {menuOpen && (
-          <div className="intra-task-card__menu" role="menu">
-            {menu.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="menuitem"
-                className={['intra-task-card__menu-item', item.danger ? 'is-danger' : '']
-                  .filter(Boolean)
-                  .join(' ')}
-                onClick={() => {
-                  setMenuOpen(false);
-                  item.onSelect();
-                }}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-    ) : null;
-
-  const progressBlock =
-    status === 'stopped' ? (
-      <span className="intra-task-card__prog">{isEn ? 'Stopped' : '已停止'}</span>
-    ) : (
-      <span className="intra-task-card__prog" aria-label={`${clampedPct}%`}>
-        <span className="intra-task-card__bar" aria-hidden="true">
-          <i
-            style={{ width: `${clampedPct}%` }}
-            data-live={hasWorking ? '' : undefined}
-          />
-        </span>
-        <span className="intra-task-card__pct">{clampedPct}%</span>
-      </span>
-    );
-
-  return (
-    <div
-      className={[
-        'intra-task-card',
-        open ? 'is-open' : 'is-folded',
-        fitContainer && open ? 'is-fit' : '',
-      ]
-        .filter(Boolean)
-        .join(' ')}
-      style={{ '--intra-tc-accent': primaryColor } as CSSProperties}
-    >
-      <span role="status" aria-live="polite" className="intra-task-card__sr">
-        {announcement}
-      </span>
-
-      {menuNode}
-
-      {!open ? (
-        <button
-          type="button"
-          className="intra-task-card__face"
-          aria-expanded={false}
-          onClick={() => setOpen(true)}
-        >
-          <span
-            className={['intra-task-card__line', menuNode ? 'has-menu' : '']
-              .filter(Boolean)
-              .join(' ')}
-          >
-            <span className="intra-task-card__ico" style={{ color: primaryColor }}>
-              {icon}
-            </span>
-            <span className="intra-task-card__title" title={title}>
-              {title}
-            </span>
-            {progressBlock}
-          </span>
-
-          <span className="intra-task-card__line">
-            <span className={['intra-task-card__meta-item', `is-${securityState}`].join(' ')}>
-              {secIcon}
-              <span>{secLabel}</span>
-            </span>
-            {runtimeText && (
-              <span className="intra-task-card__meta-item is-clock">
-                <Clock size={13} />
-                <span>{runtimeText}</span>
-              </span>
-            )}
-            {agents.length > 0 && (
-              <span className="intra-task-card__stack">
-                {agents.slice(0, STACK).map((a) => (
-                  <span
-                    key={a.id}
-                    className="intra-task-card__stack-av"
-                    style={{ color: okColor(a.color) ? a.color : primaryColor }}
-                    title={a.name}
-                  >
-                    {a.logo}
-                  </span>
-                ))}
-                {agents.length > STACK && (
-                  <span className="intra-task-card__stack-more">+{agents.length - STACK}</span>
-                )}
-              </span>
-            )}
-          </span>
-        </button>
-      ) : (
-        <div className="intra-task-card__open">
-          <div
-            className={['intra-task-card__head', menuNode ? 'has-menu' : '']
-              .filter(Boolean)
-              .join(' ')}
-          >
-            <button
-              type="button"
-              className="intra-task-card__headbtn"
-              aria-expanded={true}
-              onClick={() => setOpen(false)}
-            >
-              <span className="intra-task-card__ico" style={{ color: primaryColor }}>
-                {icon}
-              </span>
-              <span className="intra-task-card__title" title={title}>
-                {title}
-              </span>
-            </button>
-            {progressBlock}
-          </div>
-
-          {subtasks.length > 0 ? (
-            <div
-              className="intra-task-card__steps-scroll"
-              ref={scrollRef}
-              onScroll={({ currentTarget: el }) => {
-                followLatest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
-              }}
-              style={{ '--intra-tc-lanes': maxLanes } as CSSProperties}
-            >
-              <div className="intra-task-card__steps">
-                <Rail rows={rows} />
-                <ul className="intra-task-card__subs">
-                  {subtasks.map((sub, i) => {
-                    const actor = sub.agent ? agentMap.get(sub.agent) : undefined;
-                    const actorColor = okColor(actor?.color) ? actor!.color! : primaryColor;
-                    const isHead = headId === sub.id;
-                    const canRewind = Boolean(
-                      onRewind &&
-                        !isHead &&
-                        !sub.working &&
-                        !sub.id.startsWith('airlock:') &&
-                        !sub.id.startsWith('access:') &&
-                        !sub.id.startsWith('graph:'),
-                    );
-                    const state = getDotState(sub);
-
-                    return (
-                      <li
-                        key={sub.id}
-                        className="intra-task-card__sub"
-                        data-state={state}
-                        data-head={isHead ? '' : undefined}
-                      >
-                        <span
-                          className={[
-                            'intra-task-card__sublabel',
-                            state === 'declined' ? 'is-declined' : '',
-                          ]
-                            .filter(Boolean)
-                            .join(' ')}
-                          dir="auto"
-                          title={sub.label}
-                        >
-                          {sub.label}
-                        </span>
-                        {sub.attempt && (
-                          <span className="intra-task-card__branch">
-                            <GitBranch size={9.5} />#{sub.attempt}
-                          </span>
-                        )}
-                        {state === 'paused' && sub.needsApprovalReview && onOpenApproval && (
-                          <button
-                            type="button"
-                            className="intra-task-card__gate-pill is-review"
-                            onClick={onOpenApproval}
-                          >
-                            {t('trail.gateReview')}
-                          </button>
-                        )}
-                        {actor && (
-                          <span
-                            className="intra-task-card__step-logo"
-                            style={{ color: actorColor }}
-                            title={actor.name}
-                            aria-hidden="true"
-                          >
-                            {actor.logo}
-                          </span>
-                        )}
-                        {canRewind && (
-                          <button
-                            type="button"
-                            className="intra-task-card__rewind"
-                            aria-label={isEn ? 'Rewind & branch here' : '回退重跑'}
-                            onClick={() => onRewind?.(sub)}
-                          >
-                            <RotateCcw size={11} />
-                            <span>{isEn ? 'Rewind' : '回退重跑'}</span>
-                          </button>
-                        )}
-                        <span className="intra-task-card__sr" aria-hidden="true">
-                          {i + 1}
-                        </span>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            </div>
-          ) : (
-            <div className="intra-task-card__empty">
-              <div style={{ lineHeight: 1.55 }}>{t('plan.emptyFlowHint')}</div>
-              {onOpenChatTab && (
-                <button
-                  type="button"
-                  onClick={onOpenChatTab}
-                  style={{
-                    marginTop: 10,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    height: 28,
-                    padding: '0 11px',
-                    borderRadius: 8,
-                    border: '1px solid var(--border)',
-                    background: 'var(--surface-elevated, #ffffff)',
-                    color: 'var(--text)',
-                    fontSize: 12,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {t('plan.goToChat')}
-                </button>
-              )}
-            </div>
-          )}
-
-          <div className="intra-task-card__footer">
-            <dl className="intra-task-card__facts">
-              <div>
-                <dt>{isEn ? 'Safety' : '安全状态'}</dt>
-                <dd className={`is-${securityState}`}>
-                  {secIcon}
-                  <span>{secLabel}</span>
-                </dd>
-              </div>
-              {runtimeText && (
-                <div>
-                  <dt>{isEn ? 'Runtime' : '运行耗时'}</dt>
-                  <dd className="is-clock">
-                    <Clock size={13} />
-                    <span>{runtimeText}</span>
-                  </dd>
-                </div>
-              )}
-            </dl>
-
-            {agents.length > 0 && (
-              <ul className="intra-task-card__agents" aria-label={isEn ? 'Agents' : '参与 Agent'}>
-                {agents.map((a) => (
-                  <li key={a.id} className="intra-task-card__agent-chip">
-                    <span
-                      className="intra-task-card__agent-logo"
-                      style={{ color: okColor(a.color) ? a.color : primaryColor }}
-                      aria-hidden="true"
-                    >
-                      {a.logo}
-                    </span>
-                    <span>{a.name}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+  const total = steps.filter(s => !s.interrupted);
+  const pct = total.length ? Math.round(100 * total.reduce((sum, s) =>
+    sum + (s.done ? 1 : s.working ? .35 : 0), 0) / total.length) : 0;
+  const time = task.elapsed !== undefined ? formatDuration(task.elapsed, locale) : '';
+  const elapsed = status === 'running' && time ? time : stateLabel;
+  return <article className="act-card" ref={card} data-open={open} data-status={status} data-popup={popup}>
+    <span className="act-status" role="status">{task.title} · {stateLabel} · {pct}%</span>
+    <header>
+      <button className="act-title" aria-expanded={open} aria-controls={panelId} onClick={toggle}
+        title={task.title} aria-description={stateLabel + ' · ' + pct + '%'}>{task.title}
+        {!illustration && open && <small>{stateLabel}{time && ' · ' + time}</small>}
+      </button>
+      <button className="act-more" ref={more} aria-label={en ? 'Task actions' : '任务操作'}
+        aria-haspopup="menu" aria-expanded={popup === 'menu'}
+        onClick={() => setPopup(popup === 'menu' ? null : 'menu')}><MoreHorizontal size={16} /></button>
+    </header>
+    {!open && <button className="act-summary" onClick={toggle} aria-label={collapse + ' · ' + task.title}>
+      <span><ActionIcon name={priority} />{level}</span>
+      <span title={time}><ActionIcon name={status === 'running' ? 'Clock' : status === 'done' ? 'Success' : 'Waiting'} />{elapsed}</span>
+      <span className="act-stack">{actors.slice(0, 4).map(a => <Brand key={a.id} actor={a} slot="Stack" />)}
+        {actors.length > 4 && <small>+{actors.length - 4}</small>}</span>
+    </button>}
+    {open && <div id={panelId}>
+      {steps.length > 0 ? <div className="act-steps">
+        <div className="act-rail" style={{ width: illustration === 'Fork' || illustration === 'Complete' ? 24 : 12 + 12 * lane }}>
+          {illustration ? <ActionIcon name={illustration} /> : <Rail rows={rows} />}
         </div>
-      )}
+        <ol>{steps.map((s, i) => {
+          const agent = actorFor(s.agent);
+          const extra = !!s.substeps?.length || !!s.detail;
+          const rewind = task.local && onRewind && s.id !== headId && !s.working && !s.paused && !s.interrupted;
+          const isRetry = s.id === retry?.stepId;
+          return <li key={s.id} data-state={rows[i]?.state}>
+            {extra ? <button className="act-step-label" aria-expanded={inspect === s.id}
+              title={s.label} onClick={() => setInspect(inspect === s.id ? undefined : s.id)}>{s.label}</button>
+              : <span className="act-step-label" title={s.label}>{s.label}</span>}
+            {s.needsApprovalReview && onOpenApproval && <button className="act-review" onClick={onOpenApproval}>{t('trail.gateReview')}</button>}
+            {rewind && <button className="act-rewind" title={t('taskCard.rewind')} aria-label={t('taskCard.rewind')}
+              onClick={() => onRewind(s.id)}><RotateCcw size={12} /></button>}
+            {agent && <Brand actor={agent} slot="Step" />}
+            {isRetry && <button className="act-retry" aria-expanded={popup === 'retry'} ref={trigger}
+              aria-label={retryLabel} onClick={() => setPopup(popup === 'retry' ? null : 'retry')}>
+              <ActionIcon name="Retry" />{retries.length}</button>}
+          </li>;
+        })}</ol>
+      </div> : <p className="act-placeholder">{stateLabel}</p>}
+      {detail && <div className="act-details">
+        {detail.detail && <div>{detail.detail}</div>}
+        {detail.substeps?.map(s => <div key={s.id}>{s.title} {s.detail}
+          {s.evidenceId && onLocateEvidence && <button onClick={() => onLocateEvidence(s.evidenceId!)}>{s.evidenceId}</button>}
+        </div>)}
+      </div>}
+      <div className="act-tags">{actors.map(a => <span key={a.id}><Brand actor={a} slot="Tag" />{a.name}</span>)}</div>
+    </div>}
+    {popup === 'menu' && <div className="act-popup act-menu" role="menu">
+      {retry && open && <button role="menuitem" onClick={() => setPopup('retry')}><ActionIcon name="History" />{retryLabel}</button>}
+      <button role="menuitem" onClick={toggle}><ActionIcon name="ChevronDown" />{collapse}</button>
+      {menu.map(item => <button role="menuitem" key={item.id} data-danger={item.danger}
+        onClick={() => { setPopup(null); item.onSelect(); }}>{item.label}</button>)}
+    </div>}
+    {popup === 'retry' && retry && <div role="dialog" aria-label={retryLabel} className="act-popup act-log"
+      style={{ top: 52 + 30 * (1 + steps.findIndex(s => s.id === retry.stepId)) }}>
+      <header>{retryActor && <><Brand actor={retryActor} slot="Tag" />{retryActor.name} · </>}
+        <span>{en ? `Retries: ${retries.length}` : `已重试 ${retries.length} 次`}</span>
+        <button aria-label={t('common.close')} onClick={() => { setPopup(null); trigger.current?.focus(); }}><ActionIcon name="Dismiss" /></button>
+      </header>
+      {retries.map(r => <p key={r.stepId + r.time}><time>{r.time}</time>{r.label}</p>)}
+      {task.recovery && <p className="act-recovered"><ActionIcon name="Success" />{task.recovery}</p>}
+    </div>}
+  </article>;
+}
+
+export function TaskBoard({ tasks, footer, children, ...actions }: Actions & {
+  tasks: CollaborationTask[]; footer: ReactNode; children?: ReactNode;
+}) {
+  const { locale } = useI18n();
+  const en = locale === 'en';
+  // undefined follows the active task. null preserves an explicit "collapse all".
+  const [chosen, setChosen] = useState<string | null>();
+  const primary = tasks.find(t => t.status === 'paused') ?? tasks.find(t => t.status === 'running') ?? tasks[0];
+  const selected = chosen === null ? null : tasks.find(t => t.id === chosen) ?? primary;
+  const list = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const tail = selected?.steps.at(-1);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el || !follow.current || !tail || selected?.illustration) return;
+    const row = el.querySelector('.act-card[data-open=true] li:last-child');
+    if (!row) return;
+    const delta = row.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom;
+    if (delta > 0) el.scrollTop += delta + 12;
+  }, [tail?.id, selected?.id, selected?.illustration]);
+  return <div className="act-board">
+    <header className="act-heading">
+      <h2>{en ? 'Collaborative tasks' : '协作任务'}</h2><span>{tasks.length}</span>
+      <button onClick={() => setChosen(selected ? null : primary?.id)}>{selected
+        ? en ? 'Collapse details' : '收起详情' : en ? 'Show details' : '展开详情'}</button>
+    </header>
+    <div className="act-list" ref={list} onScroll={({ currentTarget: el }) => {
+      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+    }}>
+      {children}
+      {tasks.map(task => <AgentTaskCard key={task.id} task={task} open={selected?.id === task.id}
+        onToggle={() => setChosen(selected?.id === task.id ? null : task.id)} {...actions}
+        menu={actions.menu?.filter(item => !['resume', 'takeover', 'stop'].includes(item.id) ||
+          (task.local && ['running', 'paused'].includes(task.status)))} />)}
     </div>
-  );
+    <footer className="act-footer">{footer}</footer>
+  </div>;
 }

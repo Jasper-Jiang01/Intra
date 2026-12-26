@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronLeft, Search, Trash2, X } from 'lucide-react';
+import { ChatIcon } from './chat-icon';
+import { ChevronLeft, Trash2, X } from 'lucide-react';
 import { useI18n } from '@/i18n/index.tsx';
 
 export interface ChatChoice {
@@ -7,6 +8,7 @@ export interface ChatChoice {
   name: string;
   icon?: React.ReactNode;
   note?: string;
+  group?: string;
   trailing?: React.ReactNode;
   deletable?: boolean;
   disabled?: boolean;
@@ -69,6 +71,7 @@ export function ChatPicker({
   const isEn = locale === 'en';
   const ref = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState('');
+  const history = className.includes('chat-history');
   const term = query.trim().toLowerCase();
   const visible = items.filter(item =>
     !term || item.name.toLowerCase().includes(term) || item.note?.toLowerCase().includes(term),
@@ -112,7 +115,8 @@ export function ChatPicker({
     <div ref={ref} role="dialog" aria-label={label} onKeyDown={navigate}
       onBlur={event => {
         const next = event.relatedTarget;
-        if (next && !event.currentTarget.contains(next) && !next.closest(triggerSelector)) onClose();
+        if (next && !event.currentTarget.contains(next) && !next.closest(triggerSelector) &&
+          !next.closest('.uistack-chat-menu')) onClose();
       }}
       className={'uistack-chat-menu ' + className}>
       <div className="chat-picker-head">
@@ -123,23 +127,24 @@ export function ChatPicker({
         )}
         <span>{label}</span>
         <button type="button" aria-label={isEn ? 'Close' : '关闭'} onClick={onClose}>
-          <X size={14} />
+          {history ? <ChatIcon name="Dismiss" /> : <X size={14} />}
         </button>
       </div>
       {searchLabel && (
         <label className="chat-picker-search">
-          <Search size={14} />
+          <ChatIcon name="Search" />
           <input type="search" value={query} placeholder={searchLabel} aria-label={searchLabel}
             onChange={event => setQuery(event.target.value)} />
         </label>
       )}
       <div className="chat-picker-list">
         {!visible.length && <p role="status">{isEn ? 'No matches' : '没有找到匹配项'}</p>}
-        {visible.map(item => (
+        {visible.map((item, index) => (
           <React.Fragment key={item.id}>
+            {item.group && item.group !== visible[index - 1]?.group && <h4>{item.group}</h4>}
             {item.divider && <div className="uistack-chat-menu-sep" />}
             <div className="uistack-chat-menu-row">
-              <button type="button" data-choice disabled={item.disabled}
+              <button type="button" data-choice={item.id} disabled={item.disabled}
                 aria-pressed={value !== undefined ? item.id === value : undefined}
                 title={[item.name, item.note].filter(Boolean).join(' · ')}
                 className="uistack-chat-menu-item" onClick={() => onPick(item.id)}>
@@ -148,7 +153,7 @@ export function ChatPicker({
                   <span className="uistack-chat-menu-name">{item.name}</span>
                   {item.note && <span className="uistack-chat-menu-note">{item.note}</span>}
                 </span>
-                {item.id === value ? <Check size={15} /> : item.trailing}
+                {item.id === value && !history ? <ChatIcon name="Selected" /> : item.trailing}
               </button>
               {item.deletable && onDelete && deleteLabel && (
                 <ChatDeleteButton label={deleteLabel} className="uistack-chat-menu-del"
@@ -166,6 +171,7 @@ export function ChatPicker({
           onClick={footerAction.onClick}>
           {footerAction.icon}
           {footerAction.label}
+          {className.includes('chat-model') && <ChatIcon name="Right" />}
         </button>
       )}
     </div>

@@ -7,7 +7,6 @@ import {
   ChevronDown,
   ChevronUp,
   Compass,
-  CornerDownLeft,
   FileText,
   Globe,
   Hand,
@@ -48,6 +47,7 @@ import type {
 } from '../shared/ipc-types.ts';
 import { AgentChatComposerPanel } from '@/components/AgentChatComposerPanel';
 import { actionFocusKey, isPageStep } from '@/lib/action-focus';
+import { ActionIcon } from './components/ui/action-icon';
 import { AgentPlanPanel } from '@/components/AgentPlanPanel';
 import { ControlReviewCard } from '@/components/ControlReviewCard';
 import { BrowserTaskSpaces } from '@/components/BrowserTaskSpaces';
@@ -56,7 +56,6 @@ import { CompareMatrixView } from '@/components/CompareMatrixView';
 import { LeftTabsRail } from '@/components/LeftTabsRail';
 import { SettingsModal, type SettingsTab } from '@/components/SettingsModal';
 import { StartWordmark } from '@/components/StartWordmark';
-import { StartActions } from '@/components/StartActions';
 import { resolveAgentBrand } from '@/components/ui/agent-brand-logos';
 import { useI18n } from '@/i18n/index.tsx';
 import {
@@ -122,7 +121,6 @@ export function App() {
   // Chat owns the conversation. Action follows live work from Chat and paired agents.
   const [chatOpen, setChatOpen] = useState(true);
   const [leftSidebarCollapsed, setLeftSidebarCollapsed] = useState(false);
-  const [chatToolbar, setChatToolbar] = useState<HTMLDivElement | null>(null);
   const [sidebarMode, setSidebarMode] = useState<'plan' | 'lab'>('lab');
   const [refOverlay, setRefOverlay] = useState<{
     tabId: string;
@@ -151,6 +149,10 @@ export function App() {
 
   // Settings and approvals
   const [settingsPanel, setSettingsPanel] = useState<{ tab: SettingsTab; preset?: ModelPreset } | null>(null);
+  const chatVisible = useRef(false);
+  chatVisible.current = sidebarMode === 'lab' && chatOpen;
+  const [denial, setDenial] = useState<{ sessionId: string; client: string; fields?: number }>();
+  const [reviewId, setReviewId] = useState<string | null>(null);
   const [approvalModalOpen, setApprovalModalOpen] = useState(false);
   const [settings, setSettings] = useState<ModelSettingsView | null>(null);
   const settingsOpen = settingsPanel !== null;
@@ -374,9 +376,11 @@ export function App() {
       const hasNewRead = nextState.waitingRequests.some((r) => !seenPendingIdsRef.current.has(r.requestId));
       seenPendingIdsRef.current = new Set(currentIds);
       if (!opts?.initial && hasNewPending) {
-        if (hasNewRead) setSidebarMode('plan');
         setChatOpen(true);
-        setApprovalModalOpen(true);
+        // Chat starts with the request summary. Pairings still need the full control plane.
+        if (!hasNewRead || !chatVisible.current || nextState.pendingPairings.length) {
+          setApprovalModalOpen(true);
+        }
       }
     };
 
@@ -386,7 +390,7 @@ export function App() {
       const key = actionFocusKey(next);
       if (key && key !== lastFocusKey) {
         lastFocusKey = key;
-        setSidebarMode('plan');
+        if (!chatVisible.current) setSidebarMode('plan');
         setChatOpen(true);
       }
     };
@@ -538,6 +542,14 @@ export function App() {
     setFindMatch({ active: 0, total: 0 });
     void window.intra.tabs.findInPage(activeWebTab.id, findQuery, { forward: true, findNext: true });
   }, [findOpen, findQuery, activeWebTab?.id, activeWebTab?.documentVersion, activeWebTab?.isLoading]);
+
+  // Keep the local example on its own blank tab. Never hide live work or an approval.
+  const reviewing = accessControl.waitingRequests.find(r => r.requestId === reviewId);
+  useEffect(() => {
+    if (!reviewing || sidebarMode !== 'lab' || !chatOpen || approvalModalOpen || accessControl.frozen) {
+      setReviewId(null);
+    }
+  }, [reviewing, sidebarMode, chatOpen, approvalModalOpen, accessControl.frozen]);
 
   const realWebTabs = useMemo(() => tabs.filter((t) => !t.isNewTab), [tabs]);
   const selectedTabs = useMemo(() => realWebTabs.filter((t) => t.selectedForTask), [realWebTabs]);
@@ -1276,11 +1288,12 @@ export function App() {
             : 'idle';
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-action={sidebarMode === 'plan' && chatOpen}>
       {/* Full-Height 3-Column Layout: Left Tabs Column | Center Browser Column | Right AI Column */}
       <div className="workspace-body">
         {/* Column 1: Left Tabs & Spaces */}
         <LeftTabsRail
+          preview={false}
           collapsed={leftSidebarCollapsed}
           onCollapse={() => setLeftSidebarCollapsed(true)}
           activeWebTab={activeWebTab}
@@ -1370,7 +1383,7 @@ export function App() {
               {surface?.kind === 'task' ? (
                 <FileText size={13.5} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
               ) : activeWebTab?.isNewTab ? (
-                <Search size={13.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                <ActionIcon name="Google" />
               ) : activeWebTab?.url.startsWith('https://') ? (
                 <Lock size={13} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
               ) : (
@@ -1408,6 +1421,7 @@ export function App() {
                 }}
                 placeholder={t('toolbar.addressPlaceholder')}
               />
+              {activeWebTab?.isNewTab && !addressInput && <kbd className="act-shortcut">⌘ L</kbd>}
 
               {surface?.kind === 'web' &&
                 activeWebTab &&
@@ -1881,7 +1895,7 @@ export function App() {
                       {isUrlLike ? (
                         <Globe size={16} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
                       ) : (
-                        <Search size={16} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                        <ActionIcon name="Search" />
                       )}
 
                       <input
@@ -1921,13 +1935,6 @@ export function App() {
                         }}
                         placeholder={t('start.placeholder')}
                       />
-
-                      {q.length > 0 && (
-                        <button type="submit" className="start-submit-btn">
-                          <span>{isUrlLike ? t('start.submitGo') : t('start.submitSearch')}</span>
-                          <CornerDownLeft size={12} />
-                        </button>
-                      )}
                     </form>
 
                     {showSuggest && (
@@ -1972,13 +1979,6 @@ export function App() {
                       </ul>
                     )}
                   </div>
-                  {!q && (
-                    <StartActions
-                      frozen={Boolean(accessControl.frozen)}
-                      pending={!!(accessControl.pendingPairings.length || accessControl.waitingRequests.length)}
-                      onConnect={() => setSettingsPanel({ tab: 'tools' })}
-                    />
-                  )}
                 </div>
               </div>
             );
@@ -2056,8 +2056,6 @@ export function App() {
                         ? `${t('sidebar.tabCollab')} · ${t('spaceTask.paused_human')} ${pausedTasks}`
                         : offeredTasks > 0
                         ? `${t('sidebar.tabCollab')} · ${t('spaceTask.offered')} ${offeredTasks}`
-                        : agentSession.steps.length > 0
-                        ? `${t('sidebar.tabCollab')} · ${agentSession.steps.length}`
                         : t('sidebar.tabCollab'),
                   },
                   { value: 'lab', label: 'Chat' },
@@ -2065,7 +2063,6 @@ export function App() {
               />
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                <div ref={setChatToolbar} className="chat-toolbar-slot" hidden={sidebarMode !== 'lab'} />
                 {accessControl.pendingPairings.length + accessControl.waitingRequests.length > 0 && (
                   <button
                     type="button"
@@ -2126,11 +2123,11 @@ export function App() {
                     type="button"
                     className="icon-btn"
                     onClick={() => void handleToggleKillSwitch()}
-                    title={t('toolbar.freezeTooltip')}
-                    aria-label={t('toolbar.freezeAria')}
-                    aria-pressed={false}
+                    title={accessControl.frozen ? t('toolbar.resumeTooltip') : t('toolbar.freezeTooltip')}
+                    aria-label={accessControl.frozen ? t('toolbar.resumeAria') : t('toolbar.freezeAria')}
+                    aria-pressed={Boolean(accessControl.frozen)}
                   >
-                    <ShieldOff size={14} />
+                    <ActionIcon name="ShieldOff" />
                   </button>
                 )}
                 <button
@@ -2141,7 +2138,7 @@ export function App() {
                   aria-label={t('sidebar.collapseTitle')}
                   onClick={() => setChatOpen(false)}
                 >
-                  <PanelRight size={15} />
+                  <ActionIcon name="PanelRight" />
                   {(accessControl.frozen ||
                     accessControl.waitingRequests.length > 0 ||
                     hasPendingApproval) && (
@@ -2191,6 +2188,7 @@ export function App() {
                   }}
                 />
                 <AgentPlanPanel
+                  frozen={accessControl.frozen}
                   session={agentSession}
                   actionGraph={actionGraph}
                   taskResults={accessControl.taskResults}
@@ -2201,7 +2199,14 @@ export function App() {
                   onTakeOver={() => void window.intra.agentSession.takeOver()}
                   onResume={handleResumeOrConfirm}
                   onStop={() => void window.intra.agentSession.stop()}
-                  onRewind={(stepId) => void window.intra.agentSession.rewind(stepId)}
+                  onRewind={(stepId) => {
+                    const failed = () => toast.error(locale === 'en'
+                      ? 'Could not restore this step. Inspect the current page first.'
+                      : '无法安全回到此步，请先重新查看页面。');
+                    void window.intra.agentSession.rewind(stepId).then(next => {
+                      if (next.headStepId === agentSession.headStepId) failed();
+                    }, failed);
+                  }}
                   onClear={() => void window.intra.agentSession.clear()}
                   onOpenApproval={() => {
                     setChatOpen(true);
@@ -2212,9 +2217,6 @@ export function App() {
                   onManageAccess={() => {
                     setSettingsPanel({ tab: 'tools' });
                   }}
-                  onRunMultiAgentDemo={
-                    accessControl.frozen || agentSession.takeoverActive ? undefined : () => void handleDemo()
-                  }
                 />
               </div>
               <div
@@ -2262,7 +2264,18 @@ export function App() {
                   </div>
                 )}
                 <AgentChatComposerPanel
-                  toolbar={chatToolbar}
+                  onResumeAccess={() => { if (accessControl.frozen) void handleToggleKillSwitch(); }}
+                  denial={denial?.sessionId === agentSession.sessionId ? denial : undefined}
+                  onDismissDenial={() => setDenial(undefined)}
+                  review={reviewing && !approvalModalOpen && !accessControl.frozen ? (
+                    <ApprovalPreviewDrawer key={reviewing.requestId} tabs={tabs}
+                      state={{ ...accessControl, waitingRequests: [reviewing], pendingPairings: [], lockedRequests: [],
+                        activePreview: accessControl.activePreview?.requestId === reviewing.requestId ? accessControl.activePreview : null }}
+                      activeTabId={reviewing.selectedTabId ?? activeWebTab?.id ?? null}
+                      onBack={() => setReviewId(null)}
+                      onRejected={(_, client, fields) => setDenial({ sessionId: agentSession.sessionId, client, fields })}
+                    />
+                  ) : null}
                   session={agentSession}
                   models={orderedChatModels}
                   selectedModelId={selectedPresetId}
@@ -2337,16 +2350,19 @@ export function App() {
                     return {
                       requestId: req.requestId,
                       clientLabel: req.clientLabel,
-                      pageTitle: tab?.title || t('liveBar.currentPageFallback'),
+                      pageTitle: tab?.title || activeWebTab?.title || t('liveBar.currentPageFallback'),
+                      fields: accessControl.activePreview?.requestId === req.requestId
+                        ? accessControl.activePreview.payload?.fieldItems.length : undefined,
                       reason: req.purpose || t('liveBar.currentPageFallback'),
                     };
                   })}
-                  onReviewReadRequest={() => {
-                    setChatOpen(true);
-                    setApprovalModalOpen(true);
-                  }}
-                  onRejectReadRequest={(requestId) => {
-                    void window.intra.accessControl.rejectOrStop(requestId, 'rejected');
+                  onReviewReadRequest={setReviewId}
+                  onRejectReadRequest={async (id) => {
+                    const req = accessControl.waitingRequests.find(item => item.requestId === id);
+                    if (req && await window.intra.accessControl.rejectOrStop(id, 'rejected')) {
+                      setDenial({ sessionId: agentSession.sessionId, client: req.clientLabel,
+                        fields: accessControl.activePreview?.requestId === id ? accessControl.activePreview.payload?.fieldItems.length : undefined });
+                    }
                   }}
                 />
               </div>

@@ -6,6 +6,7 @@ import type {
   AgentSessionState,
 } from '@intra/runtime';
 import { translate } from '../../apps/browser/src/renderer/i18n/core.ts';
+import { groupTasks } from '../../apps/browser/src/renderer/lib/collaboration-tasks.ts';
 import {
   buildUnifiedTrailSteps,
   filterTrail,
@@ -30,6 +31,37 @@ function emptySession(overrides?: Partial<AgentSessionState>): AgentSessionState
 }
 
 describe('Unified Agent Trail view model', () => {
+  it('keeps grants with the sole matching task without conflating same-name clients or historical tasks', () => {
+    const common = {
+      timestamp: '2026-12-25T10:00:00.000Z', status: 'done' as const,
+      title: '', detail: '', clientLabel: 'Codex', requestId: '',
+    };
+    const activityFeed: AgentActivityStep[] = [
+      { ...common, id: 'grant', principalId: 'a', phase: 'access_actions' },
+      { ...common, id: 'assign', timestamp: '2026-12-25T10:00:00.500Z',
+        principalId: 'a', phase: 'tab_assigned', tabId: 'tab_1' },
+      { ...common, id: 'other', principalId: 'b', phase: 'access_read_only' },
+    ];
+    const groups = (session: AgentSessionState) => groupTasks(
+      buildUnifiedTrailSteps({ session, activityFeed, t }), session, [{
+        clientId: 'a', label: 'Codex', tokenPreview: '', pairedAt: common.timestamp,
+        scopes: ['read_airlock', 'browser_actions'],
+        task: { taskId: 'one', tabId: 'tab_1', status: 'ready' },
+      }], Date.now(), false,
+    );
+    const waiting = groups(emptySession());
+    expect(waiting).toHaveLength(2);
+    expect(waiting.find(g => g.actors[0]?.id === 'client:a')?.status).toBe('waiting');
+    const action = { ...common, timestamp: '2026-12-25T10:00:01.000Z', id: 'obs',
+      actor: 'Codex', action: 'observe' as const, principalId: 'a', browserTaskId: 'one' };
+    const active = groups(emptySession({ steps: [action] }));
+    expect(active).toHaveLength(2);
+    expect(active.find(g => g.actors[0]?.id === 'client:a')?.steps.map(s => s.id))
+      .toEqual(['access:grant', 'access:assign', 'obs']);
+    const history = groups(emptySession({ steps: [action, { ...action, id: 'old', browserTaskId: 'two' }] }));
+    expect(history.find(g => g.steps.some(s => s.id === 'old'))?.steps.map(s => s.id)).toEqual(['old']);
+  });
+
   it('filters by exact identity across actions, grants and reads even with duplicate display names', () => {
     const common = {
       timestamp: '2026-12-25T10:00:00.000Z', status: 'done' as const,

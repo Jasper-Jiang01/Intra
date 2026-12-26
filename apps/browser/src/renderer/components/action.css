@@ -1,0 +1,122 @@
+.act-icon { display:inline-grid; place-content:center; flex:none; vertical-align:middle; pointer-events:none }
+.act-icon img { display:block; max-width:none }
+.act-board, .act-empty { flex:1; min-height:0; display:flex; flex-direction:column; color:#191919; background:var(--surface) }
+.act-board button, .act-empty button, :where(.act-sample button) { font:inherit; cursor:pointer; border:0; color:inherit; background:none; padding:0 }
+.act-board button:focus-visible, .act-empty button:focus-visible, .act-sample button:focus-visible { outline:var(--focus-outline); outline-offset:2px }
+.act-empty { padding:34px 17px; overflow:auto }
+.act-empty h2,.act-heading h2 { display:flex; align-items:center; gap:10px; margin:0; font-size:16px; font-weight:500; line-height:25px }
+.act-empty p { margin:12px 0; color:#666; line-height:22px; font-size:13px }
+.act-heading,.act-footer,.act-card > header,.act-log header,.act-summary,.act-steps li,.act-tags,.act-menu button,.act-list .act-brand {
+ display:flex; align-items:center
+}
+.act-heading { flex:none; margin:17px 16px 0; height:34px; gap:8px }
+.act-heading > span { font-size:12px; line-height:20px; padding:0 6px; color:#525252; background:#f2f2f2; border-radius:5px; font-variant-numeric:tabular-nums }
+.act-heading button { margin-left:auto; color:#737373; font-size:12px; padding:6px 0 6px 6px }
+.act-heading button:hover,.act-footer button:hover { color:#181818 }
+.act-list { flex:1; overflow:auto; overscroll-behavior:contain; padding:14px 16px 18px; min-height:0; scrollbar-width:thin }
+.act-list > * + * { margin-top:14px }
+.act-footer { height:56px; flex:none; padding:0 16px; justify-content:space-between; font-size:12px; color:#737373 }
+.act-footer > span { display:inline-flex; gap:7px; align-items:center; color:#008656; font-weight:500 }
+.act-footer [data-warning=true], .act-gap { color:#a95b0d }
+.act-footer button:disabled { cursor:default }
+.act-card { position:relative; border:1px solid rgba(0,0,0,.09); border-radius:16px; background:#fff; font-size:13px; min-width:0 }
+.act-card[data-popup] { z-index:3 }
+.act-card > header { height:50px; padding:0 10px 0 12px; gap:10px }
+.act-card .act-title { text-align:left; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; font-size:14px; height:34px }
+.act-more { color:#737373; height:26px; width:26px; border-radius:7px; display:grid; place-items:center }
+@media (hover:hover) {
+ .act-card:not(:hover,:focus-within,[data-popup]) .act-more { opacity:0 }
+}
+.act-card .act-more:hover,.act-more[aria-expanded=true],.act-menu button:hover,.act-menu button:focus { background:#f5f5f5 }
+.act-card .act-summary { width:100%; padding:0 14px 12px; gap:14px; min-height:36px; font-size:12.5px; color:#525252 }
+.act-summary > span, .act-tags > span { display:inline-flex; align-items:center; gap:5px; min-width:0 }
+.act-summary .act-stack { margin-left:auto; flex:none; gap:0; flex-direction:row; isolation:isolate }
+.act-stack .act-brand { position:relative; justify-content:center; width:24px; height:24px; background:#fff; border:1px solid #e7e7e7; border-radius:50% }
+.act-stack .act-brand + .act-brand { margin-left:-6px; z-index:-1 }
+.act-stack .act-brand:nth-child(3) { z-index:-2 }
+.act-stack .act-brand:nth-child(4) { z-index:-3 }
+.act-steps { display:flex; align-items:flex-start; padding:0 22px 12px; gap:10px; position:relative }
+.act-rail { flex:none; position:relative; line-height:0 }
+.act-rail .intra-task-card__rail { left:0 }
+.act-steps ol { flex:1; list-style:none; padding:0; margin:0; min-width:0 }
+.act-steps li { height:30px; gap:7px; font-size:13px; color:#666; position:relative }
+.act-steps [data-state=live] { font-weight:500; color:#191919 }
+.act-steps [data-state=todo] { color:#a3a3a3 }
+.act-steps [data-state=todo] .act-brand { opacity:.45 }
+.act-steps [data-state=paused],.act-steps [data-state=gate] { color:#a25810 }
+.act-steps [data-state=blocked] { color:#b23a29 }
+.act-steps [data-state=declined] { text-decoration:line-through }
+.act-step-label { flex:1; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0 }
+button.act-step-label:hover { text-decoration:underline }
+.act-card .act-retry,.act-card .act-review,.act-card .act-rewind { display:flex; align-items:center; gap:3px; height:24px; padding:0 4px; font-size:11px; color:#666; border-radius:6px; background:white }
+.act-card .act-retry { margin-right:-14px }
+.act-card .act-retry:hover,.act-card .act-rewind:hover { background:#eee }
+.act-card .act-review { background:#fff4e5; color:#984f0c }
+.act-card .act-rewind { order:-1; position:absolute; right:22px; opacity:0; color:#333; pointer-events:none }
+.act-steps li:hover .act-rewind,.act-card .act-rewind:focus-visible { opacity:1; pointer-events:auto }
+.act-steps li:has(.act-retry) .act-rewind { right:52px }
+.act-tags { padding:10px 13px 14px; flex-wrap:wrap; gap:6px; border-top:1px solid #ededed }
+.act-tags > span { font-weight:500; font-size:12px; padding:5px 9px; line-height:16px; background:#f3f3f3; border-radius:18px; overflow-wrap:anywhere }
+.act-placeholder,.act-details,.act-gap { padding:0 14px 12px; color:#666; font-size:12px; line-height:1.65; overflow-wrap:anywhere }
+.act-details button { color:#176ece; margin-left:5px }
+.act-popup { position:absolute; right:8px; background:white; box-shadow:0 8px 22px #0001,0 3px 10px #0001; border:1px solid #e7e7e7; border-radius:13px; z-index:1; overflow:auto; max-width:calc(100% - 16px) }
+.act-menu { top:43px; width:176px; max-height:230px; padding:5px }
+.act-menu button { font-size:12.5px; padding:7px 9px; gap:9px; text-align:left; width:100%; min-height:32px; border-radius:7px }
+.act-menu [data-danger=true] { color:#b42318 }
+.act-log { padding:12px 14px; width:274px; max-height:250px; font-size:12px; color:#555 }
+.act-log header { border-bottom:1px solid #eaeaea; padding-bottom:7px; color:#222; gap:7px; min-height:31px; overflow-wrap:anywhere }
+.act-log header button { margin-left:auto; padding:4px; display:flex }
+.act-log header span,.act-log time { color:#777; flex:none }
+.act-log p { display:flex; align-items:center; gap:10px; margin:8px 0 0; line-height:20px; overflow-wrap:anywhere }
+.act-recovered { color:#008656 }
+@media (prefers-reduced-motion:reduce) { .intra-task-card__dot-spin { animation:none } }
+
+/* Shared desktop chrome. Keep page geometry stable when switching panes. */
+.app-shell { --chrome-bg:#f5f5f5 }
+@media (min-width:1321px) { .app-shell { --right-sidebar-w:399px } }
+.app-shell .chat-sidebar-inner { width:calc(var(--right-sidebar-w) - 1px); min-width:calc(var(--right-sidebar-w) - 1px) }
+.chat-header[data-chat] { height:43px; padding:0 7px 0 13px; flex:none }
+.chat-header[data-chat] .intra-segmented { padding:3px; gap:0; border:0; background:#f2f2f2; border-radius:9px }
+.chat-header[data-chat] .intra-segmented__item { min-width:48px; height:24px; font-size:12px; padding:0 6px; font-weight:500 }
+.chat-header[data-chat] .intra-segmented__item:first-of-type { min-width:57px }
+.chat-header[data-chat] .intra-segmented__thumb { top:3px; bottom:3px; border-radius:7px; box-shadow:0 1px 2px #0000000a }
+.ego-sidebar .left-col-header { justify-content:flex-end; gap:5px; padding-right:9px }
+.left-col-header .nav-group { gap:0 }
+.left-col-header .nav-group .icon-btn { width:23px }
+.left-col-header .nav-group .icon-btn:disabled { opacity:.85 }
+.left-col-header .icon-btn.active:not(:hover) { background:none; box-shadow:none }
+.ego-sidebar-inner { width:calc(var(--left-sidebar-w) - 1px); min-width:calc(var(--left-sidebar-w) - 1px) }
+.ego-tabs-section { padding:0 9px 8px; gap:0 }
+.ego-section-label { min-height:33px; padding:0 9px; font-size:11px }
+.ego-tab-item { min-height:35px; padding:0 9px; border-radius:30px; gap:9px }
+.ego-tab-item.active { box-shadow:0 1px 3px #0000000d }
+.ego-sidebar .ego-new-tab-btn { height:32px; gap:9px; padding-inline:9px; font-size:12.5px; margin-top:4px }
+.ego-bottom-dock { height:53px; margin-inline:9px; border-top:1px solid #e5e5e5; padding:0 }
+.ego-sidebar .settings-launcher { width:auto; min-height:34px; padding-inline:9px; gap:9px; font-size:13px; color:#404040 }
+.act-shortcut { font-weight:500; line-height:16px; font-family:inherit; font-size:11px; margin-left:auto; white-space:nowrap; color:#929292 }
+.omnibox:focus-within .act-shortcut { display:none }
+.app-shell .start-wordmark-btn { text-transform:uppercase }
+.app-shell .start-wordmark { font-size:46px; text-transform:uppercase; line-height:52px; letter-spacing:-1.8px; color:#191919 }
+.app-shell .center-col-header { height:43px }
+.app-shell .omnibox { border-radius:9999px; padding-inline:12px }
+.app-shell .start-page { padding:clamp(60px,22vh,260px) 24px 32px }
+.app-shell .start-home-wrap { gap:19px }
+.app-shell .start-unified-bar { height:50px; border-radius:100px; gap:11px; padding:0 16px; border:1px solid #d9d9d9; box-shadow:none; transform:none }
+.app-shell .start-unified-bar:focus-within { border-color:var(--focus-border); box-shadow:none }
+.app-shell .start-unified-input::placeholder,.omnibox-input::placeholder { color:#6a6a6a; opacity:1 }
+
+.act-board .act-log { padding-block:14px }
+.act-card[data-status=paused] .act-title { color:#a25810 }
+.act-card[data-status=blocked] .act-title { color:#b23a29 }
+.act-card .act-title > small { margin-left:8px; font-size:11px; color:#737373 }
+.act-status { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden }
+.act-board .act-list { scroll-padding-block:14px }
+.act-popup { overflow-wrap:anywhere }
+.act-list .act-tags { min-height:50px }
+.act-list .act-heading { font-size:16px }
+@media (max-width:1120px) {
+  .act-card .act-summary { gap:8px; padding-inline:10px }
+  .act-tags { gap:4px; padding-inline:9px }
+  .act-tags > span { font-size:11px; padding-inline:6px }
+  .act-stack .act-brand:nth-child(4) { display:none }
+}

@@ -128,7 +128,7 @@ button.settings-row,
 }
 button.settings-row:hover,
 .settings-tool > summary:hover { background: var(--bg); }
-.settings-dialog :is(button, summary):focus-visible { outline: 2px solid var(--intra-info); outline-offset: -2px; }
+.settings-dialog :is(button, summary):focus-visible { outline: var(--focus-outline); outline-offset: -2px; }
 .settings-dialog svg { flex-shrink: 0; }
 .settings-row > svg, .settings-tool > summary > svg { color: var(--text-secondary); }
 .settings-copy { flex: 1; min-width: 0; display: grid; gap: 3px; grid-template-columns: minmax(0, 1fr); }
@@ -182,6 +182,12 @@ button.settings-row:hover,
   border: 1px solid var(--border-strong);
   line-height: 1.5;
   resize: vertical;
+  outline: none;
+  transition: border-color 160ms ease;
+}
+.settings-textarea-field textarea:focus {
+  border-color: var(--focus-border);
+  box-shadow: none;
 }
 .settings-pair { display: grid; justify-items: start; gap: 12px; padding: 16px; }
 .settings-command {

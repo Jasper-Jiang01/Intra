@@ -667,6 +667,10 @@ export function buildDomScrollScript(
     // A detached view can stop producing frames as soon as its action lease
     // ends. 'auto' can still animate if the site has scroll-behavior: smooth.
     const behavior = ${JSON.stringify(animate)} && !prefersReducedMotion() ? 'smooth' : 'instant';
+    const root = document.scrollingElement || document.documentElement;
+    const startY = window.scrollY;
+    const canMove = (${dir} === 'up' || ${dir} === 'top')
+      ? startY > 0 : startY < root.scrollHeight - root.clientHeight;
     if (${dir} === 'top') {
       window.scrollTo({ top: 0, behavior });
     } else if (${dir} === 'bottom') {
@@ -682,7 +686,21 @@ export function buildDomScrollScript(
       ? Math.round((window.innerHeight || 600) * 0.24)
       : Math.round((window.innerHeight || 600) * 0.72);
     glideCursorTo(targetX, targetY, ${actor}, ${accent}, false, ${actionLabel});
-    return { ok: true };
+    if (behavior === 'instant' || !canMove) return { ok: true };
+    // The next observation must see the settled viewport, not the first animation frame.
+    return new Promise((resolve) => {
+      const finish = (ok) => {
+        clearTimeout(timer);
+        document.removeEventListener('scrollend', onEnd);
+        resolve({ ok });
+      };
+      const onEnd = () => {
+        if (window.scrollY !== startY) finish(true);
+      };
+      // A hidden or interrupted view may stop producing scroll events.
+      const timer = setTimeout(() => finish(false), 1800);
+      document.addEventListener('scrollend', onEnd);
+    });
   })()`;
 }
 

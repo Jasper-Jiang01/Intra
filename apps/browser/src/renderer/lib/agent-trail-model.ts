@@ -124,6 +124,7 @@ function computeBrowserStepDurationMs(
     return undefined;
   }
   if (typeof step.elapsedMs === 'number' && Number.isFinite(step.elapsedMs) && step.elapsedMs >= 0) {
+    if (step.taskId || step.browserTaskId) return step.elapsedMs;
     if (
       prev &&
       typeof prev.elapsedMs === 'number' &&

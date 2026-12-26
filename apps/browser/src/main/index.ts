@@ -413,7 +413,15 @@ async function createMainWindow(): Promise<void> {
     mainWindow.webContents.send('agent:stateUpdated', state);
   };
 
+  // Only the opt-in development launcher supplies an isolated, pinned checkout.
+  const issueProfile = process.env.INTRA_E2E_PROFILE;
+  const issueProject = !app.isPackaged && issueProfile && userDataDir === issueProfile &&
+    process.env.INTRA_ISSUE_WORKSPACE === path.join(issueProfile, 'cherry')
+    ? (await import(new URL('../../../../scripts/cherry-project.mjs', import.meta.url).href))
+        .cherryProject(issueProfile, process.env)
+    : undefined;
   const agentSession = new SafeBrowserAgentController({
+    issueProject,
     activityLog,
     egressGateway,
     modelContextKey:
@@ -502,7 +510,8 @@ async function createMainWindow(): Promise<void> {
     },
     onStateChanged: () => {
       // A brief freeze must retire the current loop even between two demo steps.
-      if (ipcServer?.broker.isFrozen() && agentSession.getState().status === 'running') {
+      if (ipcServer?.broker.isFrozen() && (agentSession.getState().status === 'running' ||
+          (issueProject && agentSession.getState().takeoverActive))) {
         agentSession.stopSession();
       }
       broadcastAccessControl();

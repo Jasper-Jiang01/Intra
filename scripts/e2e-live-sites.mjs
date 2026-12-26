@@ -104,7 +104,8 @@ async function run() {
     assert.ok(diff.delta && diff.contentWithheld && !diff.visibleText && diff.delta.textChanged === undefined);
     console.log('✓ Python docs viewport and follow-up delta without page body');
     await second.call('scroll', { direction: 'down', amount: 160 });
-    await until('document scroll', () => guest.executeJavaScriptInIsolatedWorld(9471, [{ code: 'scrollY > 0' }]));
+    assert.equal(await guest.executeJavaScriptInIsolatedWorld(9471, [{ code: 'scrollY' }]), 160,
+      'foreground scroll must settle before the next observation');
     console.log('✓ Research → Review on Python docs, new authorization, observation and scroll');
     const requestId = await request();
     const clickApproval = (action) => until(action, () => host.webContents.executeJavaScript(`

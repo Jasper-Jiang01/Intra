@@ -9,6 +9,7 @@ export * from './egress-gateway.ts';
 export * from './ephemeral-broker.ts';
 export type { ControlReview, ReviewFocus, ReviewStage } from './control-review.ts';
 export * from './agent-session.ts';
+export type { IssueProject, IssueContext, IssueRole } from './issue-repair.ts';
 export * from './ipc-server.ts';
 export * from './rules/compare-plans.ts';
 export * from './rules/web-research.ts';

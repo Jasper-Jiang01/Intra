@@ -157,6 +157,24 @@ async function control(host, selector, click = false) {
   `));
 }
 
+async function settingsControl(host, selector, labels) {
+  await until('visible ' + labels[0], () => host.webContents.executeJavaScript(`
+    (() => {
+      const button = [...document.querySelectorAll(${JSON.stringify(selector)})].find(
+        el => ${JSON.stringify(labels)}.includes(el.textContent.trim()));
+      if (!button || button.disabled || !button.offsetWidth || button.closest('[inert]')) return false;
+      button.scrollIntoView({ block: 'nearest' });
+      button.click();
+      return true;
+    })()
+  `));
+}
+
+async function openTools(host) {
+  await control(host, '.settings-launcher', true);
+  await settingsControl(host, '.settings-dialog nav button', ['工具与权限', 'Tools & access']);
+}
+
 async function exerciseConnectionCheck(host) {
   const view = host.webContents;
   const button = '[data-action="check-connection"]';
@@ -182,7 +200,7 @@ async function exerciseConnectionCheck(host) {
     if (expected === 'online') assert.equal(last.paired, '0');
     await control(host, status);
   }
-  await control(host, '[data-action="connect-agent"]', true);
+  await openTools(host);
   await completed(0);
   // Match each attempt, even if the previous result was also online.
   for (let attempt = 1; attempt <= 5; attempt++) {
@@ -215,7 +233,9 @@ async function exerciseConnectionCheck(host) {
 async function exerciseOnboarding(host, shell) {
   await exerciseConnectionCheck(host);
   await control(host, '.settings-pane header button.icon-btn', true);
-  await control(host, '[data-action="try-sample"]', true);
+  await control(host, '.settings-launcher', true);
+  await settingsControl(host, '.settings-dialog nav button', ['功能演示', 'Demos']);
+  await settingsControl(host, '.settings-pane button', ['模拟请求', 'Simulate read']);
   const state = () => shell('accessControl.getState');
   const preview = await until('sample approval', async () => {
     const view = (await state()).activePreview;
@@ -470,7 +490,7 @@ async function exerciseTasks(host, shell, base, waiting, socketPath, clients) {
   await exerciseSnapshots(shell, first, second, a);
   await exerciseSafeActions(shell, first, a);
   const landing = await shell('tabs.create');
-  await control(host, '[data-action="connect-agent"]', true);
+  await openTools(host);
   await control(host, '[data-testid="client-check"][data-tools="5"][data-tab-id=""][data-page-content="false"]');
   await control(host, `[data-testid="client-check"][data-tools="10"][data-tab-id="${a.id}"][data-page-content="false"]`);
   await control(host, '.settings-pane header button.icon-btn', true);

@@ -1,0 +1,41 @@
+.act-sample { padding:0 8px; font-size:12px; color:#1e293b; container-type:inline-size }
+.sample-address,.sample-monitor header,.sample-issue,.sample-title,.act-sample footer,.sample-tags,.sample-tags span,.sample-stack button {
+ display:flex; align-items:center; gap:9px
+}
+.sample-address { height:30px; flex:none; margin:6px 5px 7px; padding:0 12px; border-radius:9px; background:#f7f7f7; color:#222; font-size:12.5px; white-space:nowrap; overflow:hidden }
+.sample-address kbd { margin-left:auto; color:#999; font:inherit; font-size:11px }
+.sample-monitor { flex:1; min-height:0; border-radius:11px; border:1px solid #e2e8f0; background:#f8fafc; overflow:auto; scrollbar-width:thin; user-select:text }
+.sample-monitor header { height:58px; padding:0 19px; gap:19px; color:#e2e8f0; background:#1e293b; white-space:nowrap }
+.sample-monitor header strong { font-size:14px; color:white; margin-right:auto }
+.sample-monitor header span:not(.act-icon) { background:#334155; padding:6px 10px; border-radius:6px }
+.sample-monitor section { padding:18px 20px; min-width:560px }
+.sample-issue span { font-size:11px; line-height:15px; padding:4px 8px; border-radius:7px; background:#fee2e2; color:#b91c1c }
+.sample-issue span + span { background:#dbeafe; color:#2563eb }
+.sample-issue button,.act-sample footer button { font-size:12px; height:28px; border:1px solid #cbd5e1; border-radius:8px; padding:0 10px; background:white; font-weight:500 }
+.sample-issue button { margin-left:auto; cursor:default; min-width:108px }
+.sample-issue button + button { margin:0; color:#b91c1c; border-color:#fca5a5; min-width:131px }
+.sample-title { margin-top:17px; gap:12px; min-height:64px }
+.sample-title h2 { flex:1; font-size:clamp(16px,2.6cqw,20px); line-height:27px; color:#0f172a; margin:0; letter-spacing:-.45px }
+.sample-title > div { text-align:center; background:white; min-width:80px; line-height:19px; color:#64748b; padding:7px; border:1px solid #e2e8f0; border-radius:9px }
+.sample-title strong { display:block; font-size:20px; line-height:27px; color:#0f172a }
+.sample-monitor section p { color:#64748b; margin:9px 0 0; padding-bottom:20px; line-height:18px; border-bottom:1px solid #e5e5e5 }
+.sample-details { padding:30px 15px 12px }
+.sample-details h3 { font-size:12px; line-height:20px; margin:0 0 10px }
+.sample-tags { gap:8px; flex-wrap:wrap; margin-bottom:8px }
+.sample-tags span,.sample-stack { font:11px/16px ui-monospace,Menlo,monospace }
+.sample-tags span { background:#f1f5f9; padding:4px 8px; border-radius:5px; border:1px solid #cbd5e1; color:#64748b }
+.sample-tags b { color:#1e293b; font-weight:500 }
+.sample-tags + h3 { margin-top:48px }
+.sample-stack { border:1px solid #e2e8f0; border-radius:7px; overflow:hidden; margin-bottom:9px }
+.sample-stack button { height:32px; padding:0 10px; width:100%; gap:6px; color:#334155 }
+.sample-stack button[aria-expanded=false] .act-icon { transform:rotate(-90deg) }
+.sample-stack > div { background:#0f172a; color:#e2e8f0; padding:8px 0 }
+.sample-stack > div > div { padding:0 14px; line-height:19px }
+.sample-stack [data-error=true] { background:#49212f; color:#fecaca }
+.act-sample footer { height:43px; flex:none; margin:10px -8px 0; padding:0 13px; background:#f5f5f5; gap:8px; color:#222; white-space:nowrap }
+.act-sample footer > span:not(.act-icon) { margin-right:auto; color:#777; overflow:hidden; text-overflow:ellipsis }
+.act-sample footer button:hover { background:#f9fafb }
+@container (max-width:560px) {
+ .act-sample footer b { display:none }
+ .sample-monitor header { min-width:560px }
+}

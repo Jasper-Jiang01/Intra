@@ -20,7 +20,7 @@ import type { ActivityEventLog } from './activity-events.ts';
 
 export type EgressChannel = 'model' | 'page_write';
 
-export type EgressSlot = 'agent_model' | 'task_model';
+export type EgressSlot = 'agent_model' | 'task_model' | 'issue_model';
 
 export type EgressBlockReason =
   | 'EGRESS_FROZEN'

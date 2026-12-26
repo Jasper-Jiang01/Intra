@@ -25,6 +25,8 @@
     "docs:check": "node --experimental-strip-types scripts/sync-mcp-docs.ts --check",
     "verify:security": "pnpm docs:check && node --experimental-strip-types scripts/verify-release-security.ts",
     "eval:harness": "node --experimental-strip-types benchmarks/eval-harness/src/cli.ts",
+    "issue:cherry": "node scripts/e2e-electron-runner.mjs --build --issue-interactive",
+    "test:e2e:issue": "node scripts/e2e-electron-runner.mjs --build --issue",
     "test:e2e:sso": "node scripts/e2e-electron-runner.mjs --build --sso",
     "test:e2e:models": "node scripts/e2e-electron-runner.mjs --build --models",
     "test:e2e:live": "node scripts/e2e-electron-runner.mjs --build --live",

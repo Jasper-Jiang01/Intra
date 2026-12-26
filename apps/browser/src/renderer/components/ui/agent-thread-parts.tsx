@@ -5,28 +5,23 @@ import {
   ArrowUp,
   ArrowUpRight,
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Globe,
-  Hand,
-  Loader2,
   Pause,
   Play,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
-  Square,
   X,
-  Pencil,
 } from 'lucide-react';
+import { ChatIcon } from './chat-icon';
 import type { AgentPlanStep } from '@intra/runtime';
 
 export interface ThreadDockOption {
   id: string;
   title: string;
   summary?: string;
-  recommended?: boolean;
   onSelect: () => void;
 }
 
@@ -34,17 +29,20 @@ export interface ThreadDockDecision {
   id: string;
   badge: string;
   icon?: React.ReactNode;
-  taskLabel: string;
   question: string;
   facts?: { label: string; value: string }[];
   options: ThreadDockOption[];
-  onCustomReply?: (text: string) => void;
-  customPlaceholder?: string;
 }
 
-function seconds1(ms: number): string {
-  const clamped = Math.max(0, ms);
-  return `${(clamped / 1000).toFixed(1)}s`;
+export function chatStepTitle(step: AgentPlanStep, en: boolean): string {
+  if (step.action === 'navigate' && (step.url?.startsWith('file:') || step.title.includes('file://'))) {
+    return en ? 'Open built-in sample' : '打开内置示例页';
+  }
+  return step.title;
+}
+
+function duration(ms: number, en: boolean): string {
+  return (ms / 1000).toFixed(ms < 1000 ? 1 : 0) + (en ? 's' : ' 秒');
 }
 
 function stepElapsedMs(step: AgentPlanStep, now: number): number {
@@ -71,7 +69,7 @@ export const ThreadToolGroup: React.FC<{
   onOpenActivity?: () => void;
 }> = ({ steps, now, isEn, defaultOpen, onOpenActivity }) => {
   const groupId = `intra-th-tools-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
-  const runningCount = steps.filter((s) => s.status === 'running').length;
+  const runningCount = steps.filter((s) => s.status === 'running' || s.status === 'pending').length;
   const failedCount = steps.filter((s) => s.status === 'failed' || s.status === 'blocked').length;
   const pausedCount = steps.filter((s) => s.status === 'paused_human').length;
   const interruptedCount = steps.filter((s) => s.status === 'interrupted').length;
@@ -99,29 +97,11 @@ export const ThreadToolGroup: React.FC<{
   const n = steps.length;
   const totalMs = steps.reduce((acc, s) => acc + stepElapsedMs(s, now), 0);
 
-  const title = !allDone
-    ? isEn
-      ? n === 1
-        ? 'Running a step…'
-        : `Running ${n} steps…`
-      : n === 1
-        ? '正在执行步骤…'
-        : `正在执行 ${n} 步…`
-    : failedCount > 0
-      ? isEn
-        ? `Ran ${n} ${n === 1 ? 'step' : 'steps'} · ${failedCount} need attention`
-        : `已执行 ${n} 步 · ${failedCount} 项需注意`
-      : pausedCount > 0
-        ? isEn
-          ? `Paused · ${steps.filter((s) => s.status === 'done').length} of ${n} done`
-          : `已暂停 · 已完成 ${steps.filter((s) => s.status === 'done').length}/${n} 步`
-        : interruptedCount > 0
-          ? isEn
-            ? `Stopped · ${steps.filter((s) => s.status === 'done').length} of ${n} done`
-            : `已停止 · 已完成 ${steps.filter((s) => s.status === 'done').length}/${n} 步`
-          : isEn
-            ? `Ran ${n} ${n === 1 ? 'step' : 'steps'} · ${seconds1(totalMs)}`
-            : `已执行 ${n} 步 · ${seconds1(totalMs)}`;
+  const title = !allDone ? (isEn ? 'Viewing page' : '正在查看网页')
+    : failedCount ? (isEn ? 'Incomplete steps: ' + failedCount : failedCount + ' 步未完成')
+    : pausedCount ? (isEn ? 'Waiting for you' : '等待你确认')
+    : interruptedCount ? (isEn ? 'Stopped' : '已停止')
+    : (isEn ? 'Completed ' + n + (n === 1 ? ' step' : ' steps') : '已完成 ' + n + ' 步');
 
   const state = !allDone
     ? 'running'
@@ -143,47 +123,18 @@ export const ThreadToolGroup: React.FC<{
           aria-controls={groupId}
           onClick={() => setManual(!open)}
         >
-          <span className="intra-th-tools__glyph" aria-hidden="true">
-            {!allDone ? (
-              <Loader2 size={13} className="intra-spin" />
-            ) : failedCount > 0 ? (
-              <AlertTriangle size={13} />
-            ) : pausedCount > 0 ? (
-              <Hand size={13} />
-            ) : interruptedCount > 0 ? (
-              <Square size={10} fill="currentColor" />
-            ) : (
-              <Check size={13} strokeWidth={2.4} />
-            )}
-          </span>
-          <span
-            key={allDone ? 'done' : 'run'}
-            className="intra-th-tools__title"
-            data-shimmer={!allDone ? '' : undefined}
-            data-text={title}
-          >
-            {title}
-          </span>
-          <span className="intra-th-tools__chev" aria-hidden="true">
-            <ChevronRight size={12} />
-          </span>
+          <ChatIcon name={!allDone ? 'Spin' : failedCount ? 'Error' : pausedCount ? 'Takeover' : interruptedCount ? 'Stop' : n === 1 && steps[0]?.action === 'read' ? 'Checked' : 'Success'} />
+          <span className="intra-th-tools__title">{title}</span>
+          <ChatIcon name="Fold" />
+          <small>{duration(totalMs, isEn)}</small>
         </button>
-        {onOpenActivity && (
-          <button type="button" className="uistack-msg-action-btn" onClick={onOpenActivity}>
-            {isEn ? 'View Action' : '查看 Action'} <ArrowUpRight size={13} />
-          </button>
-        )}
       </div>
-
       <div className="intra-th-tools__wrap" id={groupId} inert={!open || undefined}>
         <ul className="intra-th-tools__list">
           {steps.map((step) => {
-            const elapsed =
-              step.status === 'running'
-                ? seconds1(stepElapsedMs(step, now))
-                : step.elapsedMs !== undefined
-                  ? seconds1(step.elapsedMs)
-                  : '';
+            const elapsed = step.status === 'running' ? (isEn ? 'Running' : '执行中')
+              : step.elapsedMs !== undefined ? duration(step.elapsedMs, isEn) : '';
+            const label = chatStepTitle(step, isEn);
             const formattedDetail =
               step.detail === 'REF_LOCKED_HUMAN_ONLY'
                 ? isEn
@@ -201,27 +152,21 @@ export const ThreadToolGroup: React.FC<{
 
             return (
               <li key={step.id} className="intra-th-tool" data-status={step.status}>
-                <span className="intra-th-tool__mark" aria-hidden="true">
-                  {step.status === 'running' ? (
-                    <Loader2 size={11.5} className="intra-spin" />
-                  ) : step.status === 'failed' || step.status === 'blocked' ? (
-                    <AlertTriangle size={11.5} />
-                  ) : step.status === 'paused_human' ? (
-                    <Hand size={11.5} />
-                  ) : step.status === 'interrupted' ? (
-                    <Square size={8.5} fill="currentColor" />
-                  ) : (
-                    <Check size={11.5} strokeWidth={2.5} />
-                  )}
-                </span>
-                <span className="intra-th-tool__label" dir="auto" title={formattedDetail ? `${step.title} — ${formattedDetail}` : step.title}>
-                  {step.title}
+                <ChatIcon name={step.action === 'navigate' ? 'Navigate' : step.action === 'read' ? 'Read' : 'Scan'} />
+                <span className="intra-th-tool__label" dir="auto" title={formattedDetail ? `${label} — ${formattedDetail}` : label}>
+                  {label}
                   {showDetail && <span className="intra-th-tool__detail"> · {formattedDetail}</span>}
                 </span>
                 {elapsed && <span className="intra-th-tool__time intra-th-num">{elapsed}</span>}
+                {step.status !== 'pending' && <ChatIcon name={step.status === 'running' ? 'Busy'
+                  : step.status === 'paused_human' ? 'Takeover' : step.status === 'interrupted' ? 'Stop'
+                  : step.status === 'done' ? 'Done' : 'Failed'} />}
               </li>
             );
           })}
+          {onOpenActivity && <li><button className="chat-link" onClick={onOpenActivity}>
+            {isEn ? 'View Action' : '查看 Action'} <ArrowUpRight size={13} />
+          </button></li>}
         </ul>
       </div>
     </div>
@@ -426,9 +371,7 @@ export const ThreadDockSlot: React.FC<{
   const safeIndex =
     decisions.length > 0 ? Math.min(Math.max(0, activeIndex), decisions.length - 1) : 0;
   const current = decisions[safeIndex] ?? null;
-  const lastRef = useRef<ThreadDockDecision | null>(current);
-  if (current) lastRef.current = current;
-  const shown = current ?? lastRef.current;
+  const shown = current;
 
   const mode = !current ? 'none' : folded ? 'min' : 'full';
   const count = decisions.length;
@@ -482,224 +425,26 @@ const ThreadDock: React.FC<{
   onPage: (step: number) => void;
   onLater: () => void;
 }> = ({ decision: d, count, index, flash, isEn, dockRef, onPage, onLater }) => {
-  const qid = `intra-th-dock-q-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
-  const options = d.options.slice(0, 5);
-  const [selectedIdx, setSelectedIdx] = useState(() =>
-    Math.max(0, options.findIndex((o) => o.recommended)),
-  );
-  const [own, setOwn] = useState('');
-  const ownRef = useRef<HTMLInputElement>(null);
-
-  const [pulse, setPulse] = useState(false);
-  const firstFlashRef = useRef(flash);
-  useEffect(() => {
-    if (flash === firstFlashRef.current) return;
-    setPulse(true);
-    const t = window.setTimeout(() => setPulse(false), 700);
-    return () => window.clearTimeout(t);
-  }, [flash]);
-
-  const focusRow = (i: number) => {
-    setSelectedIdx(i);
-    dockRef.current?.querySelector<HTMLElement>(`[data-row="${i}"]`)?.focus();
-  };
-
-  const sendOwn = () => {
-    const text = own.trim();
-    if (!text) {
-      ownRef.current?.focus();
-      return;
-    }
-    setOwn('');
-    d.onCustomReply?.(text);
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      onLater();
-      return;
-    }
-    const target = e.target as HTMLElement;
-    if (target.getAttribute('role') !== 'option') return;
-
-    const num = Number(e.key);
-    if (num >= 1 && num <= options.length) {
-      e.preventDefault();
-      options[num - 1]?.onSelect();
-      return;
-    }
-    if (d.onCustomReply && (num === options.length + 1 || (e.key === 'ArrowDown' && selectedIdx === options.length - 1))) {
-      e.preventDefault();
-      ownRef.current?.focus();
-      return;
-    }
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      focusRow(Math.min(options.length - 1, selectedIdx + 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      focusRow(Math.max(0, selectedIdx - 1));
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      focusRow(0);
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      e.stopPropagation();
-      focusRow(options.length - 1);
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      options[selectedIdx]?.onSelect();
-    }
-  };
-
+  const [primary, secondary] = d.options;
+  const reading = d.id.startsWith('read:');
   return (
-    <div
-      ref={dockRef}
-      className="intra-th-dock"
-      role="group"
-      aria-labelledby={qid}
-      data-pulse={pulse ? '' : undefined}
-      onKeyDown={handleKeyDown}
-    >
-      <div className="intra-th-dock__head">
-        <span className="intra-th-dock__badge">{d.icon}{d.badge}</span>
-        <span className="intra-th-dock__task" title={d.taskLabel} dir="auto">
-          {d.taskLabel}
-        </span>
-        <span className="intra-th-dock__tools">
-          {count > 1 && (
-            <span className="intra-th-dock__pager">
-              <button
-                type="button"
-                className="intra-th-dock__page"
-                aria-label={isEn ? 'Previous decision' : '上一项'}
-                onClick={() => onPage(-1)}
-              >
-                <ChevronLeft size={12} />
-              </button>
-              <span className="intra-th-num" aria-live="polite">
-                {index + 1} / {count}
-              </span>
-              <button
-                type="button"
-                className="intra-th-dock__page"
-                aria-label={isEn ? 'Next decision' : '下一项'}
-                onClick={() => onPage(1)}
-              >
-                <ChevronRight size={12} />
-              </button>
-            </span>
-          )}
-          <button
-            type="button"
-            className="intra-th-dock-link"
-            aria-keyshortcuts="Escape"
-            onClick={onLater}
-          >
-            {isEn ? 'Later' : '稍后处理'}
-          </button>
-        </span>
+    <div ref={dockRef} className="chat-box" data-flash={flash} role="region" aria-label={d.badge}>
+      <h3>{d.icon}{d.badge}
+        {count > 1 && <span className="chat-pages">
+          <button onClick={() => onPage(-1)} aria-label={isEn ? 'Previous' : '上一项'}><ChevronLeft size={14} /></button>
+          {index + 1} / {count}
+          <button onClick={() => onPage(1)} aria-label={isEn ? 'Next' : '下一项'}><ChevronRight size={14} /></button>
+        </span>}
+        {count === 1 && reading && <small>{isEn ? 'Pending' : '待确认'}</small>}
+      </h3>
+      {!reading && <p>{d.question}</p>}
+      <dl>{d.facts?.map(f => <React.Fragment key={f.label}><dt>{f.label}</dt><dd>{f.value}</dd></React.Fragment>)}</dl>
+      {reading && <p className="chat-explain">{d.question}</p>}
+      <div className="chat-buttons">
+        {[secondary, primary].map(option => option && <button key={option.id} title={option.summary}
+          onClick={option.onSelect}>{option.title}</button>)}
       </div>
-
-      <p id={qid} className="intra-th-dock__q" dir="auto">
-        {d.question}
-      </p>
-
-      {d.facts && d.facts.length > 0 && (
-        <dl className="intra-th-dock__facts">
-          {d.facts.slice(0, 3).map((f) => (
-            <div key={f.label}>
-              <dt>{f.label}</dt>
-              <dd dir="auto" title={f.value}>
-                {f.value}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
-
-      <div className="intra-th-dock__rows" role="listbox" aria-labelledby={qid}>
-        {options.map((opt, i) => (
-          <button
-            key={opt.id}
-            type="button"
-            role="option"
-            className="intra-th-opt"
-            data-action={opt.id}
-            data-row={i}
-            aria-selected={i === selectedIdx}
-            aria-keyshortcuts={String(i + 1)}
-            tabIndex={i === selectedIdx ? 0 : -1}
-            onFocus={() => setSelectedIdx(i)}
-            onClick={opt.onSelect}
-          >
-            <span className="intra-th-opt__num intra-th-num" aria-hidden="true">
-              {i + 1}
-            </span>
-            <span className="intra-th-opt__text">
-              <span className="intra-th-opt__title" dir="auto">
-                {opt.title}
-              </span>
-              {opt.summary && (
-                <span className="intra-th-opt__summary" dir="auto">
-                  {opt.summary}
-                </span>
-              )}
-            </span>
-            {opt.recommended && (
-              <span className="intra-th-opt__tag">{isEn ? 'Recommended' : '推荐'}</span>
-            )}
-          </button>
-        ))}
-      </div>
-
-      {d.onCustomReply && (
-        <div
-          className="intra-th-own"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) ownRef.current?.focus();
-          }}
-        >
-          <span className="intra-th-opt__num intra-th-num" aria-hidden="true">
-            {options.length + 1}
-          </span>
-          <input
-            ref={ownRef}
-            className="intra-th-own__input"
-            value={own}
-            placeholder={
-              d.customPlaceholder ||
-              (isEn ? 'Or type a new instruction…' : '或输入新的指令替代继续…')
-            }
-            aria-label={isEn ? 'Custom reply' : '输入替代指令'}
-            aria-keyshortcuts={String(options.length + 1)}
-            dir="auto"
-            onChange={(e) => setOwn(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                sendOwn();
-              } else if (e.key === 'ArrowUp' && !own) {
-                e.preventDefault();
-                focusRow(options.length - 1);
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="intra-th-own__send"
-            aria-label={isEn ? 'Send' : '发送'}
-            data-shown={own.trim() ? '' : undefined}
-            onClick={sendOwn}
-          >
-            <ArrowUp size={13} strokeWidth={2.2} />
-          </button>
-        </div>
-      )}
+      <button className="chat-link chat-fold" onClick={onLater}>{isEn ? 'Collapse' : '收起'}</button>
     </div>
   );
 };
@@ -739,7 +484,7 @@ export const ThreadCitationRow: React.FC<{
 
   if (sources.length === 0) return null;
 
-  const badgeSources = sources.slice(0, 4);
+
   const visibleSources = showAll ? sources : sources.slice(0, 4);
   const countLabel = isEn
     ? `${sources.length} ${sources.length === 1 ? 'source' : 'sources'}`
@@ -756,7 +501,7 @@ export const ThreadCitationRow: React.FC<{
     }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const items = Array.from(
-        wrapRef.current?.querySelectorAll<HTMLButtonElement>('.intra-cite-item') ?? [],
+        wrapRef.current?.querySelectorAll<HTMLButtonElement>('.chat-source') ?? [],
       );
       if (items.length === 0) return;
       e.preventDefault();
@@ -779,52 +524,26 @@ export const ThreadCitationRow: React.FC<{
         aria-controls={listId}
         onClick={() => setOpen((prev) => !prev)}
       >
-        <span className="intra-cite-badges" aria-hidden="true">
-          {badgeSources.map((src) => {
-            const clean = src.domain.replace(/^www\./i, '').trim();
-            const ch = clean ? clean[0]!.toUpperCase() : '';
-            return (
-              <span key={src.id} className="intra-cite-badge">
-                {ch || <Globe size={9} />}
-              </span>
-            );
-          })}
-        </span>
-        <span className="intra-cite-label intra-th-num">{countLabel}</span>
-        <ChevronDown
-          size={12}
-          className={`intra-cite-chev ${open ? 'is-open' : ''}`}
-          aria-hidden="true"
-        />
+        <ChatIcon name="Navigate" />
+        <strong>{sources[0]?.title}</strong> · {countLabel}
+        <ChatIcon name="Down" />
       </button>
 
       {open && (
-        <div id={listId} className="intra-cite-card" role="region" aria-label={countLabel}>
-          <ul className="intra-cite-list">
-            {visibleSources.map((src, idx) => (
-              <li key={src.id}>
-                <button
-                  type="button"
-                  className="intra-cite-item"
-                  onClick={() => {
-                    onSelectSource(src);
-                    setOpen(false);
-                  }}
-                >
-                  <span className="intra-cite-item__idx intra-th-num">{idx + 1}</span>
-                  <span className="intra-cite-item__copy">
-                    <span className="intra-cite-item__title" dir="auto">
-                      {src.title}
-                    </span>
-                    <span className="intra-cite-item__domain" dir="auto">
-                      {src.domain}
-                    </span>
-                  </span>
-                  <ArrowUpRight size={12.5} className="intra-cite-item__arrow" aria-hidden="true" />
+        <div id={listId} className="chat-box" role="region" aria-label={countLabel}>
+          {visibleSources.map((src, idx) => (
+            <React.Fragment key={src.id}>
+              <h3><ChatIcon name="Globe" />{src.title}<small>E{idx + 1}</small></h3>
+              <p>{src.domain}</p>
+              {src.quote && <blockquote>{src.quote}</blockquote>}
+              <div className="chat-buttons">
+                <button onClick={() => { setOpen(false); chipRef.current?.focus(); }}>{isEn ? 'Collapse' : '收起'}</button>
+                <button className="chat-source" onClick={() => { onSelectSource(src); setOpen(false); }}>
+                  {isEn ? 'Go to source' : '定位到原文'}
                 </button>
-              </li>
-            ))}
-          </ul>
+              </div>
+            </React.Fragment>
+          ))}
           {sources.length > 4 && !showAll && (
             <button
               type="button"
@@ -999,11 +718,11 @@ export const ThreadQueuedFollowUps: React.FC<{
             {isPaused ? (
               <Pause size={10.5} fill="currentColor" />
             ) : (
-              <span className={`intra-queue-head__dot ${isRunning ? 'is-live' : ''}`} />
+              <ChatIcon name="Clock" />
             )}
           </span>
           <span className="intra-queue-head__count intra-th-num">
-            {isEn ? `Queued (${items.length})` : `排队中 (${items.length})`}
+            {isEn ? `Queued (${items.length})` : `排队中 · ${items.length}`}
           </span>
           <span className="intra-queue-head__status" dir="auto">
             {statusText}
@@ -1060,7 +779,7 @@ export const ThreadQueuedFollowUps: React.FC<{
                 </div>
               )}
 
-              <div className="intra-queue-actions">
+              <div className="intra-queue-actions" data-single={items.length === 1}>
                 <button
                   type="button"
                   className="intra-queue-btn"
@@ -1089,7 +808,7 @@ export const ThreadQueuedFollowUps: React.FC<{
                   disabled={isEditing}
                   onClick={() => startEdit(item)}
                 >
-                  <Pencil size={10.5} />
+                  <ChatIcon name="Edit" />
                 </button>
                 <button
                   type="button"
@@ -1098,7 +817,7 @@ export const ThreadQueuedFollowUps: React.FC<{
                   title={isEn ? 'Remove' : '移除'}
                   onClick={() => onRemove(item.id)}
                 >
-                  <X size={11.5} />
+                  <ChatIcon name="Close" />
                 </button>
               </div>
             </li>

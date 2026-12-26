@@ -18,6 +18,7 @@ import {
   type ActionGraphRule,
   type ActionStateGraphSnapshot,
 } from './action-state-graph.ts';
+import type { IssueContext, IssueProject } from './issue-repair.ts';
 import { ActivityEventLog, type ActivityEvent } from './activity-events.ts';
 import { createHash } from 'node:crypto';
 import {
@@ -68,6 +69,7 @@ export interface AgentPlanStep {
   stateFingerprint?: string;
   /** Set on rewind branches when the reloaded page no longer matches the checkpoint state. */
   checkpointStale?: boolean;
+  /** Task step duration once complete. Legacy unscoped checkpoints use session offsets. */
   elapsedMs?: number;
   timestamp: string;
 }
@@ -255,6 +257,7 @@ export interface SafeBrowserAgentControllerOptions {
   harness?: HarnessConfig;
   onStateChanged?: (state: AgentSessionState) => void;
   resolveStarterErrorUrl?: () => string;
+  issueProject?: IssueProject;
   callLlmChat?: (
     systemPrompt: string,
     userPrompt: string,
@@ -793,7 +796,7 @@ export class SafeBrowserAgentController {
     return grant ? this.externalRunToken : this.activeRunToken;
   }
 
-  private activeLoop?: 'chat' | 'demo' | 'review';
+  private activeLoop?: 'chat' | 'demo' | 'review' | 'issue';
   private activeTaskMeta?: { taskId: string; taskGoal: string };
   private llmContextSeq = 0;
   private llmContextKey = 'offline';
@@ -828,6 +831,7 @@ export class SafeBrowserAgentController {
       this.llmContextKey = options.modelContextKey ?? 'llm_initial';
       this.egress.bindRecipient('agent_model', this.llmContextKey);
     }
+    if (options.issueProject) this.egress.bindRecipient('issue_model', options.issueProject.recipient);
     // The action-state graph is a derived view of the unified event stream (design doc §6.2).
     this.activityLog.subscribe((event) => this.projectEventToActionGraph(event));
     this.state = {
@@ -874,6 +878,8 @@ export class SafeBrowserAgentController {
   }
 
   private canSteer(): boolean {
+    if (this.activeLoop === 'issue') return !this.options.isFrozen() &&
+      (this.state.status === 'running' || this.state.takeoverActive);
     return (
       this.state.status === 'running' &&
       this.activeLoop === 'chat' &&
@@ -1086,9 +1092,15 @@ export class SafeBrowserAgentController {
       browserTaskId: grant?.taskId,
       actor: step.actor ?? this.state.actor,
       parentId: step.parentId !== undefined ? step.parentId : this.state.headStepId,
-      elapsedMs: Math.max(0, now - this.sessionStartedAtMs),
       url: step.url ?? (grant ? grant.refs.getSnapshot(grant.tabId)?.sanitizedUrl : this.lastKnownUrl),
     };
+    // Leave running task steps untimed until updateStep measures their own duration.
+    // A session offset here would be counted again for every action in the chat.
+    if (!entry.taskId && !entry.browserTaskId) {
+      entry.elapsedMs = Math.max(0, now - this.sessionStartedAtMs);
+    } else if (entry.status !== 'running' && entry.status !== 'pending') {
+      entry.elapsedMs ??= 0;
+    }
     this.state.steps.push(entry);
     this.state.headStepId = entry.id;
     if (this.state.steps.length > 40) {
@@ -1382,7 +1394,7 @@ export class SafeBrowserAgentController {
 
   // One generation owns both browser operations and their follow-up messages.
   // Invalidating it also retires paused loops, even when the engine cannot cancel I/O.
-  private switchRun(next?: 'chat' | 'demo' | 'review', keepAssigned = Boolean(next)): number {
+  private switchRun(next?: 'chat' | 'demo' | 'review' | 'issue', keepAssigned = Boolean(next)): number {
     if (this.activeLoop === 'review' && this.state.controlReview) {
       this.state.controlReview.stage = 'cancelled';
     }
@@ -1854,6 +1866,13 @@ export class SafeBrowserAgentController {
       return this.getState();
     }
 
+    // Local checkpoints are reloadable only for the app's bundled sample.
+    // A client or browser lease never receives the internal file capability.
+    const localFile = target.url?.startsWith('file://');
+    const starter = localFile && !target.principalId && !target.browserTaskId &&
+      target.url === this.options.resolveStarterErrorUrl?.();
+    if (localFile && !starter) return this.getState();
+
     const engine = this.options.getBrowserEngine();
     const canNavigate =
       typeof target.url === 'string' &&
@@ -1886,11 +1905,12 @@ export class SafeBrowserAgentController {
       this.refRegistry.invalidateTab(tabId);
     }
     this.state.lastStateFingerprint = undefined;
-    this.state.headStepId = target.id;
 
     if (canNavigate && target.url && engine.navigateControlled) {
       this.assertCanAct(this.state.actor || 'Intra AI', tabId ?? undefined, target.url);
-      const nav = await engine.navigateControlled(tabId ?? 'tab_1', target.url);
+      const nav = await engine.navigateControlled(
+        tabId ?? 'tab_1', target.url, starter ? { allowFile: true } : undefined,
+      );
       if (this.activeRunToken !== runToken) return this.getState();
       this.state.activeTabId = nav.tabId;
       this.lastKnownUrl = nav.sanitizedUrl;
@@ -2651,6 +2671,110 @@ export class SafeBrowserAgentController {
     }, grant);
   }
 
+  private async runIssueRepair(project: IssueProject, goal: string, preferredTabId?: string) {
+    const token = this.switchRun('issue');
+    const taskId = 'task_' + token;
+    this.activeTaskMeta = { taskId, taskGoal: goal };
+    const abort = new AbortController();
+    this.activeLlmAbort = abort;
+    this.state.status = 'running';
+    this.state.goal = goal;
+    this.state.actor = 'Intra';
+    this.addMessage('user', goal);
+    const engine = this.options.getBrowserEngine();
+    const role = (id: string): Principal => ({
+      id: 'issue_' + id, type: 'builtin', ownerUserId: this.options.ownerUserId ?? 'user_local',
+    });
+    const active = () => {
+      if (abort.signal.aborted || token !== this.activeRunToken || this.options.isFrozen()) throw new Error();
+    };
+    let stage = '打开并核对 GitHub Issue';
+    let pending: AgentPlanStep | undefined;
+    try {
+      const reader = role('reader');
+      this.assertCanAct(reader, preferredTabId, project.url);
+      const { tabId } = await this.navigate({ ...reader, label: 'Intra' }, project.url, preferredTabId);
+      active();
+      const checkpoint = await engine.getTaskIdentity?.(tabId, true);
+      if (!checkpoint) throw new Error();
+      const guard = async () => {
+        do {
+          await this.waitForResume(token);
+          active();
+          const identity = await engine.getTaskIdentity?.(tabId, true);
+          active();
+          if (engine.getActiveTabId?.() !== tabId || identity !== checkpoint ||
+              !engine.listControlledTabs?.().some(t => t.tabId === tabId && t.sanitizedUrl === project.url)) {
+            throw new Error();
+          }
+        } while (this.state.takeoverActive);
+      };
+      await guard();
+      this.assertCanAct(reader, tabId, project.url);
+      const page = await engine.observePage?.(tabId);
+      if (!page || page.tabId !== tabId || page.authWallDetected || page.sanitizedUrl !== project.url ||
+          !project.matches(page.title, page.visibleText)) throw new Error();
+      await guard();
+      this.addMessage('assistant', '已核对公开 Issue。将使用独立 Codex 会话诊断、编程和复核。只交付本地补丁。');
+      const context: IssueContext = {
+        signal: abort.signal,
+        steering: () => this.pendingSteerHints.splice(0),
+        step: async (actor, title, work) => {
+          await guard();
+          stage = title;
+          pending = this.addStep({ title, tabId, actor, action: 'read', status: 'running' });
+          const result = await work();
+          await guard();
+          this.updateStep(pending.id, { status: 'done' });
+          pending = undefined;
+          return result;
+        },
+        ask: async (id, prompt) => {
+          const principal = role(id);
+          let taints: readonly string[] | undefined;
+          do {
+            await guard();
+            taints = await engine.getSessionTaints?.(tabId);
+            active();
+          } while (this.state.takeoverActive);
+          this.assertCanAct(principal, tabId, project.url);
+          if (this.options.permissions.evaluatePolicy({
+            principal, taskId, action: 'model:send_excerpts', resourceRef: tabId, resourceUri: project.url,
+          }) === 'deny') throw new Error();
+          const decision = this.egress.check({
+            channel: 'model', slot: 'issue_model', recipientKey: project.recipient,
+            principalId: principal.id, operationId: 'op_' + (++this.operationSeq),
+            payload: prompt, sessionTaints: [...(taints ?? [])], tabRef: tabId,
+          });
+          if (!decision.allowed) throw new Error();
+          const reply = await project.invoke(id, prompt, abort.signal);
+          await guard();
+          return reply;
+        },
+      };
+      const result = await project.run(context);
+      stage = '交付补丁';
+      await guard();
+      if (this.pendingSteerHints.length) throw new Error();
+      const summary = result.publish();
+      this.state.status = 'completed';
+      this.addMessage('assistant', summary);
+    } catch {
+      if (token === this.activeRunToken) {
+        if (pending) this.updateStep(pending.id, { status: 'failed' });
+        this.state.status = 'stopped';
+        this.addMessage('assistant', '未交付补丁，请核对当前页面、权限或执行结果。失败阶段：' + stage);
+      }
+    } finally {
+      if (token === this.activeRunToken) {
+        this.activeLlmAbort = undefined;
+        this.finishRun(token);
+        this.emit();
+      }
+    }
+    return this.getState();
+  }
+
   // ===== Interactive AI Chat Loop (zero-key local planner + optional BYOK LLM planner) =====
 
   async runChatGoal(
@@ -2668,6 +2792,15 @@ export class SafeBrowserAgentController {
     if (!trimmed) return this.getState();
 
     const readOnly = Boolean(options?.readOnly);
+    if (this.activeLoop === 'issue') return this.getState();
+    const project = this.options.issueProject;
+    if (project?.accepts(trimmed)) {
+      if (this.activeLoop || this.isPausedForHuman() || this.options.isFrozen() || readOnly || options?.regenerateMessageId ||
+          this.activeLeases.size) {
+        return this.getState();
+      }
+      return this.runIssueRepair(project, trimmed, preferredTabId);
+    }
     const actor = options?.actorLabel?.trim() || 'Intra AI';
     const replaceGoal = this.state.status === 'stopped' || this.activeLoop === 'demo';
     const runToken = this.switchRun('chat');
@@ -3665,7 +3798,6 @@ export class SafeBrowserAgentController {
         this.updateStep(planStep.id, {
           status: 'done',
           title: '生成回答完成',
-          elapsedMs: Date.now() - this.sessionStartedAtMs,
         });
         this.recordTrace({
           actor,
@@ -3689,7 +3821,6 @@ export class SafeBrowserAgentController {
       this.updateStep(planStep.id, {
         status: 'done',
         title: `规划工具调用（${resp.toolCalls.length} 项）`,
-        elapsedMs: Date.now() - this.sessionStartedAtMs,
       });
 
       messages.push({

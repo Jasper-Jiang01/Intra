@@ -1,15 +1,5 @@
-import {
-  ArrowLeft,
-  ArrowRight,
-  Compass,
-  Globe,
-  Loader2,
-  PanelLeft,
-  Plus,
-  RotateCw,
-  Settings,
-  X,
-} from 'lucide-react';
+import { Globe, Loader2 } from 'lucide-react';
+import { ActionIcon } from './ui/action-icon';
 import { useState } from 'react';
 import type { BrowserTabInfo } from '../../shared/ipc-types.ts';
 import type { ActiveSurface } from '@/lib/app-helpers';
@@ -31,6 +21,7 @@ function TabFavicon({ src }: { src?: string }) {
 }
 
 export interface LeftTabsRailProps {
+  preview?: boolean;
   collapsed: boolean;
   onCollapse: () => void;
   activeWebTab: BrowserTabInfo | null;
@@ -46,6 +37,7 @@ export interface LeftTabsRailProps {
 }
 
 export function LeftTabsRail({
+  preview,
   collapsed,
   onCollapse,
   activeWebTab,
@@ -76,7 +68,7 @@ export function LeftTabsRail({
             aria-label={t('toolbar.toggleLeftSidebarCollapse')}
             onClick={onCollapse}
           >
-            <PanelLeft size={15} />
+            <ActionIcon name="PanelLeft" />
           </button>
 
           <div className="nav-group">
@@ -87,7 +79,7 @@ export function LeftTabsRail({
               onClick={() => activeWebTab && void window.intra.tabs.goBack(activeWebTab.id)}
               title={t('toolbar.back')}
             >
-              <ArrowLeft size={15} />
+              <ActionIcon name="ArrowLeft" />
             </button>
             <button
               type="button"
@@ -96,7 +88,7 @@ export function LeftTabsRail({
               onClick={() => activeWebTab && void window.intra.tabs.goForward(activeWebTab.id)}
               title={t('toolbar.forward')}
             >
-              <ArrowRight size={15} />
+              <ActionIcon name="ArrowRight" />
             </button>
             <button
               type="button"
@@ -105,7 +97,7 @@ export function LeftTabsRail({
               onClick={() => activeWebTab && void window.intra.tabs.reload(activeWebTab.id)}
               title={t('toolbar.reload')}
             >
-              <RotateCw size={14} className={activeWebTab?.isLoading ? 'spin' : ''} />
+              <span className={activeWebTab?.isLoading ? 'spin' : ''}><ActionIcon name="RotateCw" /></span>
             </button>
           </div>
         </div>
@@ -121,6 +113,7 @@ export function LeftTabsRail({
           </div>
           {visibleTabs.map((tab) => {
             const isActive = surface?.kind === 'web' && surface.tabId === tab.id;
+            const title = isActive && preview ? 'DEMO-001 · 报错' : tab.title || t('common.newTab');
             const isAiTarget = aiTargetTabId === tab.id;
             return (
               <div
@@ -128,7 +121,7 @@ export function LeftTabsRail({
                 role="tab"
                 tabIndex={0}
                 aria-selected={isActive}
-                title={tab.title || t('common.newTab')}
+                title={title}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
@@ -141,12 +134,12 @@ export function LeftTabsRail({
                 {tab.isLoading ? (
                   <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
                 ) : tab.isNewTab ? (
-                  <Compass size={13} style={{ flexShrink: 0, opacity: 0.7 }} />
+                  <ActionIcon name="Compass" />
                 ) : (
                   <TabFavicon src={tab.faviconUrl} />
                 )}
 
-                <span className="tab-label">{tab.title || t('common.newTab')}</span>
+                <span className="tab-label">{title}</span>
                 {isAiTarget && (
                   <span
                     className="ego-space-ai-pulse"
@@ -175,7 +168,7 @@ export function LeftTabsRail({
                     void window.intra.tabs.close(tab.id);
                   }}
                 >
-                  <X size={12} />
+                  <ActionIcon name="Close" />
                 </button>
               </div>
             );
@@ -187,8 +180,8 @@ export function LeftTabsRail({
             title={t('toolbar.newIsolatedTabTitle')}
             onClick={onNewTab}
           >
-            <Plus size={14} style={{ flexShrink: 0 }} />
-            <span>{t('toolbar.newTabBtn')}</span>
+            <ActionIcon name="Plus" />
+            <span>{t('toolbar.newTabBtn')}</span><kbd className="act-shortcut">⌘ T</kbd>
           </button>
         </div>
 
@@ -201,7 +194,7 @@ export function LeftTabsRail({
             aria-label={t('toolbar.settingsAria')}
             onClick={onOpenSettings}
           >
-            <Settings size={15} />
+            <ActionIcon name="Settings" />
             {t('settings.dialogAria')}
           </button>
         </div>
