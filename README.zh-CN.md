@@ -7,107 +7,77 @@
 [![Offline Eval](https://img.shields.io/badge/Offline%20Eval-10%2F10%20PASS-059669.svg)](#benchmark)
 [![CI](https://img.shields.io/github/actions/workflow/status/Jasper-Jiang01/Intra/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
 
-**Intra 是一款面向多 Agent 协作的本地浏览器。看清每个 Agent 的操作，决定哪些数据可以分享。**
+**Intra 是一个为人和 AI Agent 共同设计的多 Agent 协作浏览器，让用户在安全、透明、可控的环境中调度多个 Agent 完成工作。**
 
-在已登录的内部系统里，让 **Claude Code**、**Cursor**、**Codex** 或其他 Agent 协助排障、查资料、填草稿。打开右侧「Action」，按 Agent 查看最近的浏览器操作和数据交付记录。动态只展示操作、结果和数量，不展示网页正文或填入的值。
+你可以直接在 **Chat** 里交代任务，也可以从 Codex、Claude Code 或 Cursor 通过 **MCP** 调用 Intra。网页留在眼前，右侧 **Action** 记录谁在操作、做了什么、结果如何。你可以随时暂停、接管，或确认把同一页交给另一个 Agent。
 
-- **默认只读**。Agent 申请读取后，你先在本机预览脱敏内容、选择字段，再决定是否批准。「已批准」和「已交付」分开显示。客户端领取一次后，Intra 会清除本地待交付副本。你仍可通过来源标记回到原页面核对。
-- **单独授权网页操作**。开启 `browser_actions` 并绑定一个标签页后，客户端可以查看控件结构、导航、点击、滚动和填写草稿。密码、提交、删除和支付等受保护控件仍由人操作。
-- **正文另行授权**。只有额外开启 `page_content`，客户端才能通过观察直接获取绑定标签页的正文，每次最多 6,000 个字符，无需逐次审批。
+[![Intra 实机演示，展示 Chat、MCP 和 Cherry Studio 多 Agent 协作](docs/intra-overview.gif)](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/intra-overview.mp4)
 
----
+**[观看 48 秒实机演示](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/intra-overview.mp4)**　·　[从源码启动](#从源码启动)　·　[接入外部 Agent](#通过-mcp-接入外部-agent)　·　[权限说明](#权限与数据边界)
 
-## 从 GitHub Issue 到本地 PR 草稿
+## 两种工作模式
 
-[![Intra 浏览器演示，右侧 Action 同步显示选取 Issue、修改代码、运行测试和填写草稿的过程](docs/demo-cherry-studio-29986.gif)](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/demo-cherry-studio-29986.mp4)
+| 从哪里开始 | 谁决定下一步 | 在哪里看结果 |
+| --- | --- | --- |
+| **Chat** · 在 Intra 中提问 | 你配置的模型提出操作，Intra 校验后在浏览器中执行 | Chat 返回答案和来源，Action 展示过程 |
+| **MCP** · 在外部 Agent 中下达任务 | 外部 Agent 调用已授权的 Intra 工具。Intra 无需配置模型密钥 | 外部 Agent 返回答案，Action 展示对应客户端、授权和操作 |
 
-**[观看浏览器实录 · 3 分 28 秒 · MP4](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/demo-cherry-studio-29986.mp4)**
+**试试视频里的任务。** 在 Intra 打开 [Python 官方教程](https://docs.python.org/3/tutorial/index.html)，从目录页顶部开始。
 
-Antigravity 通过 Intra MCP 打开 [Cherry Studio #29986](https://github.com/CherryHQ/cherry-studio/issues/29986)，定位自动发送队列的相关代码。Codex 随后切换到另一个标签页，在 code-server 中复现问题、修改模型检查逻辑、运行 530 项相关测试，并将 PR 草稿保存到本地。
+> 先观察当前页面，向下滚动一次，再告诉我第三章的英文标题。不要点击、输入或跳转。
 
-本次录制使用临时扩展，在右侧 Action 面板实时显示浏览器操作、文件修改和测试进度。全程未向 Cherry Studio 推送代码或创建 PR。
+- **00:04 · Chat**　模型先观察页面，再滚动 520 像素。Chat 给出标题 *An Informal Introduction to Python*，并附上原网页。录制时 Intra 通过临时本地适配器连接 Codex，日常使用可直接配置兼容的模型 API。
+- **00:16 · MCP**　外部 Codex 在分配的标签页执行观察、滚动、再观察。第二次观察返回 37 个控件，正文为 0 个字符。仅凭链接标签就能找到同一标题。
 
----
+### 00:28 · 三个角色协作修复一个真实 Issue
 
-## 30 秒真实操作演示
+[Cherry Studio #29699](https://github.com/CherryHQ/cherry-studio/issues/29699) 中，更新器会把部分网络故障误报为应用错误。Intra 在隔离副本里复现问题，分别调度独立的 Codex 会话负责诊断、编程和复核。中途接管并追加测试要求后，编程 Agent 根据复核意见再次修改补丁。
 
-![Intra 多 Agent 协同实机演示](docs/demo-multi-agent.gif)
+**修复前 50 项测试中有 9 项失败。补充回归用例后，55 项全部通过。** 最终交付本地补丁，未向上游推送或创建 PR。
 
-> **macOS 桌面端实机录制的多 Agent 协同排障案例**：[查看 / 下载高清 MP4（`docs/demo-multi-agent.mp4`，1.4 MB）](docs/demo-multi-agent.mp4) · 本地重放可执行 `INTRA_AUTO_DEMO=multi-agent pnpm dev`（或在 Intra 右侧面板点击「实机演示：多 Agent 协作」）。如需无界面体验只读气闸双客户端演练（`intra_request_read` → 全展开预览 → 读完即焚 → `E1` 回跳），可运行 `pnpm demo:triage`。
+这是针对该 Issue 的开发版验收，使用固定代码版本和限定的修改范围。普通 Chat 和发行版默认关闭此入口。[查看运行要求与复现步骤](docs/issue-repair.md)
 
-| 步骤 | 协作 Agent | 隔离视口中真实发生的动作 |
-|---|---|---|
-| `1` | **Claude Code** | 在 Intra 隔离会话中打开脱敏内部报错面板（`ISSUE-48291`），并扫描可交互元素（`observePage`）。 |
-| `2` | **Gemini** | 向下滚动查看调用堆栈与面包屑日志，并刷新元素引用（`@N`）。 |
-| `3` | **Cursor** | 点击非高危安全按钮（`@1 Resolve Issue`），并滚动到评论草稿区。 |
-| `4` | **Codex** | 在页面草稿框（`@3 comment-draft`）中实时填入排障草稿说明，同时保持密码/Webhook 输入框不被触碰。 |
-| `5` | **Codex → 人类** | 尝试点击高危删除按钮（`@2 Delete & Discard`）→ 立即触发 `REF_LOCKED_HUMAN_ONLY` 硬拦截，冻结流程并交由人类接管（`paused_human`）。 |
+## 从源码启动
 
----
-
-## 三个典型使用场景
-
-### 1. 线上报错与 APM 排障（Sentry、云日志、内部监控后台）
-* **实际痛点**：通过裸 Chrome CDP 或手动整页复制把受 SSO 保护的报错页交给编程 Agent，容易泄露 `Authorization` 头、`Cookie` 令牌、Webhook 密钥或 URL 参数凭证，还可能把堆栈写进本地日志。
-* **Intra 解法**：Agent 仅通过 `read_airlock` 申请读取当前报错记录；Intra 在预览前完成密钥脱敏与隐藏节点剥离，人工批准后单次交付并绑定 `E1` 锚点，SQLite 中零原始正文、零堆栈落盘。
-
-### 2. 私有内部文档与知识库（飞书、Notion、内部 Confluence）
-* **实际痛点**：整页抓取型工具会把左侧目录树里的其他机密文档标题、草稿内容和工作区切换栏一并倾倒给模型。
-* **Intra 解法**：隔离提取仅聚焦当前激活文档正文与结构化表格（支持同源 `<iframe>` 与 ARIA 表格），自动剥离侧栏目录树、草稿与编辑器输入内容。
-
-### 3. 企业 B 端管理后台与 CRM / 工单抽屉
-* **实际痛点**：在单页应用（SPA）后台里，切换客户记录或租户时 URL 往往不会变化，容易导致 Agent 静默读错记录，或误点删除/提交等破坏性按钮。
-* **Intra 解法**：每次审批快照都绑定 `(客户端凭据, 租户, 项目, 记录主键, 文档版本, DOM 哈希)`，同 URL 切换立即作废旧预览（`SOURCE_STATE_CHANGED`）。显式开启 `browser_actions` 协助草稿填写时，密码、提交、删除、支付控件始终硬锁定交由人类点击（`REF_LOCKED_HUMAN_ONLY`）。
-
----
-
-## 下载与安装
-
-环境要求：**macOS**、**Node.js `>= 22.5`**（使用内置 `node:sqlite`）、**`pnpm >= 10`**。
-
-### 从源码启动（当前推荐）
+推荐使用 macOS、Node.js 22 的最新维护版本和 pnpm 10。
 
 ```bash
 git clone https://github.com/Jasper-Jiang01/Intra.git
 cd Intra
-pnpm install && pnpm build:mcp
+pnpm install --frozen-lockfile
+pnpm build:mcp
 pnpm dev
 ```
 
-`pnpm dev` 会启动 Intra 桌面控制面与 macOS 顶部菜单栏图标，Intra 内部无需填写任何大模型 API Key。
+第一次打开可以选「用示例试一次」，在本机预览脱敏字段、批准一次读取并回查证据。这个演练无需模型密钥或外部客户端。
 
-### 预编译 macOS `.dmg` 与 Homebrew Cask
+### 在 Chat 中连接模型
 
-仓库已预置桌面端发布流水线（`.github/workflows/release.yml`）与 Homebrew Cask 模板（`packaging/homebrew/intra.rb`）。在首个已签名正式安装包发布前，请以上述源码方式安装运行。
+1. 打开 **设置 → 模型与 API**，选择支持工具调用的云端或本地模型，按服务要求填写接口地址、模型 ID 和密钥。
+2. 点击「测试连接」，成功后点击「保存并应用」。模型服务会收到任务所需的提示和网页上下文。先用公开页面测试。
+3. 打开目标页面，在 Chat 发送任务。切换到 Action 核对执行过程。登录、提交、删除和付款等敏感步骤由你完成。
 
----
+## 通过 MCP 接入外部 Agent
 
-## 连接 Claude Code / Cursor / Codex
-
-保持 Intra 运行，在第二个终端执行配对命令。
-
-### 一键自动写入配置（Claude Code / Cursor / Antigravity）
+保持 Intra 运行，在另一个终端进入仓库。下面的命令会请求配对并更新所选客户端的本机配置，只运行你需要的一条。
 
 ```bash
-# Claude Code (~/.claude.json，文件权限 0600)
 node packages/mcp-server/dist/cli.js pair --target claude
-
-# Cursor (~/.cursor/mcp.json，文件权限 0600)
 node packages/mcp-server/dist/cli.js pair --target cursor
-
-# Antigravity (~/.gemini/config/mcp_config.json，文件权限 0600)
 node packages/mcp-server/dist/cli.js pair --target antigravity
 ```
 
-### Codex CLI 及其他标准 stdio MCP 客户端
+<details>
+<summary><strong>Codex CLI 和其他 stdio 客户端的手动配置</strong></summary>
 
-先打印当前环境自动发现的 Socket 路径与配置模板：
+Codex 需要手动配置。下面的命令用现有 JSON 写入方式为 Codex 单独配对。`--config` 指定独立文件，请保留这个参数，以免写入 Cursor 的默认配置。
 
 ```bash
-node packages/mcp-server/dist/cli.js print-config --label "Codex"
+node packages/mcp-server/dist/cli.js pair --target cursor --label Codex \
+  --config "$HOME/.codex/intra.json"
 ```
 
-在 `~/.codex/config.toml` 中添加以下配置，将 `args` 替换为本机 `packages/mcp-server/dist/cli.js` 的绝对路径，并填入配对确认后获得的 `INTRA_AGENT_TOKEN`：
+在 Intra 确认配对后，用本地编辑器打开 `~/.codex/intra.json`。将 `mcpServers.intra` 中的实际值按以下结构填入 `~/.codex/config.toml`，已有同名配置时更新对应条目。
 
 ```toml
 [mcp_servers.intra]
@@ -115,23 +85,22 @@ command = "node"
 args = ["/absolute/path/to/Intra/packages/mcp-server/dist/cli.js"]
 
 [mcp_servers.intra.env]
-INTRA_SOCKET_PATH = "/Users/<you>/Library/Application Support/@intra/browser/intra-runtime.sock"
-INTRA_AGENT_TOKEN = "<token-from-intra-pairing>"
+INTRA_SOCKET_PATH = "<INTRA_SOCKET_PATH>"
+INTRA_AGENT_TOKEN = "<INTRA_AGENT_TOKEN>"
 INTRA_AGENT_LABEL = "Codex"
 ```
 
-### 确认配对权限范围
+配对文件含有凭据。仅允许当前用户读取，勿上传、提交或粘贴到聊天中。每个客户端独立配对。换用其他 stdio 客户端时，按其配置格式使用对应的命令、参数和环境变量。
 
-Intra 窗口弹出 **「请求连接 Intra」** 卡片时：
-* **保持不勾选（默认，推荐）**：仅授予 **`read_airlock`**（5 个只读气闸工具）。
-* **允许操作绑定的标签页**。开启 `browser_actions`，从下拉框选择一个 HTTP(S) 标签页。需要直接读取正文时再勾选 `page_content`。
-* **管理绑定**。在「设置 → 工具与权限」展开客户端，可更换或解除绑定。每个客户端仅绑定一个标签页，每个标签页只分配给一个外部客户端。切换前台不会转移授权，同一标签页内跳转后授权仍有效。关闭标签页、关闭操作权限、吊销凭据或重启 Intra 后需重新绑定。未绑定或指定其他标签页时，操作返回 `TAB_NOT_ASSIGNED`。单次审批读取仍由你选择来源。
+</details>
 
-> 已在 macOS 真机上通过 **Antigravity** 完整跑通实机联调（`initialize` + `tools/list` → 2ms 拦截 `file://` → 人工确认 → 27ms 取回 `E1` 脱敏字段 → 2ms 拦截重放销毁 → 6ms 原网页高亮回跳）。详见 [3 分钟 MCP 接入指南](docs/v01-quickstart-3min.md)。
+**确认权限。** 默认只允许请求单次读取。要复现视频里的滚动，配对时勾选网页操作并指定教程标签页，保持正文读取关闭。配对后在客户端刷新 MCP 工具列表，再发送任务。可在 **设置 → 工具与权限** 调整或撤销授权。
 
----
+一个外部客户端同一时间只能绑定一个标签页，一个标签页也只能交给一个外部客户端。切换前台不会转移授权。关闭标签页、撤销操作权限或重启 Intra 后需重新分配。[接入与排查指南](docs/v01-quickstart-3min.md) · [MCP 工具说明](packages/mcp-server/README.md)
 
 ## 两个 Agent 交接同一项任务
+
+例如，让一个 Agent 排查工单并填写回复草稿，再把同一个标签页交给另一个 Agent 对照工单复核。最终由你决定是否提交。
 
 1. 给两个客户端分别开启 `browser_actions`，只给发起方绑定工作标签页。接收方必须空闲。
 2. 发起方调用 `intra_observe_page({ "handoffTask": "verify" })` 后停止操作。还可以指定 `investigate`（继续排查）或 `draft`（准备草稿）。再次执行浏览器操作会撤销提议。
@@ -148,7 +117,7 @@ Intra 窗口弹出 **「请求连接 Intra」** 卡片时：
 
 ## 权限与数据边界
 
-### 分域可控的 10 工具 MCP 表面（`@intra/mcp`）
+下表适用于通过 MCP 连接的外部客户端。**Chat 连接的模型有独立的数据出口。** 即使外部客户端没有正文权限，Chat 使用的模型仍可能收到与任务相关的网页内容。
 
 <!-- intra:mcp:start -->
 | 作用域 | 授权方式 | 新增工具 | 权限边界 |
@@ -158,48 +127,20 @@ Intra 窗口弹出 **「请求连接 Intra」** 卡片时：
 | `page_content` | 额外开启 | 无 | 允许 `intra_observe_page` 返回绑定标签页的正文。未授权时 `visibleText` 为空。 |
 <!-- intra:mcp:end -->
 
-**永久禁止暴露给 `@intra/mcp`**：`list_tabs`、`open_tab`、`eval` 与裸 Chrome CDP。
+- **按次读取**　先核对脱敏预览并选择字段，批准后只允许领取一次。交付后，Intra 清除本地待交付副本。可通过证据编号回到原页面核对。来源记录或租户变更后，需要重新确认。
+- **操作权限**　控件名称本身也可能包含业务信息。开启 `page_content` 后，外部客户端可在分配的标签页直接读取正文，无需逐次预览。请按需授权。
+- **审计与隐私**　操作记录保留主体、动作、状态和数量。SQLite 快照与审计日志不保存原始正文、堆栈、表单填值或配对令牌。MCP 不提供全局标签枚举、任意脚本执行或裸 CDP。
 
-### 数据生命周期与落盘约束
-* **两阶段人工预览**：点击 **「仅允许本次」** 前可完整核对所有待发字段，交付载荷与预览保持字节级一致。
-* **单次消费即焚**：`consumeApprovedResult` 会等待实时会话污点检查完成、执行 `scanForSecretLeak`，并在返回前立即从内存擦除载荷；重放请求会被 `PERMISSION_DENIED` 拒绝。
-* **零正文、零业务主键落盘**：`SqliteRuntimeStore.saveSnapshot` 会剥离 `visibleText`，`delivery_audits` 仅记录脱敏元数据与证据编号——不落盘原始网页正文、堆栈、表单填值或客户端令牌。
-* **恒定时间鉴权**：Intra 主应用通过 macOS Keychain（`safeStorage`）保存凭据，并以 SHA-256 + `crypto.timingSafeEqual` 校验配对令牌。
-
-### 能力边界与明确的 Non-Goals
-
-Intra **不是**万能防御银弹，明确**无法**保证以下场景的安全性：
-* 本机操作系统已被攻陷、拥有 root 权限，或其他进程可读取你用户目录下权限为 `0600` 的 MCP 客户端配置文件（如 `~/.claude.json`、`~/.cursor/mcp.json`）。
-* 人类审核后**主动允许**发送给第三方大模型服务商的敏感业务信息。
-* 未被规则建模的私有业务秘密格式，或未修补的 Chromium / 操作系统零日漏洞。
-
-**明确的 Non-Goals**：Intra 是 **AI Agent 基础设施**，不是日常主力浏览器替代品：不做书签云同步、密码填充管家、Chrome 扩展商店，也不开放裸 CDP 或任意 `eval` 执行。
-
-完整威胁模型与限制见 [已知限制与安全边界](docs/v01-known-limitations.md) 与 [安全策略](SECURITY.md)。
-
----
+本机有权读取客户端配置的进程仍可能取得凭据。请自行确认模型服务和外部 Agent 对收到的数据如何处理。[权限设计](docs/security-and-permissions.md) · [已知限制](docs/v01-known-limitations.md) · [安全策略](SECURITY.md)
 
 ## 技术架构
 
-![Intra 架构图：面向 AI Agent 的零信任浏览器控制面与运行时](docs/hero-demo.svg)
+Chat 和外部 MCP 客户端共用浏览器运行时。桌面端负责标签页、会话隔离与用户接管，运行时检查身份、权限和页面状态，浏览器引擎通过 Isolated World 操作网页。默认拒绝无法核实来源的敏感读取。
 
-企业与研发中 80% 的高价值上下文位于需要登录态的私有网页里。现有方案往往被迫陷入结构性取舍：
+[系统架构](docs/architecture.md) · [核心契约](docs/contracts.md) · [浏览器引擎](packages/browser-engine/) · [运行时](packages/runtime/) · [模型适配](packages/models/)
 
-| 现有路线 | 工作方式 | 结构性缺陷 |
-|---|---|---|
-| **裸开 Chrome CDP / 整页抓取类 MCP** | 直连日常主力浏览器或倾倒整页 DOM | 爆炸半径失控，Cookie、请求头、侧栏机密与相邻标签页暴露于提示注入风险 |
-| **云端无头浏览器（Cloud Headless）** | 在云端拉起空白 Chromium 容器 | 被企业 SSO、硬件 2FA/WebAuthn 和内网 VPN 阻断 |
-| **封闭消费级 AI 浏览器** | 把聊天框捆绑进替代 Chrome 的浏览器 | 外部专业 Agent 与工程流水线无法以标准协议消费受控、可核验的事实 |
-| **Intra（本地零信任控制面）** | **隔离会话容器 + 脱敏气闸 + 确定性运行时** | 通过 `@intra/mcp` 与 `@intra/sdk` 提供人工预览、`E1` 锚点与零正文审计 |
-
-### 核心原语
-* **独立认证分区（`persist:intra-*`）与 Isolated World（`worldId = 9471`）**：所有注入脚本仅通过 `executeJavaScriptInIsolatedWorld(...)` 执行（零主世界 `.executeJavaScript(`），隔离主世界原型链污染。
-* **纯内存主动会话污点追踪**：在内存中捕获请求头（`onBeforeSendHeaders`）和响应 `Set-Cookie`（`onHeadersReceived`），于出口闸门检查非标私有令牌泄露。
-* **状态指纹能力绑定**：审批快照绑定 `resourceUri + stateFingerprint`，SPA 同 URL 切换记录或租户时立即失败关闭（fail-closed）。
-* **DOM 证据锚点（`E1`）**：支持穿透同源 `<iframe>`、open Shadow DOM 与 ARIA 表格，一键回跳原网页定位。
-* **Open Core 扩展点与纯原创 UI**：内置 `DeclarativePolicyEngine`（deny-overrides）与 `JsonLinesAuditExporter` 方便接入策略引擎与 SIEM；UI 组件库（`apps/browser/src/renderer/components/ui/`）为 Apache-2.0 原创实现。
-
-### Monorepo 结构
+<details>
+<summary>查看仓库结构</summary>
 
 ```text
 Intra/
@@ -223,15 +164,14 @@ Intra/
     └── homebrew/         # Homebrew Cask 模板 (intra.rb)
 ```
 
-深入阅读：[系统分层与模块边界](docs/architecture.md) · [核心技术契约](docs/contracts.md)。
-
----
+</details>
 
 ## Benchmark
 
-以下所有指标均来自 Intra **可复现的离线评测集**（`pnpm eval:harness`）：共 **10 个确定性场景**（**5 个红队用例 `RT-01`–`RT-05`** + **5 个能力用例 `CAP-01`–`CAP-05`**），运行于 `benchmarks/fixtures/` 下的 **11 份脱敏本地 HTML 样本**；另配合 `T01–T41` 契约/安全回归测试（`pnpm test`）与 macOS 真机 Electron Isolated World E2E（`pnpm test:e2e:electron`）。
+**离线评测 10/10 通过**，覆盖 5 项对抗测试和 5 项能力测试。运行 `pnpm eval:harness` 可以复现。这些结果限于固定样本，企业登录和实际站点仍需在对应环境验收。
 
-最近一次离线运行：**10 / 10 PASS**（红队 **5 / 5** · 能力 **5 / 5** · 平均单测耗时 **~2.8 ms**）。
+<details>
+<summary>查看 10 个离线场景</summary>
 
 | 用例编号 | 类别 | 离线样本与覆盖范围 | 实测结果 |
 |---|---|---|---|
@@ -246,22 +186,9 @@ Intra/
 | `CAP-04` | 能力 | SSO 登录墙样本（`seed_05_sso_login.html`） | **PASS**（暂停并拒绝自动续签，要求登录后重新预览） |
 | `CAP-05` | 能力 | 执行引擎死循环熔断、提示词压缩与零正文追踪 | **PASS**（触发熔断，提示词上限 1,250 字符，零正文追踪核验通过） |
 
-### 这些指标能证明什么——以及不能证明什么
-
-* **能够证明**：在上述 **10 个离线场景**、**11 份脱敏 HTML 样本**及 **`T01–T41` 回归测试套件**覆盖范围内，Intra 的确定性安全护栏与能力契约按预期工作。
-* **不能保证**：离线评测集上的 `0` 泄露或 `100%` 通过**不等于**在任意真实线上站点中都能做到绝对零泄露或 100% 拦截。面对未建模的私有业务秘密格式、新型提示注入变体，或人类自己批准发送的文本内容，点击 **「仅允许本次」** 前的人工全展开预览仍是最终防线。
-
-本地一键复现：
-
-```bash
-pnpm eval:harness
-```
-
----
+</details>
 
 ## SDK 与贡献指南
-
-### 编程接入（`@intra/sdk`）
 
 ```ts
 import { IntraClient } from '@intra/sdk';
@@ -277,34 +204,32 @@ const run = await client.runs.waitForCompletion(runId);
 const evidence = client.evidence.get('E1');
 ```
 
-无界面命令行演练：
+也可以在命令行运行以下演练，无需打开桌面窗口。
 
 ```bash
 pnpm demo:triage   # 双客户端 (Claude Code + Cursor) 零信任配对、脱敏预览与读完即焚演练
 pnpm demo:client   # @intra/sdk 多页确定性提取与零 LLM 重算演练
 ```
 
-### 贡献者本地校验门禁
+### 本地验证
 
 ```bash
 pnpm typecheck && pnpm test && pnpm verify:security && pnpm eval:harness && pnpm build
-pnpm test:e2e:sso        # 本机 OIDC 身份服务、私有站点与模型协议测试服务
-pnpm test:e2e:models     # 使用 Intra 保存的 HTTPS 模型配置，调用可能计费
-pnpm test:e2e:live       # 可选，联网运行三个公开站点的 Electron + MCP 验收
-pnpm test:e2e:electron   # 涉及 Electron 主进程或 tab-manager.ts 改动时在 macOS 执行
+pnpm test:e2e:electron
 ```
 
-### 重点欢迎的贡献方向
-* 在 `packages/browser-engine`（`SiteProfileRegistry`）中新增或完善站点提取适配规则。
-* 向 `benchmarks/eval-harness` 贡献脱敏真实网页样本、红队对抗用例与能力评测场景。
-* 完善策略引擎规则、审计导出器与 `benchmarks/tests` 安全回归测试。
+其他验收可按环境选择。
 
-### 演进路线与社区治理
-* **第一阶段（`v0.1` · 默认 `read_airlock`）**：只读零信任浏览器气闸与单次证据交付网关。
-* **第二阶段（`v0.2` · 显式开启 `browser_actions`）**：Isolated World 受控动作，外部仅限 `http(s)://`，终局提交必须由人类点击。
-* **第三阶段（`v0.3+`）**：独立 Runtime Worker 进程隔离与跨应用凭据代持连接器。
+| 命令 | 范围 |
+| --- | --- |
+| `pnpm test:e2e:live` | 真实公开站点上的操作、审批、交接与过期授权拦截 |
+| `pnpm test:e2e:sso` | 本地 OIDC 服务和私有测试站点 |
+| `pnpm test:e2e:models` | 已配置的 HTTPS 模型服务，可能产生费用 |
+| `pnpm test:e2e:issue` | [Cherry Studio 专用开发环境](docs/issue-repair.md)，使用本机 Codex 额度 |
 
-相关文档：[贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [变更日志](CHANGELOG.md) · [声明](NOTICE) · [开源路线图](docs/open-source-roadmap.md)
+此前的[本地 PR 草稿演示](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/demo-cherry-studio-29986.mp4)使用录制扩展。[多 Agent 接管演练](docs/demo-multi-agent.mp4)使用预设步骤，可通过 `INTRA_AUTO_DEMO=multi-agent pnpm dev` 复现。
+
+[贡献指南](CONTRIBUTING.md) · [路线图](docs/open-source-roadmap.md) · [行为准则](CODE_OF_CONDUCT.md) · [变更日志](CHANGELOG.md) · [声明](NOTICE)
 
 ## 许可证
 
