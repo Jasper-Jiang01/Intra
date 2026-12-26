@@ -13,6 +13,18 @@ Connect **Claude Code**, **Cursor**, **Codex**, **Antigravity**, or custom `@int
 
 ---
 
+## From GitHub issue to local PR draft
+
+[![Intra demo showing the GitHub issue, code changes, test results and PR draft alongside Action](docs/demo-cherry-studio-29986.gif)](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/demo-cherry-studio-29986.mp4)
+
+**[Watch the browser demo · 3 min 28 s · MP4](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/demo-cherry-studio-29986.mp4)**
+
+Antigravity uses Intra MCP to open [Cherry Studio #29986](https://github.com/CherryHQ/cherry-studio/issues/29986) and find the code behind a queued message bug. In a separate code-server tab, Codex reproduces the failure, edits the model check, runs 530 targeted tests and saves a local PR draft.
+
+The Action panel uses a recording extension to show browser, file and test events as they happen. No changes were pushed to Cherry Studio and no PR was opened.
+
+---
+
 ## 30-Second Walkthrough
 
 ![Intra Multi-Agent Live Demo](docs/demo-multi-agent.gif)

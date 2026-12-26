@@ -13,6 +13,18 @@
 
 ---
 
+## 从 GitHub Issue 到本地 PR 草稿
+
+[![Intra 浏览器演示，右侧 Action 同步显示选取 Issue、修改代码、运行测试和填写草稿的过程](docs/demo-cherry-studio-29986.gif)](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/demo-cherry-studio-29986.mp4)
+
+**[观看浏览器实录 · 3 分 28 秒 · MP4](https://raw.githubusercontent.com/Jasper-Jiang01/Intra/main/docs/demo-cherry-studio-29986.mp4)**
+
+Antigravity 通过 Intra MCP 打开 [Cherry Studio #29986](https://github.com/CherryHQ/cherry-studio/issues/29986)，定位自动发送队列的相关代码。Codex 随后切换到另一个标签页，在 code-server 中复现问题、修改模型检查逻辑、运行 530 项相关测试，并将 PR 草稿保存到本地。
+
+本次录制使用临时扩展，在右侧 Action 面板实时显示浏览器操作、文件修改和测试进度。全程未向 Cherry Studio 推送代码或创建 PR。
+
+---
+
 ## 30 秒真实操作演示
 
 ![Intra 多 Agent 协同实机演示](docs/demo-multi-agent.gif)
