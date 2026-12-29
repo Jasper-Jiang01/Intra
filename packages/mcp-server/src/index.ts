@@ -26,6 +26,12 @@ export interface JsonRpcResponse {
 export interface McpToolDefinition {
   name: string;
   description: string;
+  annotations?: {
+    readOnlyHint: boolean;
+    destructiveHint: boolean;
+    idempotentHint: boolean;
+    openWorldHint: boolean;
+  };
   inputSchema: {
     type: 'object';
     properties: Record<string, unknown>;
@@ -94,8 +100,8 @@ export function discoverIntraSocketPath(
   return candidateSockets[0]!;
 }
 
-function toolDefinition({ name, description, inputSchema }: McpToolDefinition): McpToolDefinition {
-  return { name, description, inputSchema };
+function toolDefinition({ name, description, inputSchema, annotations }: McpToolDefinition): McpToolDefinition {
+  return { name, description, inputSchema, ...(annotations ? { annotations } : {}) };
 }
 
 /** Full supported catalog for documentation and release checks. Discovery is pairing-specific. */

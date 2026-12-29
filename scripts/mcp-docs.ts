@@ -35,7 +35,7 @@ export async function mcpBlocks() {
     const reply = await server.handleJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     const { tools } = reply?.result as { tools: McpToolDefinition[] };
     const expected = INTRA_TOOL_SCHEMA.filter((t) => browserActions || t.scope === 'read_airlock')
-      .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+      .map(({ scope, usageExample, securityNotes, ...definition }) => definition);
     assert.deepEqual(tools, expected, 'tools/list disagrees with declared MCP scopes');
     return tools.map((tool) => tool.name);
   }

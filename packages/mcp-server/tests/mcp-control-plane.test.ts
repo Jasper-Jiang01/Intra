@@ -3,7 +3,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OfflineFixtureBrowserEngine } from '@intra/browser-engine';
 import {
   buildMcpServerConfigEntry,
@@ -21,6 +21,49 @@ import { LocalIpcServer, TaskService } from '@intra/runtime';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(__dirname, '../../../benchmarks/fixtures');
 
+async function createPairedFixture() {
+  const browserEngine = new OfflineFixtureBrowserEngine();
+  browserEngine.registerPage({
+    sourceId: 'tab_internal_err',
+    url: 'https://monitor.corp.internal/errors#record=E-1842',
+    html: readFileSync(path.join(fixturesDir, 'internal_error_console.html'), 'utf8'),
+    documentVersion: 'doc_v1',
+  });
+  const modelAdapter = new FixtureModelAdapter();
+  const service = new TaskService({ permissions: new PermissionGateway(), browserEngine, modelAdapter });
+  const ipcServer = new LocalIpcServer({
+    socketPath: '/tmp/intra-mcp-test.sock',
+    service,
+    requireAuthToken: true,
+  });
+  const { broker } = ipcServer;
+  const pairReq = await broker.requestPairing({ clientLabel: 'Claude Code' });
+  const pairDone = broker.confirmPairing(pairReq.pairingId, true);
+  expect(pairDone.approved).toBe(true);
+
+  const mcp = new IntraMcpServer({
+    sendRawLine: (line) => ipcServer.handleRawJsonLine(line),
+    authToken: pairDone.token,
+    agentLabel: 'Claude Code',
+  });
+  let id = 0;
+  async function call(name: string, args: Record<string, unknown>) {
+    const response = await mcp.handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: ++id,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    expect(response?.error).toBeUndefined();
+    const result = response?.result as { content: Array<{ text: string }>; isError?: boolean };
+    return {
+      isError: result.isError ?? false,
+      data: JSON.parse(result.content[0]!.text) as Record<string, unknown>,
+    };
+  }
+  return { broker, browserEngine, modelAdapter, call };
+}
+
 describe('Converged 5-Tool @intra/mcp Protocol & Long-Poll Handshake', () => {
   const tempDirs: string[] = [];
 
@@ -30,88 +73,107 @@ describe('Converged 5-Tool @intra/mcp Protocol & Long-Poll Handshake', () => {
     }
   });
 
-  it('completes long-polled intra_request_read -> human 3.3 preview approval -> intra_get_result single-use loop with 0 internal LLM calls', async () => {
-    const browserEngine = new OfflineFixtureBrowserEngine();
-    browserEngine.registerPage({
-      sourceId: 'tab_internal_err',
-      url: 'https://monitor.corp.internal/errors#record=E-1842',
-      html: readFileSync(path.join(fixturesDir, 'internal_error_console.html'), 'utf8'),
-      documentVersion: 'doc_v1',
-    });
-
-    const permissions = new PermissionGateway();
-    const modelAdapter = new FixtureModelAdapter();
-    const service = new TaskService({ permissions, browserEngine, modelAdapter });
-    const ipcServer = new LocalIpcServer({
-      socketPath: '/tmp/intra-mcp-test.sock',
-      service,
-      requireAuthToken: true,
-    });
-
-    // User confirms pairing in Intra UI
-    const pairReq = await ipcServer.broker.requestPairing({ clientLabel: 'Claude Code' });
-    const pairDone = ipcServer.broker.confirmPairing(pairReq.pairingId, true);
-    expect(pairDone.approved).toBe(true);
-
-    const mcp = new IntraMcpServer({
-      sendRawLine: (line) => ipcServer.handleRawJsonLine(line),
-      authToken: pairDone.token,
-      agentLabel: 'Claude Code',
-    });
-
-    // Launch long-polling `intra_request_read` (waits up to 2s while human reviews & clicks "仅允许本次")
-    const readPromise = mcp.handleJsonRpcMessage({
+  it('publishes all four boolean behavior hints for exactly five tools via tools/list', async () => {
+    const response = await new IntraMcpServer({}).handleJsonRpcMessage({
       jsonrpc: '2.0',
-      id: 'req-long-poll',
-      method: 'tools/call',
-      params: {
-        name: 'intra_request_read',
-        arguments: {
-          purpose: '结合报错记录与本地代码排查支付超时',
-          waitTimeoutMs: 2000,
-        },
+      id: 'list',
+      method: 'tools/list',
+    });
+    const { tools } = response?.result as { tools: Array<{ name: string; annotations: unknown }> };
+    expect(tools).toHaveLength(5);
+    expect(Object.fromEntries(tools.map(({ name, annotations }) => [name, annotations]))).toEqual({
+      intra_request_read: {
+        readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true,
+      },
+      intra_get_status: {
+        readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+      },
+      intra_get_result: {
+        readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false,
+      },
+      intra_cancel_request: {
+        readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false,
+      },
+      intra_locate_evidence: {
+        readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true,
       },
     });
+  });
 
-    // Human previews & clicks "仅允许本次" 20ms later
-    await new Promise((r) => setTimeout(r, 20));
-    const active = ipcServer.broker.listActiveRequests()[0]!;
-    const preview = await ipcServer.broker.prepareCandidatePreview(
-      active.requestId,
-      'tab_internal_err',
-    );
-    const lock = await ipcServer.broker.approveOnce(active.requestId, preview.previewHash);
+  it('long-polls for approval, consumes the snapshot once and focuses only fresh evidence', async () => {
+    const { broker, browserEngine, modelAdapter, call } = await createPairedFixture();
+    const readPromise = call('intra_request_read', {
+      purpose: '结合报错记录与本地代码排查支付超时',
+      waitTimeoutMs: 2000,
+    });
+
+    await vi.waitFor(() => expect(broker.listActiveRequests()).toHaveLength(1));
+    const { requestId } = broker.listActiveRequests()[0]!;
+    const preview = await broker.prepareCandidatePreview(requestId, 'tab_internal_err');
+    const lock = await broker.approveOnce(requestId, preview.previewHash);
     expect(lock.ok).toBe(true);
+    expect(await readPromise).toMatchObject({
+      isError: false,
+      data: { requestId, status: 'approved_ready' },
+    });
 
-    // Long-polled `intra_request_read` resolves immediately with `approved_ready`!
-    const readResp = await readPromise;
-    const readStatus = JSON.parse(
-      (readResp?.result as { content: Array<{ text: string }> }).content[0]!.text,
-    ) as { requestId: string; status: string };
-    expect(readStatus.status).toBe('approved_ready');
-
-    // Agent consumes single-use result
-    const resultResp = await mcp.handleJsonRpcMessage({
-      jsonrpc: '2.0',
-      id: 'get-res-1',
-      method: 'tools/call',
-      params: {
-        name: 'intra_get_result',
-        arguments: { requestId: readStatus.requestId },
+    const ready = { isError: false, data: { requestId, status: 'approved_ready' } };
+    expect(await call('intra_get_status', { requestId })).toEqual(ready);
+    expect(await call('intra_get_status', { requestId })).toEqual(ready);
+    const result = await call('intra_get_result', { requestId });
+    expect(result).toMatchObject({
+      isError: false,
+      data: {
+        source: '内部监控 / 支付服务 / 记录 E-1842',
+        evidenceId: expect.stringMatching(/^E1-[A-Za-z0-9_-]{16}$/),
+        fields: { '发布版本': 'pay-api 2.8.4' },
       },
     });
-    const payload = JSON.parse(
-      (resultResp?.result as { content: Array<{ text: string }> }).content[0]!.text,
-    ) as {
-      source: string;
-      evidenceId: string;
-      fields: Record<string, string>;
-    };
-    expect(payload.source).toBe('内部监控 / 支付服务 / 记录 E-1842');
-    expect(payload.evidenceId).toMatch(/^E1-[A-Za-z0-9_-]{16}$/);
-    expect(payload.evidenceId).toBe(preview.payload?.evidenceId);
-    expect(payload.fields['发布版本']).toBe('pay-api 2.8.4');
+    expect(await call('intra_get_status', { requestId })).toEqual({
+      isError: false, data: { requestId, status: 'consumed' },
+    });
+    expect(await call('intra_get_result', { requestId })).toMatchObject({
+      isError: true, data: { error: 'PERMISSION_DENIED' },
+    });
+
+    expect(result.data.evidenceId).toBe(preview.payload?.evidenceId);
+    const evidence = { evidenceId: result.data.evidenceId };
+    expect(await call('intra_locate_evidence', evidence)).toMatchObject({
+      isError: false, data: { located: true, stale: false },
+    });
+    expect(browserEngine.focusedHistory).toMatchObject([{ sourceId: 'tab_internal_err' }]);
+    browserEngine.updatePage('tab_internal_err', '<html>Record unavailable</html>', 'doc_v2');
+    expect(await call('intra_locate_evidence', evidence)).toMatchObject({
+      isError: false, data: { located: false, stale: true },
+    });
+    expect(browserEngine.focusedHistory).toHaveLength(1);
     expect(modelAdapter.callCount).toBe(0);
+  });
+
+  it('creates distinct requests and cancels only the selected single-use snapshot', async () => {
+    const { broker, call } = await createPairedFixture();
+    const args = { purpose: '排查支付超时', waitTimeoutMs: 0 };
+    const first = await call('intra_request_read', args);
+    const second = await call('intra_request_read', args);
+    const { requestId } = first.data;
+    if (typeof requestId !== 'string') throw new Error('Expected a request ID');
+    expect(requestId).not.toBe(second.data.requestId);
+    const preview = await broker.prepareCandidatePreview(requestId, 'tab_internal_err');
+    expect((await broker.approveOnce(requestId, preview.previewHash)).ok).toBe(true);
+    const cancelled = { isError: false, data: { requestId, status: 'cancelled' } };
+    expect(await call('intra_cancel_request', { requestId })).toEqual(cancelled);
+    expect(await call('intra_cancel_request', { requestId })).toEqual(cancelled);
+    expect(broker.hasInMemoryPayload(requestId)).toBe(false);
+    expect(broker.getFunnelMetrics().counters.cancelledCount).toBe(1);
+    expect(broker.listDeliveryAudits().filter((row) => row.decision === 'cancelled')).toHaveLength(1);
+    expect(await call('intra_get_status', { requestId })).toEqual(cancelled);
+    expect(await call('intra_get_result', { requestId })).toMatchObject({
+      isError: true, data: { error: 'PERMISSION_DENIED' },
+    });
+    expect(await call('intra_get_status', { requestId: second.data.requestId })).toEqual({
+      isError: false,
+      data: { requestId: second.data.requestId, status: 'waiting_user', handoffReason: 'awaiting_approval' },
+    });
   });
 
   it('merges paired MCP config into Claude Code and Cursor config files without clobbering existing servers', () => {

@@ -19,6 +19,13 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   {
     name: 'intra_request_read',
     scope: 'read_airlock',
+    // Each call creates a new approval request and can trigger a live tab preview.
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       'Request one-time read of allowlisted diagnostic fields from the error record selected by the developer in Intra. Pops open Intra for full-content preview and "Allow Once" confirmation. Returns { requestId, status }. When status is "approved_ready", immediately call intra_get_result(requestId) once to consume the snapshot.',
     inputSchema: {
@@ -54,6 +61,12 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   {
     name: 'intra_get_status',
     scope: 'read_airlock',
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       'Check the approval/login progress of a pending read request (waiting_user, approved_ready, consumed, rejected, or cancelled).',
     inputSchema: {
@@ -80,6 +93,13 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   {
     name: 'intra_get_result',
     scope: 'read_airlock',
+    // Delivery irreversibly consumes the approved local snapshot.
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     description:
       'Consume and retrieve the developer-approved single-use diagnostic payload for requestId. Strict single-use: the snapshot is permanently wiped from Intra memory immediately upon retrieval, and any second call will be rejected.',
     inputSchema: {
@@ -102,6 +122,13 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   {
     name: 'intra_cancel_request',
     scope: 'read_airlock',
+    // Only the first cancellation purges the snapshot and records a cancellation.
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       'Cancel a pending or unconsumed read request and immediately purge any candidate snapshot in Intra memory.',
     inputSchema: {
@@ -123,6 +150,13 @@ export const INTRA_TOOL_SCHEMA: readonly IntraToolSpec[] = [
   {
     name: 'intra_locate_evidence',
     scope: 'read_airlock',
+    // Each successful call activates the tab and replays the temporary highlight.
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       'Highlight the original record in Intra using the full evidenceId from the delivered payload. The source may expire after a restart, tab closure or record switch.',
     inputSchema: {
